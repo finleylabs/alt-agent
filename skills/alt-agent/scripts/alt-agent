@@ -1,0 +1,2203 @@
+#!/usr/bin/env python3
+"""alt-agent: a harness that lets an AI agent ask a different model for help.
+
+Usage:
+  alt-agent ask "<question>" (--profile <profile> | --resume <id|label|last>) [-f q.md] [--context <file>]...
+                [--mode <mode>] [--label <name>] [--wait <sec>]
+  alt-agent review --goal "<goal>" [<path>...] (--profile <profile> | --resume <id|label|last>) [--base <ref>]
+                   [--context <file>]... [--mode <mode>] [--label <name>] [--wait <sec>]
+  alt-agent wait <id|label|last> [--wait <sec>]
+  alt-agent status [id|label|last] [--all] [--limit <n>]
+  alt-agent cancel <id|label|last>
+  alt-agent config [--default]
+  alt-agent config edit
+  alt-agent doctor [--live [--wait <sec>]]
+
+A new conversation names its helper with --profile (one of the selectable profiles, listed with their notes by
+status); a resume keeps the conversation's profile.
+--mode sets the helper's permission mode for this round: plan (read-only, the default), edit, auto or danger.
+Each round sets its own mode; a resume does not inherit it.
+The helper runs in the root of the git work tree containing the current directory, or else in the current
+directory; a resume runs where its conversation started.
+References: a task id (global), a label or last (both within this scope: the host session, or the working
+directory when the host exposes no session id); for ask / review, --resume last picks the most recent task of
+the same tier. Data and config live in $ALT_AGENT_HOME (default <home>/.alt-agent).
+config prints the config text in effect (config.toml, or the built-in default without it); --default prints
+the built-in default, e.g. to start a config file: alt-agent config --default > ~/.alt-agent/config.toml
+config edit opens an interactive editor in the terminal (up / down to move, Enter to open, Save / Exit buttons).
+doctor checks the config and the executors without a model call; --live also makes a real round (and a resume)
+with each selectable profile, waiting up to --wait seconds per round (default 300); a round still running then keeps
+running like any task.
+
+Exit codes: 0 done; 1 failed or cancelled; 2 refused (arguments / config / round limit);
+3 still running, continue with `alt-agent wait <id>`.
+"""
+import os
+import sys
+
+# Helper start gate: exec is released only after the worker has recorded the helper's process identity,
+# so if the worker dies midway the helper never really runs. Kept at the top so that starting a helper
+# does not load the whole module.
+if len(sys.argv) > 3 and sys.argv[1] == '_gate':
+    _fd = int(sys.argv[2])
+    if os.read(_fd, 1) != b'1':
+        os._exit(125)
+    os.close(_fd)
+    try:
+        os.execvp(sys.argv[3], sys.argv[3:])
+    except OSError as _e:
+        sys.stderr.write('alt-agent: cannot start executor %s: %s\n' % (sys.argv[3], _e))
+        os._exit(127)
+
+import contextlib  # noqa: E402
+import errno  # noqa: E402
+import fcntl  # noqa: E402
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import math  # noqa: E402
+import pwd  # noqa: E402
+import re  # noqa: E402
+import secrets  # noqa: E402
+import shutil  # noqa: E402
+import signal  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import uuid  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+if sys.version_info < (3, 11):
+    sys.exit('alt-agent requires Python 3.11 or later (it uses the standard library tomllib)')
+import tomllib  # noqa: E402
+
+VERSION = '0.1.0'
+SELF = os.path.abspath(__file__)
+EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_RUNNING = 0, 1, 2, 3
+FINAL = ('done', 'failed', 'cancelled')
+TASK_ID_RE = re.compile(r'^\d{8}-[a-z]+-[0-9a-f]{6}$')
+LABEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$')
+# If the worker has not registered its pid this many seconds after submission, treat it as dead
+# (the environment variable exists only so tests can shorten it)
+REGISTER_GRACE = float(os.environ.get('ALT_AGENT_REGISTER_GRACE') or 60)
+CANCEL_GRACE = 5             # seconds to wait after SIGTERM before SIGKILL
+CLEANUP_INTERVAL = 3600      # automatic cleanup runs at most once an hour
+# The helper inherits the caller's environment, minus the few variables known to cause trouble. Hosts set
+# many more (session ids, sockets, markers), but Claude Code and Codex replace them with their own values in
+# a nested session, and pi only sets its own; tests showed no effect from those, so they pass through.
+HELPER_ENV_DROP = (
+    'CLAUDE_CODE_CHILD_NOTES_DIR',      # tested: a Claude helper would register itself as a child of the caller's session
+    'CLAUDE_CODE_SKIP_PROMPT_HISTORY',  # documented: the helper's session would not be saved, so a resume would fail
+)
+# Git location variables override `git -C <dir>` (e.g. when called from a git hook): without them git finds the
+# repository from the directory, for alt-agent's own git calls and for the helper alike.
+GIT_LOCATION_VARS = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
+                     'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES')
+
+PREAMBLE = {
+    'ask': 'You are a consultant being asked for advice by another AI agent. You run in its working '
+           'directory. Your reply will be passed to that agent verbatim.',
+    'review': 'Independently review the specified work against the given goal and background material. '
+              'You run in the working directory. Your reply will be passed to the author verbatim.',
+}
+# Permission modes, chosen by the main session per round. Each adapter maps them to the executor's own options.
+MODES = {
+    'plan': 'read-only: you may read files and run commands that change nothing; do not modify anything',
+    'edit': 'you may modify files in the working directory',
+    'auto': 'you may modify files and run commands; actions beyond that are subject to automatic approval',
+    'danger': 'no sandbox and no permission checks: you may modify anything and run any command',
+}
+
+DEFAULT_CONFIG = '''\
+# alt-agent config (maintained by humans; AI agents should not edit it)
+selectable = []              # profiles the AI may pick with --profile; uncomment a profile below and list it here
+wait       = "60s"           # longest single wait for ask / review / wait; keep it below the host's shell timeout; --wait overrides
+record     = "full"          # full | lean (lean drops the input, logs and output of finished tasks; meta.json and reply.md stay)
+retention  = { days = 30, log_max = "1MB" }
+max_rounds = 5               # max rounds per conversation (first call + resumes)
+
+# Profiles: each profile sets an executor ("codex", "claude" or "command"). The AI sees each selectable profile's
+# note (with its modes and whether it can resume) in alt-agent status and when a call names no profile, so say
+# there what the helper is good at, when to use it and its limits.
+# The main session picks the permission mode per round (--mode plan / edit / auto / danger); the adapter maps
+# it to the executor's own options.
+# The examples below are commented out: uncomment the ones you use (or run alt-agent config edit) and list them in
+# selectable. Their notes rate speed, capability and rule-following relative to one another, at the reasoning
+# efforts set here (speed: Artificial Analysis time per task; capability: its Intelligence Index; rule-following:
+# Surge HANDBOOK). Keep a profile that runs the main session's own model out of selectable: it is no independent
+# second opinion.
+
+# Codex with GPT-6.2-Astra at xhigh effort.
+# [profiles.astra]
+# executor = "codex"
+# model    = "gpt-6.2-astra"
+# args     = ["-c", "model_reasoning_effort=\\"xhigh\\""]   # extra native arguments (output, session and permission options are set by the adapter)
+# note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding subtle bugs in a patch, checking a technical argument, finding where a design could fail. Speed: slow. Capability: highest. Rule-following: high."
+
+# Codex with GPT-6.2-Sol at the model's default effort (low).
+# [profiles.sol]
+# executor = "codex"
+# model    = "gpt-6.2-sol"
+# args     = []
+# note     = "Executing a clear spec. E.g. writing and running code, fixing failing tests, implementing a scoped feature, reconciling spreadsheet records. Speed: fastest. Capability: medium. Rule-following: low. Same family as astra."
+
+# Claude Code with Claude Opus 5.5 at Claude Code's default effort. It loads your usual Claude Code setup
+# (CLAUDE.md, skills, MCP, hooks), and shares the model family of a Claude Code main session.
+# [profiles.opus]
+# executor = "claude"
+# model    = "claude-opus-5-5"
+# args     = []
+# note     = "Open-ended planning and writing. E.g. developing alternatives, comparing architecture trade-offs, turning rough notes into a reasoned brief, implementing multi-file changes. Speed: medium. Capability: high. Rule-following: highest. A different family from astra and sol."
+
+# Other CLIs run through bash command templates (executor = "command"), in the working directory. The prompt
+# arrives on stdin; stdout is the reply; a non-zero exit is a failure. command runs a first round, resume a
+# resumed one (without it the profile cannot resume). alt-agent replaces {session} with the helper session id
+# (new on the first round, the same one on resumes) and {mode} with the arguments modes gives for the round's
+# mode; modes also lists the supported modes (others are refused).
+
+# pi in print mode (-p) with DeepSeek V4.1 Flash at high thinking (pi 1.5 or later, for --session-id); --tools
+# limits its tools for plan and edit, danger keeps its default tools (with bash).
+# [profiles.deepseek]
+# executor = "command"
+# command  = "pi -p --model deepseek/deepseek-flash --thinking high --session-id {session} {mode}"
+# resume   = "pi -p --model deepseek/deepseek-flash --thinking high --session {session} {mode}"
+# modes    = { plan = "--tools read,grep,find,ls", edit = "--tools read,grep,find,ls,edit,write", danger = "" }
+# note     = "Small testable tasks and extraction. E.g. fixing an isolated bug, a quick prototype, pulling figures from Chinese or English documents, tables and images. Speed: slow. Capability: low. Rule-following: lowest. A different family from the others."
+
+# A helper on another machine over ssh: Claude Code there with Claude Opus 5.5, with no tools, so it only answers
+# (plan) and cannot see local files; say so in note, and the main session sends what is needed. my-server is a
+# host from your ssh config. BatchMode fails at once instead of asking for a password; ServerAliveInterval keeps
+# the connection open while it thinks; a non-login shell may not have claude on PATH, so give its full path. A
+# dropped connection fails the round.
+# [profiles.remote-opus]
+# executor = "command"
+# command  = "ssh -o BatchMode=yes -o ServerAliveInterval=30 my-server \\"~/.local/bin/claude -p --model claude-opus-5-5 --effort high --tools '' --strict-mcp-config --session-id {session}\\""
+# resume   = "ssh -o BatchMode=yes -o ServerAliveInterval=30 my-server \\"~/.local/bin/claude -p --model claude-opus-5-5 --effort high --tools '' --strict-mcp-config --resume {session}\\""
+# modes    = { plan = "" }
+# note     = "Remote, no tools: cannot see local files or run commands; send what it needs in the question or with --context. Open-ended planning and writing. E.g. developing alternatives, comparing architecture trade-offs, turning rough notes into a reasoned brief. Speed: medium. Capability: high. Rule-following: highest. A different family from astra and sol."
+
+# Any other CLI (agy, your own script, ...): adapt this template.
+# [profiles.my-cli]
+# executor = "command"
+# command  = "my-agent --print {mode}"
+# modes    = { plan = "--read-only" }
+# note     = "what it is good at, when to use it, its limits"
+'''
+
+
+def fault(point):
+    """Fault injection for tests: exit immediately when ALT_AGENT_FAULT names this point, simulating a process killed between critical steps."""
+    if os.environ.get('ALT_AGENT_FAULT') == point:
+        os._exit(99)
+
+
+class Refuse(Exception):
+    """Refusal at a hard boundary: exit code 2."""
+
+
+class Fail(Exception):
+    """Execution failure: exit code 1."""
+
+
+# How a task runs
+#
+#   cmd_ask / cmd_review
+#     submit_task      pick the profile and build the prompt; for a resume, first check the conversation and
+#                      reserve the next round in conversations/<key>.json; publish into tasks/ (all under the state lock)
+#     publish_task     write input.md + meta.json (status running) + lock in a .tmp- dir and rename it into tasks/
+#     dispatch         start the detached worker: `alt-agent _run <task dir>`
+#     wait_for/report  poll meta.json until the task ends or the wait expires (exit code 3: still running)
+#
+#   cmd_run (the worker)
+#     record its own pid + start time in meta.json (task lock)
+#     launch `alt-agent _gate <fd> <executor cmd>` in a new process group, record the helper's pid + start
+#     time (task lock), then write to <fd>: only now does the gate exec the executor
+#     wait for the helper, kill anything it left in its process group, parse the executor output
+#     finish           write reply.md, publish done / failed in meta.json, record the conversation
+#
+#   cmd_cancel writes cancelled + reap_pending first (task lock), then reap() terminates the processes.
+#   refresh() marks a task failed if its worker is gone, and finishes any pending reaping.
+#
+# Files: every task is DATA/tasks/<id>/; meta.json is the only source of its state; reply.md holds the reply text
+# and exists only for done tasks (a reply left by a worker that died before publishing done is removed when the
+# task is marked failed). Locks: each task has its own lock file; DATA/state.lock serializes the short steps
+# that span tasks (task id choice + publication, a resume's final check + round reservation + publication,
+# recording a conversation, the cleanup stamp and the removal of conversation records).
+
+# --------------------------------------------------------------------------- basic utilities
+
+def real_home():
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def data_root():
+    v = os.environ.get('ALT_AGENT_HOME')
+    return (Path(v).expanduser() if v else real_home() / '.alt-agent').resolve()
+
+
+DATA = data_root()
+
+
+def now():
+    return time.time()
+
+
+def num(v):
+    """A timestamp from a record; anything that is not a number (a damaged record) counts as 0."""
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+
+
+def read_json(path, default=None):
+    """A JSON object from a file; anything else (missing, unreadable, not an object) gives default."""
+    try:
+        v = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return default
+    return v if isinstance(v, dict) else default
+
+
+def read_text(path):
+    """Read a text file as is: no newline translation, undecodable bytes replaced."""
+    with open(path, encoding='utf-8', errors='replace', newline='') as f:
+        return f.read()
+
+
+def write_json(path, obj):
+    write_text(path, json.dumps(obj, ensure_ascii=False, indent=1))
+
+
+def write_text(path, text):
+    """Write a text file atomically (temporary file + rename), as is."""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(prefix='.' + path.name + '.', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+@contextlib.contextmanager
+def flocked(fh):
+    """Exclusive flock on an open file (opened writable: NFS needs that for an exclusive lock). Not reentrant: never
+    acquire the same lock twice in one call chain."""
+    with fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def sha256(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def task_lock(tdir):
+    """One lock per task: serializes start, cancel, completion, death detection and reaping. The file is created
+    when the task is published and never again, so a late caller cannot recreate a task that cleanup removed."""
+    try:
+        return flocked(open(Path(tdir) / 'lock', 'r+'))
+    except FileNotFoundError:
+        raise Refuse('task %s no longer exists (cleaned up) or its record is incomplete (no lock file)' % Path(tdir).name)
+
+
+def state_lock():
+    """The one lock across tasks, held only for short steps: choosing a task id and publishing the task; a resume's
+    final check, round reservation and publication; recording a conversation; the cleanup stamp and the final
+    checks before removing a conversation record."""
+    DATA.mkdir(parents=True, exist_ok=True)
+    return flocked(open(DATA / 'state.lock', 'a'))
+
+
+def parse_duration(v, what):
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0:
+        return float(v)
+    m = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*(s|m|h)?\s*', str(v))
+    if not m:
+        raise Refuse('config %s is not a valid duration: %r (e.g. "60s", "2m")' % (what, v))
+    return float(m.group(1)) * {'s': 1, 'm': 60, 'h': 3600, None: 1}[m.group(2)]
+
+
+def parse_size(v, what):
+    if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+        return v
+    m = re.fullmatch(r'\s*(\d+)\s*(B|KB|MB|GB)?\s*', str(v), re.I)
+    if not m or int(m.group(1)) <= 0:
+        raise Refuse('config %s is not a valid size: %r (e.g. "1MB")' % (what, v))
+    return int(m.group(1)) * {'B': 1, 'KB': 1024, 'MB': 1024 ** 2, 'GB': 1024 ** 3}[(m.group(2) or 'B').upper()]
+
+
+def run_capture(cmd, timeout=20, cwd=None):
+    """Run a command and return (exit code, stdout, stderr); the exit code is None if it could not run."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd,
+                           env=helper_env(), stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, '', str(e)
+    return r.returncode, r.stdout or '', r.stderr or ''
+
+
+def probe_version(binary):
+    """Executor version: the first non-empty stdout line only (stderr may contain warnings)."""
+    rc, out, err = run_capture([binary, '--version'])
+    ver = next((ln.strip() for ln in out.splitlines() if ln.strip()), '')
+    return rc, ver, err.strip()
+
+
+def fmt_dur(sec):
+    sec = int(max(0, sec))
+    return '%ds' % sec if sec < 120 else '%dm%02ds' % (sec // 60, sec % 60)
+
+
+def fmt_size(n):
+    return '%dB' % n if n < 1024 else '%.1fKB' % (n / 1024) if n < 1024 ** 2 else '%.1fMB' % (n / 1024 ** 2)
+
+
+def parse_args(argv, spec):
+    """spec: option name -> 'flag' | 'value' | 'multi' (repeatable). Supports --opt=value and -- to end options."""
+    opts, rest, i, positional_only = {}, [], 0, False
+    while i < len(argv):
+        a = argv[i]
+        if positional_only or a == '-' or not a.startswith('-'):
+            rest.append(a)
+        elif a == '--':
+            positional_only = True
+        else:
+            name, eq, val = a.partition('=')
+            if name not in spec:
+                raise Refuse('unknown option: %s' % name)
+            if spec[name] == 'flag':
+                if eq:   # e.g. --live=false must not turn the flag on
+                    raise Refuse('%s takes no value' % name)
+                opts[name] = True
+            else:
+                if not eq:
+                    i += 1
+                    if i >= len(argv):
+                        raise Refuse('%s needs a value' % name)
+                    val = argv[i]
+                if spec[name] == 'multi':
+                    opts.setdefault(name, []).append(val)
+                else:
+                    opts[name] = val
+        i += 1
+    return opts, rest
+
+
+def wait_seconds(opts, cfg):
+    if '--wait' not in opts:
+        return cfg['wait']
+    try:
+        v = float(opts['--wait'])
+    except ValueError:
+        raise Refuse('--wait needs a number of seconds')
+    if not math.isfinite(v) or v < 0:
+        raise Refuse('--wait needs a finite, non-negative number of seconds')
+    return v
+
+
+# --------------------------------------------------------------------------- process identity and reaping
+
+def _boot_id():
+    try:
+        return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    except OSError:
+        return ''
+
+
+HAVE_PROC = os.path.exists('/proc/self/stat')
+BOOT_ID = _boot_id() if HAVE_PROC else ''
+PS_ENV = {**os.environ, 'TZ': 'UTC', 'LC_ALL': 'C'}
+
+
+UNKNOWN = 'unknown'   # identity lookup failed: the process can be judged neither alive nor exited
+
+
+def proc_start(pid):
+    """Process start-time token, used to detect PID reuse. None if the process is gone or a zombie; UNKNOWN if the lookup itself fails."""
+    if not pid:
+        return None
+    if HAVE_PROC:
+        try:
+            s = Path('/proc/%d/stat' % pid).read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        except OSError:
+            return UNKNOWN
+        try:
+            fields = s[s.rindex(')') + 2:].split()
+            if fields[0] in ('Z', 'X', 'x'):
+                return None
+            return '%s:%s' % (BOOT_ID, fields[19])
+        except (ValueError, IndexError):
+            return UNKNOWN
+    try:  # platforms without /proc (e.g. macOS): pin timezone and locale so every caller gets the same token
+        r = subprocess.run(['ps', '-o', 'stat=,lstart=', '-p', str(pid)],
+                           capture_output=True, text=True, timeout=5, env=PS_ENV)
+    except (OSError, subprocess.SubprocessError):
+        return UNKNOWN
+    line = r.stdout.strip()
+    if not line:
+        # ps -p exits with 1 and prints nothing when there is no such process. An error message (macOS ps can
+        # report a failed sysctl on stderr and still exit 0) means the lookup failed, not that the process is gone.
+        return None if r.returncode in (0, 1) and not r.stderr.strip() else UNKNOWN
+    if line.startswith('Z'):
+        return None
+    return line.split(None, 1)[1] if ' ' in line else UNKNOWN
+
+
+PROC_METHOD = '/proc' if HAVE_PROC else 'ps'
+
+
+INSPECTION_HINT = ('cannot inspect processes via %s; alt-agent starts a detached worker and must inspect its '
+                   'processes to supervise, cancel and recover tasks. If your shell runs in a sandbox that blocks '
+                   'process inspection, run alt-agent in an environment that permits it' % PROC_METHOD)
+
+
+def check_process_inspection():
+    """Refuse up front if this environment cannot inspect processes: the worker would be unable to start the
+    helper, and a resume would waste a round. Inspection is needed to supervise, cancel and recover tasks."""
+    if os.environ.get('ALT_AGENT_FAULT') == 'no-inspection' or proc_start(os.getpid()) in (None, UNKNOWN):
+        raise Refuse(INSPECTION_HINT)   # the fault point lets tests simulate a sandbox that blocks inspection
+
+
+def proc_alive(pid, start):
+    """True / False / None (lookup failed, state unknown)."""
+    if not (pid and start):
+        return False
+    cur = proc_start(pid)
+    return None if cur == UNKNOWN else cur == start
+
+
+def group_members(pgid):
+    """Non-zombie members of a process group: [(pid, start ticks or None)]; None if they cannot be enumerated."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return []      # the group no longer exists
+    except OSError:
+        return None    # includes EPERM: another user's group, or a sandbox denying inspection; either way unknown
+    out = []
+    if HAVE_PROC:
+        try:
+            names = os.listdir('/proc')
+        except OSError:
+            return None
+        for name in names:
+            if not name.isdigit():
+                continue
+            try:
+                s = Path('/proc/%s/stat' % name).read_text()
+            except (FileNotFoundError, ProcessLookupError):
+                continue   # the process exited during enumeration
+            except OSError:
+                return None   # unreadable, so we cannot rule out that it belongs to the group
+            try:
+                fields = s[s.rindex(')') + 2:].split()
+                if fields[0] not in ('Z', 'X', 'x') and int(fields[2]) == pgid:
+                    out.append((int(name), int(fields[19])))
+            except (ValueError, IndexError):
+                return None
+        return out
+    try:
+        r = subprocess.run(['ps', '-A', '-o', 'pid=,pgid=,stat='], capture_output=True, text=True,
+                           timeout=10, env=PS_ENV)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0 or not r.stdout.strip():   # ps -A always lists at least itself; empty output is a failure
+        return None
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == str(pgid) and not parts[2].startswith('Z'):
+            out.append((int(parts[0]), None))
+    return out
+
+
+def group_alive(pgid, start):
+    """Whether the helper's process group still has non-zombie members: True / False / None (cannot
+    enumerate, state unknown, retry later). The helper is started with start_new_session, so pgid is
+    the leader's pid.
+    - Leader still present: its start time must match the record, otherwise the pid has been reused.
+    - Leader gone: enumerate the group. On Linux only members started no earlier than the original
+      leader count (members of the original group were all created after it), and records from a
+      previous boot are ignored; other platforms (ps) lack both filters and match on the group id only.
+    Residual risk: if the original leader exited, its pid was reused by a new group leader and that
+    leader also exited, leftover members of the two groups cannot be told apart."""
+    if not pgid or not start:
+        return False
+    if HAVE_PROC and not start.startswith(BOOT_ID + ':'):
+        return False
+    cur = proc_start(pgid)
+    if cur == UNKNOWN:
+        return None
+    if cur is not None:
+        return cur == start
+    members = group_members(pgid)
+    if members is None:
+        return None
+    if HAVE_PROC:
+        leader_ticks = int(start.rsplit(':', 1)[1])
+        members = [m for m in members if m[1] >= leader_ticks]
+    return bool(members)
+
+
+def kill_task_procs(meta, grace=CANCEL_GRACE):
+    """Terminate the helper's whole process group and the worker: SIGTERM first, then SIGKILL. Returns how many are still alive (or unknown)."""
+    helper = (meta.get('child_pid'), meta.get('child_start'))
+    worker = (meta.get('pid'), meta.get('pid_start'))
+    if worker[0] == os.getpid():
+        worker = (None, None)
+
+    def alive():
+        # an unknown state (None) counts as alive: it cannot be used to declare reaping complete
+        return [n for n, ok in (('helper', group_alive(*helper)), ('worker', proc_alive(*worker))) if ok is not False]
+
+    left = None
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2)):
+        if not alive():
+            left = 0
+            break
+        with contextlib.suppress(OSError):
+            if group_alive(*helper) is True:   # only signal processes whose identity is confirmed
+                os.killpg(helper[0], sig)
+        with contextlib.suppress(OSError):
+            if proc_alive(*worker) is True:
+                os.kill(worker[0], sig)
+        deadline = now() + wait
+        while now() < deadline and alive():
+            time.sleep(0.1)
+    if left is None:
+        left = len(alive())
+    if os.environ.get('ALT_AGENT_FAULT') == 'reap-incomplete':   # test: reaping can never be confirmed
+        left = max(left, 1)
+    return left
+
+
+# --------------------------------------------------------------------------- configuration
+
+def load_config():
+    path = DATA / 'config.toml'
+    try:
+        if path.exists():
+            raw, source = tomllib.loads(path.read_text(encoding='utf-8')), str(path)
+        else:
+            raw, source = tomllib.loads(DEFAULT_CONFIG), 'built-in default (%s does not exist)' % path
+    except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as e:
+        raise Refuse('cannot parse config file %s: %s' % (path, e))
+    return validate_config(raw, source)
+
+
+def validate_config(raw, source):
+    def bad(msg):
+        raise Refuse('invalid config (%s): %s' % (source, msg))
+
+    def is_str_list(v):
+        return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+    known = {'selectable', 'wait', 'record', 'retention', 'max_rounds', 'profiles'}
+    for k in raw:
+        if k in ('roles', 'projects', 'default'):
+            bad('%s is no longer used: list the profiles the AI may pick in selectable; every new conversation '
+                'names one with --profile; remove it' % ('[%s]' % k if k != 'default' else k))
+        if k not in known:
+            bad('unknown config key %r' % k)
+    raw_profiles = raw.get('profiles', {})
+    if not isinstance(raw_profiles, dict):
+        bad('profiles must be a table ([profiles.<name>])')
+    profiles = {}
+    for name, p in raw_profiles.items():
+        if not name.strip():
+            bad('profile names must not be empty')
+        if not isinstance(p, dict):
+            bad('profiles.%s must be a table' % name)
+        for k in p:
+            if k == 'caps':
+                bad('profiles.%s.caps is no longer used: every profile serves ask and review, and a profile can resume '
+                    'unless it is a command profile without a resume template; remove the field' % name)
+            if k == 'family':
+                bad('profiles.%s.family is no longer used: describe the helper in note; remove the field' % name)
+            if k not in ('executor', 'command', 'resume', 'modes', 'model', 'args', 'version', 'network', 'note'):
+                bad('profiles.%s has unknown field %r' % (name, k))
+        if not isinstance(p.get('executor'), str) or p['executor'] not in ADAPTERS:
+            bad('profiles.%s.executor must be one of %s' % (name, '/'.join(ADAPTERS)))
+        for k in ('command', 'resume', 'model', 'version', 'note'):
+            if k in p and not isinstance(p[k], str):
+                bad('profiles.%s.%s must be a string' % (name, k))
+        cmd = p.get('command')
+        if p['executor'] == 'command':
+            templates = {k: p[k] for k in ('command', 'resume') if k in p}
+            if not (cmd or '').strip():
+                bad('profiles.%s.command is required: the bash command (or script) for a first round' % name)
+            if 'resume' in p and not p['resume'].strip():
+                bad('profiles.%s.resume must not be empty' % name)
+            modes = p.get('modes')
+            if (not isinstance(modes, dict) or not modes or any(m not in MODES for m in modes)
+                    or not all(isinstance(v, str) for v in modes.values())):
+                bad('profiles.%s.modes is required: a table of the supported modes (%s) and the arguments {mode} '
+                    'becomes for each, e.g. { plan = "--mode plan" }' % (name, '/'.join(MODES)))
+            if any(v.strip() for v in modes.values()):
+                for k, t in templates.items():
+                    if 'mode' not in CommandAdapter.tokens(t):   # otherwise the mode's arguments would be dropped silently
+                        bad('profiles.%s.%s has no {mode}, but modes gives arguments for it' % (name, k))
+            if 'resume' in p:
+                for k, t in templates.items():
+                    if 'session' not in CommandAdapter.tokens(t):   # the id alt-agent records must be the one the helper really uses
+                        bad('profiles.%s.%s has no {session}, which a profile with a resume template needs' % (name, k))
+            for k in ('model', 'args', 'version'):
+                if k in p:
+                    bad('profiles.%s.%s is not used by command profiles: put everything in command' % (name, k))
+        else:
+            for k in ('modes', 'resume'):
+                if k in p:
+                    bad('profiles.%s.%s applies only to command profiles' % (name, k))
+            if cmd and '/' in cmd and not os.path.isabs(os.path.expanduser(cmd)):
+                bad('profiles.%s.command must be an absolute path or a command name on PATH (not a relative path)' % name)
+            cmd = os.path.expanduser(cmd) if cmd else None
+        if p.get('network', True) is not True:   # older configs: true is accepted and ignored
+            bad('profiles.%s.network is no longer supported: network access follows --mode and the executor\'s own '
+                'settings; remove the field (refused rather than ignored, so no profile silently goes online)' % name)
+        args = p.get('args', [])
+        if not is_str_list(args):
+            bad('profiles.%s.args must be an array of strings' % name)
+        prof = {'name': name, 'executor': p['executor'], 'command': cmd, 'resume': p.get('resume'), 'modes': p.get('modes'),
+                'model': p.get('model'), 'args': args,
+                'version': p.get('version', ''), 'note': p.get('note', '')}
+        err = ADAPTERS[p['executor']].validate(prof)
+        if err:
+            bad('profiles.%s: %s' % (name, err))
+        profiles[name] = prof
+    if not profiles:
+        bad('no profile is set up yet: run alt-agent config edit, or start from alt-agent config --default (its '
+            'examples are commented out), and list the profiles the AI may pick in selectable')
+
+    selectable = raw.get('selectable', [])
+    if not is_str_list(selectable):
+        bad('selectable must be an array of strings')
+    for s in selectable:
+        if s not in profiles:
+            bad('selectable refers to a nonexistent profile %r' % s)
+    if not selectable:
+        bad('selectable is empty: list the profiles the AI may pick (every new conversation names one with --profile)')
+    selectable = list(dict.fromkeys(selectable))
+
+    record = raw.get('record', 'full')
+    if record not in ('full', 'lean'):
+        bad('record must be full or lean')
+    ret = raw.get('retention', {})
+    if not isinstance(ret, dict) or set(ret) - {'days', 'log_max'}:
+        bad('retention may only contain days and log_max')
+    days = ret.get('days', 30)
+    if not isinstance(days, (int, float)) or isinstance(days, bool) or not math.isfinite(days) or days <= 0:
+        bad('retention.days must be a positive number')
+    max_rounds = raw.get('max_rounds', 5)
+    if not isinstance(max_rounds, int) or isinstance(max_rounds, bool) or max_rounds < 1:
+        bad('max_rounds must be an integer of at least 1')
+    return {'source': source, 'selectable': selectable, 'wait': parse_duration(raw.get('wait', '60s'), 'wait'),
+            'record': record, 'days': float(days), 'log_max': parse_size(ret.get('log_max', '1MB'), 'retention.log_max'),
+            'max_rounds': max_rounds, 'profiles': profiles}
+
+
+def profile_lines(cfg):
+    """One line per selectable profile: name, modes, whether it can resume, and its note."""
+    return ['  %s  modes: %s; %s  %s' % (name, ', '.join(cfg['profiles'][name]['modes'] or MODES),
+                                       'resume' if can_resume(cfg['profiles'][name]) else 'no resume',
+                                       cfg['profiles'][name]['note'])
+            for name in cfg['selectable']]
+
+
+def pick_profile(cfg, requested):
+    """The profile a new conversation names with --profile: there is no default, so the choice is always explicit."""
+    if requested is None:
+        why = 'a new conversation needs --profile'
+    elif requested not in cfg['profiles']:
+        why = 'profile %r does not exist' % requested
+    elif requested not in cfg['selectable']:
+        why = 'profile %r is not in selectable and cannot be chosen' % requested
+    else:
+        return cfg['profiles'][requested]
+    raise Refuse('%s. Selectable profiles:\n%s' % (why, '\n'.join(profile_lines(cfg))))
+
+
+def can_resume(prof):
+    """Built-in executors resume natively; a command profile needs a resume template."""
+    return prof['executor'] != 'command' or bool(prof.get('resume'))
+
+
+# --------------------------------------------------------------------------- working directory and scope
+
+def git_root(cwd):
+    try:
+        r = subprocess.run(['git', '-C', str(cwd), 'rev-parse', '--show-toplevel'], capture_output=True,
+                           timeout=10, env=git_env())
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = r.stdout[:-1] if r.stdout.endswith(b'\n') else r.stdout   # the path as is (it may end in a space)
+    return Path(os.fsdecode(out)).resolve() if r.returncode == 0 and out else None
+
+
+def workdir_here():
+    """The helper's working directory for a first round: the root of the git work tree containing the current
+    directory, otherwise the current directory itself. A resume keeps its conversation's working directory."""
+    cwd = Path.cwd().resolve()
+    return git_root(cwd) or cwd
+
+
+def host_scope():
+    """(scope, the variable it came from): the host's own session id, if it exposes one."""
+    for var, kind in (('CLAUDE_CODE_SESSION_ID', 'claude-code'), ('CODEX_THREAD_ID', 'codex')):
+        if os.environ.get(var):
+            return '%s-%s' % (kind, os.environ[var]), var
+    return None, None
+
+
+class Ctx:
+    """Who is calling and from where. scope groups the tasks that labels, last and status look at: the host
+    session, or (when the host exposes no session id) the working directory. Nothing is written here."""
+    def __init__(self):
+        self.workdir = workdir_here()
+        self.scope, self.scope_source = host_scope()
+        if not self.scope:
+            self.scope = 'dir-%s' % sha256(str(self.workdir))[:16]
+
+
+# --------------------------------------------------------------------------- locating tasks and their state
+
+def find_task(tid):
+    d = DATA / 'tasks' / tid
+    return d if TASK_ID_RE.match(tid or '') and (d / 'meta.json').exists() else None
+
+
+def find_task_dir(tid):
+    """Find a task by directory without requiring meta.json (to detect "published but record missing")."""
+    d = DATA / 'tasks' / tid
+    return d if TASK_ID_RE.match(tid or '') and d.is_dir() else None
+
+
+def list_tasks(scope=None):
+    """Task directories and metadata (of one scope, or all), newest submission first."""
+    out = []
+    tasks = DATA / 'tasks'
+    if tasks.is_dir():
+        for d in tasks.iterdir():
+            if d.is_dir() and not d.name.startswith('.'):
+                meta = read_json(d / 'meta.json')
+                if meta and (scope is None or meta.get('scope') == scope):
+                    out.append((d, meta))
+    out.sort(key=lambda x: num(x[1].get('submitted_at')), reverse=True)
+    return out
+
+
+def resolve_ref(ref, ctx, tier=None):
+    """A task id (global), a label (the newest with that label in this scope) or last (the most recent in this
+    scope, optionally of one tier)."""
+    if TASK_ID_RE.match(ref):
+        d = find_task(ref)
+        if not d:
+            raise Refuse('task %s not found (it may have been cleaned up after the retention period)' % ref)
+        return d
+    if ref == 'last':
+        for d, meta in list_tasks(ctx.scope):
+            if tier is None or meta.get('tier') == tier:
+                return d
+        raise Refuse('no %stask yet in this scope (%s)' % (tier + ' ' if tier else '', ctx.scope))
+    if not LABEL_RE.match(ref):
+        raise Refuse('not a valid task id or label: %r' % ref)
+    for d, meta in list_tasks(ctx.scope):
+        if meta.get('label') == ref:
+            return d
+    raise Refuse('no task labelled %r in this scope (%s); use the task id instead (see alt-agent status --all)' % (ref, ctx.scope))
+
+
+def resolve_any(ref):
+    return resolve_ref(ref, None if TASK_ID_RE.match(ref) else Ctx())
+
+
+def worker_gone(meta):
+    if meta.get('pid'):
+        return proc_alive(meta['pid'], meta.get('pid_start')) is False   # unknown is not dead; retry later
+    return now() - (num(meta.get('submitted_at')) or now()) > REGISTER_GRACE
+
+
+def finalize_files(tdir, meta):
+    """Bring the task directory to the file set required by the record level (idempotent). Called once the
+    executor output has been parsed: full keeps input, log and stdout (each log truncated to log_max), lean
+    deletes them. reply.md exists only for done tasks, so a reply left by a worker that died before publishing
+    done is removed."""
+    full = meta.get('record', 'full') == 'full'
+    names = ['last-message.txt'] + ([] if full else ['input.md', 'log.txt', 'stdout.txt'])
+    if meta.get('status') != 'done':
+        names.append('reply.md')
+    for name in names:
+        with contextlib.suppress(OSError):
+            (tdir / name).unlink()
+    if full:
+        for name in ('log.txt', 'stdout.txt'):
+            truncate_log(tdir / name, meta.get('log_max') or 1024 ** 2)
+
+
+def drop_orphan_reply(tdir):
+    """Before a running task is published as failed / cancelled: a reply its worker may have written before dying is
+    removed now, not only once reaping completes (which may take several attempts)."""
+    with contextlib.suppress(OSError):
+        (tdir / 'reply.md').unlink()
+
+
+def reap(tdir):
+    """Reap a task whose final state (cancelled / failed) is decided but which may still have processes:
+    terminate them, tidy the files and clear reap_pending. The task lock is not held while terminating
+    (the worker needs it to finish); the final state is already on disk, so the worker will not start a
+    new helper. Returns the number of processes still alive."""
+    meta = read_json(tdir / 'meta.json', {}) or {}
+    if not meta.get('reap_pending'):
+        return 0
+    if meta.get('status') == 'done':   # the reply was produced; only leftovers of the helper group need reaping, the worker is exiting or gone
+        left = kill_task_procs({'child_pid': meta.get('child_pid'), 'child_start': meta.get('child_start')}, grace=2)
+    else:
+        left = kill_task_procs(meta)
+    with task_lock(tdir):
+        meta = read_json(tdir / 'meta.json', {}) or {}
+        if not meta.get('reap_pending'):
+            return 0
+        if left:
+            meta['reap_error'] = '%d process(es) have not exited yet; run alt-agent cancel %s again' % (left, meta.get('id'))
+        else:
+            finalize_files(tdir, meta)
+            meta.pop('reap_pending', None)
+            meta.pop('reap_error', None)
+        write_json(tdir / 'meta.json', meta)
+    return left
+
+
+def refresh(tdir):
+    """Read a task's state. Marks it failed if the worker is gone while the status is still running; continues any unfinished reaping."""
+    meta = read_json(tdir / 'meta.json', {}) or {}
+    if meta.get('status') == 'running' and worker_gone(meta):
+        with task_lock(tdir):
+            meta = read_json(tdir / 'meta.json', {}) or {}
+            if meta.get('status') == 'running' and worker_gone(meta):
+                drop_orphan_reply(tdir)   # before the final state, so an interruption cannot leave it behind
+                meta.update(status='failed', ended_at=now(), reap_pending=True,
+                            error='the worker process is gone (interrupted, crashed or the machine rebooted)')
+                write_json(tdir / 'meta.json', meta)
+    if meta.get('reap_pending'):
+        reap(tdir)
+        meta = read_json(tdir / 'meta.json', {}) or {}
+    return meta
+
+
+# --------------------------------------------------------------------------- conversation (resume chain) state
+
+def conv_key(executor, session_id):
+    return sha256('%s:%s' % (executor, session_id))[:24]
+
+
+def conv_path(key):
+    return DATA / 'conversations' / (key + '.json')
+
+
+def ensure_conv(meta):
+    """Record the conversation once its first round is done (left alone if it exists): {rounds, last_task}.
+    Rounds are counted per conversation, not per referenced task; a resume rewrites the record when it
+    reserves its round, and the record's mtime serves as its last update for cleanup. Everything else
+    (profile, working directory, executor) comes from the tasks themselves."""
+    if meta.get('resume_session') or meta.get('status') != 'done' or not meta.get('session_id'):
+        return
+    path = conv_path(conv_key((meta.get('exec') or {}).get('executor'), meta['session_id']))
+    with state_lock():
+        if path.exists():
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(path, {'rounds': 1, 'last_task': meta.get('id')})
+
+
+# --------------------------------------------------------------------------- cleanup
+
+def truncate_log(path, limit):
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return
+    if size <= limit:
+        return
+    half = limit // 2
+    with open(path, 'rb') as f:
+        head = f.read(half)
+        f.seek(size - half)
+        tail = f.read()
+    marker = ('\n\n... [log exceeded %d bytes; %d bytes cut from the middle] ...\n\n' % (limit, size - 2 * half)).encode()
+    tmp = path.with_suffix('.trunc.tmp')
+    tmp.write_bytes(head + marker + tail)
+    os.replace(tmp, path)
+
+
+def maybe_cleanup(cfg):
+    stamp = DATA / '.cleanup-stamp'
+    try:
+        with state_lock():   # check and touch together, so concurrent calls do not both run a cleanup
+            if stamp.exists() and now() - stamp.stat().st_mtime < CLEANUP_INTERVAL:
+                return
+            stamp.touch()
+    except OSError:
+        return
+    cutoff = now() - cfg['days'] * 86400
+    tasks = DATA / 'tasks'
+    for tdir in list(tasks.iterdir()) if tasks.is_dir() else []:
+        try:   # one task at a time: a damaged record must not stop the rest of the cleanup
+            if tdir.name.startswith('.tmp-'):   # an unfinished assembly, gone after a day
+                if tdir.stat().st_mtime < now() - 86400:
+                    shutil.rmtree(tdir, ignore_errors=True)
+                continue
+            if not (tdir / 'meta.json').exists():   # a damaged record is left alone: a resume refuses past it
+                continue
+            meta = refresh(tdir)
+            last = num(meta.get('ended_at')) or num(meta.get('submitted_at'))
+            if meta.get('status') in FINAL and not meta.get('reap_pending') and last < cutoff:
+                shutil.rmtree(tdir, ignore_errors=True)
+        except (OSError, Refuse):
+            continue
+    for path in DATA.glob('conversations/*.json'):
+        with contextlib.suppress(OSError, Refuse), state_lock():
+            conv = read_json(path, {}) or {}
+            last = find_task(conv.get('last_task') or '')
+            lm = (read_json(last / 'meta.json', {}) or {}) if last else {}
+            if lm.get('status') == 'running' or lm.get('reap_pending'):
+                continue   # only the last round of a conversation can be active
+            if max(path.stat().st_mtime, num(lm.get('ended_at'))) >= cutoff:
+                continue   # the record's mtime is its last reservation; the last round may have ended later
+            path.unlink()
+
+
+# --------------------------------------------------------------------------- executor adapters
+
+def git_env():
+    return {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
+
+
+def helper_env():
+    env = {k: v for k, v in git_env().items() if k not in HELPER_ENV_DROP}
+    env['ALT_AGENT_DEPTH'] = '1'
+    return env
+
+
+class CodexAdapter:
+    """codex exec: the permission mode maps to codex's own sandbox and approval settings; codex generates the
+    session id, parsed from --json events. `codex exec resume` accepts neither -s/-C nor --approve-for-me, so
+    the mode is always set with -c (every round sets all three keys, so a resume never inherits the previous
+    round's settings) and the working directory is the process cwd."""
+
+    MODE_ARGS = {
+        'plan': ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', '-c', 'approvals_reviewer="user"'],
+        'edit': ['-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="never"', '-c', 'approvals_reviewer="user"'],
+        'auto': ['-c', 'sandbox_mode="workspace-write"', '-c', 'approval_policy="on-request"', '-c', 'approvals_reviewer="auto_review"'],
+        'danger': ['--dangerously-bypass-approvals-and-sandbox'],
+    }
+
+    @staticmethod
+    def validate(prof):
+        return None
+
+    @staticmethod
+    def preset_session():
+        return None   # codex generates the session id itself
+
+    @staticmethod
+    def doctor(prof):
+        """Returns [(passed, description)]. Read-only checks; no model call."""
+        binary = prof.get('command') or 'codex'
+        path = shutil.which(binary)
+        if not path:
+            return [(False, 'executable %s not found' % binary)]
+        out = [(True, 'executable %s' % path)]
+        rc, ver, err = probe_version(binary)
+        out.append((rc == 0 and bool(ver), 'version %s' % (ver or '(unavailable: exit code %s %s)' % (rc, err[:200]))))
+        if prof.get('version') and rc == 0 and prof['version'] not in ver:
+            out.append((False, 'profile records version %s but the installed one is %s; re-check the arguments, then update the profile' % (prof['version'], ver)))
+        need = ('--json', '--output-last-message', '--skip-git-repo-check', '--config', '--dangerously-bypass-approvals-and-sandbox')
+        for sub in (['exec'], ['exec', 'resume']):
+            rc, text, _ = run_capture([binary, *sub, '--help'])
+            missing = [f for f in need if f not in text]
+            out.append((rc == 0 and not missing, 'codex %s options %s' % (
+                ' '.join(sub), 'complete' if rc == 0 and not missing else 'missing: %s' % ', '.join(missing or ['(--help failed)']))))
+        home = Path(os.environ.get('CODEX_HOME') or (real_home() / '.codex'))
+        out.append(((home / 'auth.json').exists(), 'login credentials %s%s' % (home / 'auth.json',
+                                                                         '' if (home / 'auth.json').exists() else ' missing')))
+        return out
+
+    @classmethod
+    def command(cls, prof, meta, tdir):
+        common = ['--json', '-o', str(tdir / 'last-message.txt'), '--skip-git-repo-check',
+                  *cls.MODE_ARGS[meta.get('mode') or 'plan']]
+        if prof.get('model'):
+            common += ['-m', prof['model']]
+        common += prof.get('args') or []
+        binary = prof.get('command') or 'codex'
+        if meta.get('resume_session'):
+            return [binary, 'exec', 'resume', *common, meta['resume_session'], '-']
+        return [binary, 'exec', *common, '-']
+
+    @staticmethod
+    def parse(tdir, rc):
+        """Parse the JSONL line by line (without loading it all into memory). Success requires turn.completed;
+        the final reply comes from the -o file, falling back to the last agent_message only if it is missing."""
+        session_id, last_text, errors, completed = None, None, [], False
+        with contextlib.suppress(OSError), open(tdir / 'stdout.txt', encoding='utf-8', errors='replace') as f:
+            for line in f:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                etype = ev.get('type', '')
+                if not session_id and isinstance(ev.get('thread_id'), str) and ev['thread_id']:
+                    session_id = ev['thread_id']
+                if etype == 'turn.completed':
+                    completed = True
+                item = ev.get('item') if isinstance(ev.get('item'), dict) else {}
+                if etype == 'item.completed' and item.get('type') == 'agent_message' and isinstance(item.get('text'), str):
+                    last_text = item['text']
+                if etype in ('error', 'turn.failed'):
+                    err = ev.get('error')
+                    msg = ev.get('message') or (err.get('message') if isinstance(err, dict) else err)
+                    if msg:
+                        errors.append(str(msg))
+        reply = None
+        with contextlib.suppress(OSError):
+            reply = read_text(tdir / 'last-message.txt')
+        if not (reply and reply.strip()) and completed:
+            reply = last_text
+        if rc != 0:
+            error = '; '.join(dict.fromkeys(errors)) or 'codex exit code %s' % rc
+        elif not completed:
+            error = '; '.join(dict.fromkeys(errors)) or 'codex did not report the turn as completed (no turn.completed)'
+        elif not (reply and reply.strip()):
+            error = 'the helper gave no reply'
+        else:
+            error = None
+        return {'reply': reply, 'session_id': session_id, 'error': error}
+
+
+class CommandAdapter:
+    """Any other CLI, local or remote: a bash command (or the user's own script) run in the working directory.
+    The profile gives a template for the first round (command) and, to support resumes, one for resumes
+    (resume). alt-agent replaces exactly two tokens: {session} with the helper session id (generated by
+    alt-agent on the first round, the recorded one on resumes) and {mode} with the profile's arguments for
+    the round's mode (modes = { <mode> = "<arguments>" }, which also lists the supported modes). The prompt
+    arrives on stdin; stdout is the reply; a non-zero exit is a failure (stderr goes to log.txt). Whether a
+    mode is really enforced is up to the command."""
+
+    @staticmethod
+    def validate(prof):
+        return None   # the command-specific fields are checked in validate_config
+
+    @staticmethod
+    def preset_session():
+        return str(uuid.uuid4())
+
+    @staticmethod
+    def doctor(prof):
+        bash = shutil.which('bash')
+        if not bash:
+            return [(False, 'bash not found')]
+        out = [(True, 'bash %s; modes: %s; resume: %s' % (bash, ', '.join(prof['modes']), 'yes' if prof.get('resume') else 'no'))]
+        for field in ('command', 'resume'):
+            for mode, args in prof['modes'].items() if prof.get(field) else ():
+                rc, _, err = run_capture([bash, '-n', '-c', CommandAdapter.fill(prof[field], args, str(uuid.uuid4()))])
+                out.append((rc == 0, '%s syntax (mode %s) %s' % (field, mode, 'ok' if rc == 0 else 'error: %s' % err.strip()[:300])))
+        return out
+
+    TOKEN = re.compile(r'(?<!\$)\{(mode|session)\}')   # ${mode} is bash's own parameter expansion, not a token
+
+    @classmethod
+    def tokens(cls, template):
+        return {m.group(1) for m in cls.TOKEN.finditer(template)}
+
+    @classmethod
+    def fill(cls, template, mode_args, session):
+        """Replace the two tokens in one pass (so a mode's arguments are never substituted again); any other
+        braces (${VAR}, {a,b}) are left to bash."""
+        return cls.TOKEN.sub(lambda m: mode_args if m.group(1) == 'mode' else session, template)
+
+    @staticmethod
+    def command(prof, meta, tdir):
+        resume = meta.get('resume_session')
+        template = prof['resume'] if resume else prof['command']
+        return ['bash', '-c', CommandAdapter.fill(template, prof['modes'][meta.get('mode') or 'plan'],
+                                                  resume or meta.get('preset_session') or '')]
+
+    @staticmethod
+    def parse(tdir, rc):
+        reply, error = '', None
+        if rc == 0:   # on failure stdout is not needed (and may be huge): the error comes from the stderr tail
+            with contextlib.suppress(OSError):
+                reply = read_text(tdir / 'stdout.txt')
+        if rc != 0:
+            tail = ''
+            with contextlib.suppress(OSError), open(tdir / 'log.txt', 'rb') as f:   # keep the stderr tail in meta (lean deletes the log)
+                f.seek(max(0, f.seek(0, os.SEEK_END) - 4000))
+                tail = '\n'.join(f.read().decode('utf-8', 'replace').strip().splitlines()[-10:])[-1500:]
+            error = 'command exit code %s%s' % (rc, ': ' + tail if tail else '')
+        elif not reply.strip():
+            error = 'the helper gave no reply'
+        return {'reply': reply, 'session_id': None, 'error': error}
+
+
+class ClaudeAdapter:
+    """claude -p: the permission mode maps to --permission-mode, passed explicitly every round (a resume with
+    -r would otherwise restore the previous mode). The helper loads the user's usual Claude Code setup
+    (CLAUDE.md, skills, MCP, hooks). alt-agent generates the session id up front and passes it with
+    --session-id; resume uses -r. The output is json, written once when the helper finishes; the reply is
+    its result event."""
+
+    PERMISSION = {'plan': 'plan', 'edit': 'acceptEdits', 'auto': 'auto', 'danger': 'bypassPermissions'}
+
+    @staticmethod
+    def validate(prof):
+        return None
+
+    @staticmethod
+    def preset_session():
+        return str(uuid.uuid4())
+
+    @classmethod
+    def doctor(cls, prof):
+        binary = prof.get('command') or 'claude'
+        path = shutil.which(binary)
+        if not path:
+            return [(False, 'executable %s not found' % binary)]
+        out = [(True, 'executable %s' % path)]
+        rc, ver, err = probe_version(binary)
+        out.append((rc == 0 and bool(ver), 'version %s' % (ver or '(unavailable: exit code %s %s)' % (rc, err[:200]))))
+        if prof.get('version') and rc == 0 and prof['version'] not in ver:
+            out.append((False, 'profile records version %s but the installed one is %s; re-check the arguments, then update the profile' % (prof['version'], ver)))
+        rc, text, _ = run_capture([binary, '--help'])
+        need = ('--session-id', '--permission-mode', '--output-format', '--resume')
+        missing = [f for f in need if f not in text]
+        out.append((rc == 0 and not missing, 'claude options %s' % (
+            'complete' if rc == 0 and not missing else 'missing: %s' % ', '.join(missing or ['(--help failed)']))))
+        return out
+
+    @classmethod
+    def command(cls, prof, meta, tdir):
+        cmd = [prof.get('command') or 'claude', '-p', '--output-format', 'json',
+               '--permission-mode', cls.PERMISSION[meta.get('mode') or 'plan']]
+        if prof.get('model'):
+            cmd += ['--model', prof['model']]
+        cmd += prof.get('args') or []
+        if meta.get('resume_session'):
+            cmd += ['-r', meta['resume_session']]
+        elif meta.get('preset_session'):
+            cmd += ['--session-id', meta['preset_session']]
+        return cmd
+
+    @staticmethod
+    def parse(tdir, rc):
+        """--output-format json writes one object (or array), on one line or, if the first line is just its
+        opening, over several lines. JSON lines (stream-json, e.g. from a profile's args) are read one line at a
+        time, and a line that is not JSON as a whole (e.g. a diagnostic) is skipped. The last result event is the
+        reply; the session id comes from it or from the first event carrying one. A session_writes_lost event
+        (stream-json reports it and still exits 0) is kept as a warning: the round has a reply, but a resume may
+        lack part of the conversation."""
+        st = {'data': None, 'session_id': None, 'only': None, 'seen': 0, 'lost': []}
+
+        def take(parsed):
+            for ev in parsed if isinstance(parsed, list) else [parsed]:
+                if not isinstance(ev, dict):
+                    continue
+                st['seen'] += 1
+                st['only'] = ev
+                if not st['session_id'] and isinstance(ev.get('session_id'), str) and ev['session_id']:
+                    st['session_id'] = ev['session_id']
+                if ev.get('type') == 'result':
+                    st['data'] = ev
+                elif ev.get('type') == 'system' and ev.get('subtype') == 'session_writes_lost':
+                    lost = ev.get('lost') if isinstance(ev.get('lost'), list) else []
+                    st['lost'].append('%s (%s)' % (', '.join(map(str, lost)) or 'writes', ev.get('error_code') or 'unknown error'))
+
+        path = tdir / 'stdout.txt'
+        first = ''
+        with contextlib.suppress(OSError), open(path, encoding='utf-8', errors='replace') as f:
+            first = next((ln for ln in f if ln.strip()), '')
+        try:
+            json.loads(first)
+            whole = False
+        except ValueError:   # a document that starts on a line of its own, such as "[" or "{"
+            whole = first.lstrip()[:1] in ('[', '{')
+        if whole:   # --output-format json spread over several lines: only the result, so small
+            with contextlib.suppress(OSError, ValueError):
+                take(json.loads(path.read_text(encoding='utf-8', errors='replace')))
+        else:   # JSON lines, one at a time (the transcript can be large); a line must be JSON as a whole
+            with contextlib.suppress(OSError), open(path, encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    try:
+                        take(json.loads(line))
+                    except ValueError:
+                        continue
+        data = st['data']
+        if data is None and st['seen'] == 1:   # a single object without a type (--output-format json)
+            data = st['only']
+        warning = ('claude reported lost writes: %s; a resume may lack part of this conversation' % '; '.join(st['lost'])
+                   if st['lost'] else None)
+        if not isinstance(data, dict):
+            error = ('claude output has no result event (exit code %s)' if st['seen'] else 'cannot parse claude output (exit code %s)') % rc
+            return {'reply': None, 'session_id': st['session_id'], 'error': error, 'warning': warning}
+        reply = data.get('result') if isinstance(data.get('result'), str) else None
+        if rc != 0 or data.get('is_error'):
+            error = (reply or '').strip()[:2000] or 'claude exit code %s' % rc
+        elif not (reply and reply.strip()):
+            error = 'the helper gave no reply'
+        else:
+            error = None
+        return {'reply': reply, 'session_id': data.get('session_id') or st['session_id'], 'error': error, 'warning': warning}
+
+
+ADAPTERS = {'codex': CodexAdapter, 'claude': ClaudeAdapter, 'command': CommandAdapter}
+
+
+# --------------------------------------------------------------------------- prompt assembly (at submission)
+
+def round_note(rnd, max_rounds, previous=''):
+    if rnd >= max_rounds:
+        note = ('(alt-agent: this is round %d/%d of this conversation, and the last one; after your reply the '
+                'main session cannot ask you any further questions.)' % (rnd, max_rounds))
+    else:
+        note = '(alt-agent: this is round %d/%d of this conversation.)' % (rnd, max_rounds)
+    return note + ('\n\n' + previous if previous else '')
+
+
+def unreplied_rounds(executor, sid, cutoff):
+    """The conversation's rounds after its last reply that ended failed or cancelled, oldest first. Found by
+    scanning the task records for the conversation's native session rather than by following resume_of, so a
+    round whose publication was interrupted, or a record removed by cleanup, does not hide earlier ones. Rounds
+    past retention (cutoff) are left out, as cleanup removes them: otherwise a failed round could reappear
+    once cleanup has removed the later reply but not yet the failure. Records only; quick enough to run
+    under the state lock."""
+    mine = [m for _, m in list_tasks()
+            if (m.get('resume_session') or m.get('session_id')) == sid and (m.get('exec') or {}).get('executor') == executor
+            and isinstance(m.get('round'), int) and (num(m.get('ended_at')) or num(m.get('submitted_at'))) >= cutoff]
+    last_reply = max((m['round'] for m in mine if m.get('status') == 'done'), default=0)
+    return sorted((m for m in mine if m['round'] > last_reply and m.get('status') in ('failed', 'cancelled')),
+                  key=lambda m: m['round'])
+
+
+def unreplied_note(rounds):
+    """Told to the helper on a resume: how the rounds since its last reply ended. child_pid records alt-agent's
+    attempt to launch the helper (the executor may still have failed to start), so such a round may have been
+    received and partly acted on; a round without one was not."""
+    if not rounds:
+        return ''
+    parts = ['round %s %s %s' % (m.get('round'), 'was cancelled' if m.get('status') == 'cancelled' else 'failed',
+                                 'after alt-agent had tried to launch you, so you may have received its message' if m.get('child_pid')
+                                 else 'before alt-agent tried to launch you, so you did not receive its message') for m in rounds]
+    text = '(alt-agent: %s without a reply: %s.' % ('an earlier round ended' if len(rounds) == 1 else 'earlier rounds ended',
+                                                    '; '.join(parts))
+    if any(m.get('child_pid') and (m.get('mode') or 'plan') != 'plan' for m in rounds):
+        text += ' Those rounds allowed changes, so files may have been changed during them; they may also have changed since.'
+    return text + ')'
+
+
+def rounds_lead(max_rounds):
+    """Stated in the first round: how the conversation can continue. The helper cannot be reached mid-round,
+    so it knows anything it needs from the main session has to wait for its reply."""
+    if max_rounds > 1:
+        return (' The main session cannot send you anything while you work on a round; it can answer your reply in a '
+                'later round. This conversation can have at most %d rounds (including this one).' % max_rounds)
+    return (' The main session cannot send you anything while you work, and this conversation has only this one '
+            'round; the main session cannot ask you follow-up questions.')
+
+
+def mode_note(mode):
+    """Stated every round: the main session sets the mode per round, and the executor enforces it."""
+    return 'Permission mode for this round: %s (%s).' % (mode, MODES[mode])
+
+
+def context_parts(contexts, rnd):
+    """Background files attached by the caller this round, delimited so their headings stay part of the file."""
+    if not contexts:
+        return []
+    body = '\n\n'.join('### %s\n\nPath: %s\n\n<<<<<< file content begins\n%s\n>>>>>> file content ends'
+                       % (p.name, p, text.rstrip('\n')) for p, text in contexts)
+    return [('## Background material\n\n' if rnd == 1 else '## Background material added this round\n\n') + body]
+
+
+def build_prompt(question, contexts, rnd, max_rounds, mode, previous=''):
+    """Prompt for ask: the question and the background attached explicitly this round."""
+    lead = PREAMBLE['ask'] + rounds_lead(max_rounds) if rnd == 1 else round_note(rnd, max_rounds, previous)
+    parts = [lead, mode_note(mode)] + context_parts(contexts, rnd) + ['## Question\n\n' + question.strip()]
+    return '\n\n'.join(parts) + '\n'
+
+
+def build_review_prompt(goal, target, contexts, rnd, max_rounds, mode, previous=''):
+    """Prompt for review: goal + material under review + background attached explicitly this round."""
+    lead = PREAMBLE['review'] + rounds_lead(max_rounds) if rnd == 1 else round_note(rnd, max_rounds, previous)
+    parts = [lead, mode_note(mode), '## Review goal\n\n' + (goal.strip() if goal else '(same as the previous round)'),
+             ('## Under review\n\n' if rnd == 1 else '## Under review (this round)\n\n') + target]
+    return '\n\n'.join(parts + context_parts(contexts, rnd)) + '\n'
+
+
+# --------------------------------------------------------------------------- worker
+
+def cmd_run(argv):
+    """Background worker: detached from the caller's session, it starts the helper, waits and writes the result to disk."""
+    tdir = Path(argv[0])
+    me = os.getpid()
+    with task_lock(tdir):
+        meta = read_json(tdir / 'meta.json', {}) or {}
+        if meta.get('status') != 'running' or meta.get('pid'):
+            return  # cancelled before start, or already claimed by another worker
+        my_start = proc_start(me)
+        if not my_start or my_start == UNKNOWN:
+            meta.update(status='failed', ended_at=now(), error='could not determine the worker process identity; the helper was not started (%s)' % INSPECTION_HINT)
+            finalize_files(tdir, meta)
+            write_json(tdir / 'meta.json', meta)
+            return
+        meta.update(pid=me, pid_start=my_start, started_at=now())
+        write_json(tdir / 'meta.json', meta)
+
+    state = {'child': None, 'terminated': False}
+
+    def on_term(signum, frame):
+        state['terminated'] = True
+        child = state['child']
+        if child and child.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(child.pid, signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    prof = meta['exec']
+    adapter = ADAPTERS[prof['executor']]
+    rc, result = None, None
+    try:
+        cmd = adapter.command(prof, meta, tdir)
+        if not shutil.which(cmd[0]):
+            result = {'error': 'cannot start executor %s: executable not found' % cmd[0]}
+            return
+        rfd, wfd = os.pipe()
+        child = child_start = None
+        try:
+            with task_lock(tdir):
+                cur = read_json(tdir / 'meta.json', {}) or {}
+                if cur.get('status') != 'running' or cur.get('pid') != me or state['terminated']:
+                    return
+                # open the files only after confirming the task should still run, so a reaped task is not written out again
+                with open(tdir / 'input.md', 'rb') as fin, open(tdir / 'stdout.txt', 'wb') as fout, \
+                        open(tdir / 'log.txt', 'ab') as ferr:
+                    child = subprocess.Popen([sys.executable, SELF, '_gate', str(rfd), *cmd],
+                                             stdin=fin, stdout=fout, stderr=ferr, cwd=meta['workdir'],
+                                             env=helper_env(), start_new_session=True, pass_fds=(rfd,))
+                state['child'] = child
+                child_start = proc_start(child.pid)
+                if not child_start or child_start == UNKNOWN:
+                    # no identity, no release: closing the write end makes the gate read EOF and exit without running the real command
+                    os.close(wfd)
+                    wfd = None
+                    child.wait()
+                    result = {'error': 'could not determine the helper process identity; the helper was not started (%s)' % INSPECTION_HINT}
+                    return
+                cur.update(child_pid=child.pid, child_start=child_start)
+                write_json(tdir / 'meta.json', cur)
+                os.write(wfd, b'1')   # identity recorded: release the helper
+            rc = child.wait()
+            # after the helper (group leader) exits, terminate any children it left in the group; only then is the round finished
+            left = kill_task_procs({'child_pid': child.pid, 'child_start': child_start}, grace=2)
+        finally:
+            for fd in (rfd, wfd):
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+        result = adapter.parse(tdir, rc)
+        if state['terminated'] and not result.get('error'):
+            result['error'] = 'the worker received a termination signal'
+        if left:
+            result['reap_left'] = left
+    except Exception as e:  # record unexpected errors so the task never stays running forever
+        result = {'error': 'worker exception: %s: %s' % (type(e).__name__, e)}
+    finally:
+        finish(tdir, me, rc, result)
+
+
+def finish(tdir, me, rc, result):
+    with task_lock(tdir):
+        meta = read_json(tdir / 'meta.json', {}) or {}
+        if result is None or meta.get('status') != 'running' or meta.get('pid') != me:
+            if not meta.get('reap_pending'):   # cancelled or decided elsewhere; if reaping is pending, the reaper tidies up
+                finalize_files(tdir, meta)
+            return
+        ok = not result.get('error')
+        if ok:
+            # the reply first, then the final state: meta.json decides, so an interruption in between leaves a
+            # running task that recovery marks failed (finalize_files then removes the orphaned reply)
+            with open(tdir / 'reply.md', 'w', encoding='utf-8', newline='') as f:   # meta.json decides, so no
+                f.write(result.get('reply') or '')                                    # temporary file to leave behind
+            fault('finish-after-reply')
+        meta.update(status='done' if ok else 'failed', ended_at=now(), exit_code=rc,
+                    session_id=result.get('session_id') or meta.get('resume_session') or meta.get('preset_session'))
+        if not ok:
+            meta['error'] = result.get('error')
+        if result.get('warning'):
+            meta['warning'] = result['warning']
+        if result.get('reap_left'):
+            # the helper exited but processes remain in its group (or their state is unknown): keep the result,
+            # mark for reaping; no resume until reaping completes
+            meta.update(reap_pending=True, reap_error='%d process(es) not confirmed to have exited after the helper did; run alt-agent cancel %s to retry'
+                        % (result['reap_left'], meta.get('id')))
+        finalize_files(tdir, meta)   # tidy files before publishing the final state, so callers see a stable file set
+        write_json(tdir / 'meta.json', meta)
+    ensure_conv(meta)
+
+
+# --------------------------------------------------------------------------- submission and output
+
+def check_depth():
+    if os.environ.get('ALT_AGENT_DEPTH'):
+        raise Refuse('called from an alt-agent helper (ALT_AGENT_DEPTH is set): helpers must not call alt-agent')
+
+
+def new_task_id(tier):
+    """Called under the state lock, so two submissions cannot both take the same id."""
+    for _ in range(10):
+        tid = '%s-%s-%s' % (time.strftime('%Y%m%d'), tier, secrets.token_hex(3))
+        if not find_task_dir(tid):
+            return tid
+    raise Fail('could not generate a unique task id')
+
+
+def publish_task(tid, tier, meta, prompt):
+    """Atomically publish the task directory (without starting the worker); the caller holds the state lock.
+    Returns (task directory, open log file): the log is opened before publication, so if the task is
+    immediately cancelled and reaped, later writes land in the deleted file and log.txt is not recreated."""
+    tasks = DATA / 'tasks'
+    tasks.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix='.tmp-', dir=str(tasks)))
+    (tmp / 'input.md').write_text(prompt, encoding='utf-8')
+    write_json(tmp / 'meta.json', {'id': tid, 'tier': tier, 'status': 'running', 'submitted_at': now(), **meta})
+    (tmp / 'lock').touch()
+    log = open(tmp / 'log.txt', 'ab')
+    os.rename(tmp, tasks / tid)
+    return tasks / tid, log
+
+
+def dispatch(tdir, log):
+    with log:
+        subprocess.Popen([sys.executable, SELF, '_run', str(tdir)],
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                         cwd=str(DATA), env={**os.environ, 'ALT_AGENT_HOME': str(DATA)})
+
+
+def wait_for(tdir, seconds):
+    deadline = now() + seconds
+    while True:
+        meta = refresh(tdir)
+        if not meta or meta.get('status') in FINAL or now() >= deadline:   # no record: report() refuses
+            return meta
+        time.sleep(min(0.5, max(0.05, deadline - now())))
+
+
+def rounds_text(meta, cfg):
+    return '%s/%s' % (meta.get('round', 1), meta.get('max_rounds') or cfg['max_rounds'])
+
+
+def activity_text(tdir):
+    """What the running helper has written so far, as facts: size and age of its output files. Whether they grow
+    as it works depends on the executor (codex writes events to stdout.txt as it works; claude writes it when it
+    finishes; a command profile writes what its command prints)."""
+    parts, t = [], now()
+    for name in ('stdout.txt', 'log.txt'):
+        try:
+            st = (tdir / name).stat()
+        except OSError:
+            continue
+        parts.append('%s %s, last written %s ago' % (name, fmt_size(st.st_size), fmt_dur(t - st.st_mtime))
+                     if st.st_size else '%s empty' % name)
+    return 'output so far (%s): %s' % (tdir, '; '.join(parts) or 'none yet')
+
+
+def delivery_note(meta):
+    """For a round that ended failed or cancelled: whether alt-agent had tried to launch its helper (child_pid
+    recorded), so whether the helper may have received the round and acted on it."""
+    if not meta.get('child_pid'):
+        return 'note: alt-agent had not tried to launch the helper for this round, so it did not receive it'
+    mode = meta.get('mode') or 'plan'
+    return ('note: alt-agent had tried to launch the helper for this round, so it may have received it and acted on part of it%s'
+            % ('' if mode == 'plan' else ' (in %s mode it may have changed files)' % mode))
+
+
+def report(tdir, meta, cfg):
+    """Print the task result to stdout and return the exit code."""
+    if not meta.get('id'):
+        raise Refuse('the record of task %s is gone (cleaned up) or damaged' % Path(tdir).name)
+    status = meta.get('status')
+    start = num(meta.get('started_at')) or num(meta.get('submitted_at')) or now()
+    elapsed = (num(meta.get('ended_at')) or now()) - start
+    if status == 'running':
+        print('[%s] running  %s' % (meta['id'], fmt_dur(elapsed)))
+        print('Not finished within the wait time; the task keeps running in the background. Continue waiting: alt-agent wait %s' % meta['id'])
+        print(activity_text(tdir))
+        return EXIT_RUNNING
+    head = '[%s] %s  %s  profile: %s  mode: %s' % (meta['id'], status, fmt_dur(elapsed), meta.get('profile'), meta.get('mode') or 'plan')
+    if meta.get('label'):
+        head += '  label: %s' % meta['label']
+    print(head)
+    if status == 'done':
+        try:
+            reply = read_text(tdir / 'reply.md')
+        except OSError as e:
+            print('error: the task record is damaged: it is done but its reply cannot be read (%s)' % e)
+            return EXIT_FAIL
+        sys.stdout.write(reply if reply.endswith('\n') else reply + '\n')
+        if meta.get('warning'):
+            print('note: %s' % meta['warning'])
+        if meta.get('reap_error'):
+            print('note: %s' % meta['reap_error'])
+        print('rounds: %s' % rounds_text(meta, cfg))
+        return EXIT_OK
+    print('error: %s' % (meta.get('error') or 'unknown error'))
+    if meta.get('warning'):
+        print('note: %s' % meta['warning'])
+    if meta.get('reap_error'):
+        print('note: %s' % meta['reap_error'])
+    if status in ('failed', 'cancelled'):
+        print(delivery_note(meta))
+    print('rounds: %s' % rounds_text(meta, cfg))
+    return EXIT_FAIL
+
+
+def exec_snapshot(prof):
+    return {k: prof[k] for k in ('executor', 'command', 'resume', 'modes', 'model', 'args')}
+
+
+def check_mode(prof, mode):
+    """Before any round is reserved or published: the mode must be one the profile's executor supports."""
+    supported = prof.get('modes') or tuple(MODES)
+    if mode not in supported:
+        raise Refuse('profile %r does not support --mode %s (supported: %s)' % (prof['name'], mode, ', '.join(supported)))
+
+
+def check_encodable(text):
+    """Before any round is reserved: everything stored or sent must be valid UTF-8 (e.g. not a file name with invalid bytes)."""
+    try:
+        text.encode('utf-8')
+    except UnicodeEncodeError:
+        raise Refuse('the request contains text that is not valid UTF-8 (for example a file name with invalid bytes)')
+
+
+def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None):
+    """Submit a new conversation or a resume; returns the task directory.
+    prepare(helper workdir) -> anything make_prompt needs that may be slow (e.g. git); it runs before the state lock.
+    make_prompt(round, limit, prepared, mode, previous='') -> prompt; it must be quick. previous (resumes only)
+    tells the helper how the rounds since its last reply ended.
+    The new round belongs to the caller's scope; a resume runs in its conversation's working directory. A resume
+    finds the current round by conversation (the executor's native session); the referenced task is only used to
+    find the conversation. Only one round per conversation may be active: if the previous round is still
+    running or its leftover processes are not yet reaped, refuse (no queueing)."""
+    mode = opts.get('--mode') or 'plan'   # set per round; a resume does not inherit it
+    check_encodable(head)
+    base = {'session_id': None, 'question_head': head[:80], 'mode': mode, 'scope': ctx.scope,
+            'record': cfg['record'], 'log_max': cfg['log_max'], 'max_rounds': cfg['max_rounds']}
+    if not opts.get('--resume'):
+        prof = pick_profile(cfg, opts.get('--profile'))
+        check_mode(prof, mode)
+        check_encodable(str(ctx.workdir))
+        # the first round states how the conversation can continue: a profile that cannot resume has only this round
+        prompt = make_prompt(1, cfg['max_rounds'] if can_resume(prof) else 1, prepare(ctx.workdir) if prepare else None, mode)
+        check_encodable(prompt)
+        meta = {**base, 'profile': prof['name'], 'workdir': str(ctx.workdir),
+                'label': label, 'resume_of': None, 'resume_session': None, 'round': 1,
+                'preset_session': ADAPTERS[prof['executor']].preset_session(), 'exec': exec_snapshot(prof)}
+        with state_lock():   # the id is unique once the task is published
+            tdir, log = publish_task(new_task_id(tier), tier, meta, prompt)
+        dispatch(tdir, log)
+        return tdir
+
+    if '--profile' in opts:
+        raise Refuse('a resume keeps the original profile; --profile is not accepted')
+    prev = refresh(resolve_ref(opts['--resume'], ctx, tier=tier))
+    if (num(prev.get('ended_at')) or num(prev.get('submitted_at'))) < now() - cfg['days'] * 86400:
+        raise Refuse('task %s is past the retention period; start a new conversation' % prev.get('id'))
+    if prev.get('tier') != tier:
+        raise Refuse('task %s is a %s; a resume must keep the original tier (alt-agent %s --resume)'
+                     % (prev.get('id'), prev.get('tier'), prev.get('tier')))
+    sid = prev.get('resume_session') or prev.get('session_id')
+    if not sid:
+        if prev.get('status') == 'running':
+            raise Refuse('task %s is the first round of this conversation and is still running; run alt-agent wait %s first' % (prev['id'], prev['id']))
+        raise Refuse('task %s has no executor session to resume (the first round did not complete successfully)' % prev['id'])
+    workdir = Path(prev.get('workdir') or '')
+    if not prev.get('workdir') or not workdir.is_dir():
+        raise Refuse('the working directory of this conversation (%s) no longer exists; start a new conversation' % (prev.get('workdir') or '?'))
+    ensure_conv(prev)
+    prepared = prepare(workdir) if prepare else None   # slow work, outside the lock
+    executor = prev['exec']['executor']
+    key = conv_key(executor, sid)
+    # Potentially slow death detection and reaping happen outside the state lock; inside it only a quick
+    # re-check is done. If the last round changes meanwhile, release the lock and retry.
+    refreshed = {prev['id']}
+    for _attempt in range(5):
+        pre_last = (read_json(conv_path(key), {}) or {}).get('last_task')
+        if pre_last and pre_last not in refreshed:
+            d = find_task(pre_last)
+            if d:
+                refresh(d)
+            refreshed.add(pre_last)
+        with state_lock():
+            conv = read_json(conv_path(key))
+            if conv and conv.get('last_task') and conv['last_task'] not in refreshed:
+                continue
+            tdir, log = _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, sid, executor, key, conv)
+        dispatch(tdir, log)
+        return tdir
+    raise Refuse('this conversation\'s state keeps changing; try again later')
+
+
+def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, sid, executor, key, conv):
+    """The caller holds the state lock, and the conversation's last round was refreshed outside the lock. The
+    final check, the round reservation and the publication happen under that one lock; returns (task dir, log)."""
+    if not conv:
+        raise Refuse('this conversation\'s record is missing or past retention; start a new conversation')
+    if not isinstance(conv.get('rounds'), int) or not TASK_ID_RE.match(str(conv.get('last_task') or '')):
+        raise Refuse('this conversation\'s record is damaged (%s); start a new conversation' % conv_path(key))
+    last_id = conv.get('last_task')
+    last_dir = find_task_dir(last_id or '')
+    if last_dir:   # no directory: that round was interrupted before publication or cleaned up; allow as before
+        last = read_json(last_dir / 'meta.json', {}) or {}
+        if last.get('status') == 'running':
+            raise Refuse('round %s of this conversation (%s) is still running; run alt-agent wait %s, or cancel it, before resuming'
+                         % (last.get('round'), last_id, last_id))
+        if last.get('reap_pending'):
+            raise Refuse('leftover processes of the previous round of this conversation (%s) are not yet reaped; run alt-agent cancel %s to retry'
+                         % (last_id, last_id))
+        if last.get('status') not in FINAL:
+            raise Refuse('cannot confirm that the previous round of this conversation (%s) has ended (its task record is unreadable); check %s'
+                         % (last_id, last_dir / 'meta.json'))
+    prof = cfg['profiles'].get(prev.get('profile'))
+    if not prof:
+        raise Refuse('the original profile %r is no longer in the config, so the conversation cannot be resumed; start a new conversation' % prev.get('profile'))
+    if prof['executor'] != executor:
+        raise Refuse('the executor of profile %r changed from %s to %s, so the original session cannot be resumed; start a new conversation'
+                     % (prof['name'], executor, prof['executor']))
+    if not can_resume(prof):
+        raise Refuse('profile %r cannot resume (a command profile needs a resume template); start a new conversation' % prof['name'])
+    if executor == 'command' and any(prof[k] != prev['exec'].get(k) for k in ('command', 'resume')):
+        # e.g. the profile now runs on another machine: the old session id would be sent to a different backend
+        raise Refuse('the commands of profile %r have changed since this conversation started, so its session cannot be '
+                     'resumed; start a new conversation' % prof['name'])
+    check_mode(prof, base['mode'])
+    rnd = int(conv.get('rounds') or 1) + 1
+    if rnd > cfg['max_rounds']:
+        raise Refuse('this conversation has reached its round limit of %d (max_rounds). You can start a new '
+                     'conversation, ask a human, or try a different approach'
+                     % cfg['max_rounds'])
+    if not Path(prev['workdir']).is_dir():   # checked again here: it may have gone while waiting for the lock
+        raise Refuse('the working directory of this conversation (%s) no longer exists; start a new conversation' % prev['workdir'])
+    prompt = make_prompt(rnd, cfg['max_rounds'], prepared, base['mode'], unreplied_note(unreplied_rounds(executor, sid, now() - cfg['days'] * 86400)))
+    check_encodable(prompt)
+    tid = new_task_id(tier)
+    # reserve the round before publishing and starting: if the submitter is killed at any step, the round number is never reused
+    write_json(conv_path(key), {'rounds': rnd, 'last_task': tid})
+    fault('after-reserve')
+    meta = {**base, 'profile': prof['name'], 'workdir': prev['workdir'],
+            'label': label or prev.get('label'), 'resume_of': last_id, 'resume_session': sid, 'round': rnd,
+            'exec': exec_snapshot(prof)}
+    tdir, log = publish_task(tid, tier, meta, prompt)
+    fault('after-publish')
+    return tdir, log
+
+
+def check_mode_name(opts):
+    if opts.get('--mode') is not None and opts['--mode'] not in MODES:
+        raise Refuse('unknown --mode %r (one of: %s)' % (opts['--mode'], ', '.join(MODES)))
+
+
+def check_label(label):
+    if label is not None and (not LABEL_RE.match(label) or label == 'last' or TASK_ID_RE.match(label)):
+        raise Refuse('invalid label: %r (letters, digits, _ . -; not "last" and not shaped like a task id)' % label)
+
+
+# --------------------------------------------------------------------------- ask
+
+def cmd_ask(argv):
+    opts, rest = parse_args(argv, {'-f': 'value', '--context': 'multi', '--profile': 'value', '--label': 'value',
+                                   '--mode': 'value', '--resume': 'value', '--wait': 'value'})
+    cfg = load_config()
+    check_mode_name(opts)
+    wait_s = wait_seconds(opts, cfg)
+    question = ' '.join(rest)
+    if opts.get('-f'):
+        try:
+            question = (question + '\n\n' if question.strip() else '') + Path(opts['-f']).read_text(encoding='utf-8')
+        except (OSError, UnicodeDecodeError) as e:
+            raise Refuse('cannot read question file %s: %s' % (opts['-f'], e))
+    if not question.strip():
+        raise Refuse('the question is empty')
+    check_label(opts.get('--label'))
+    contexts = read_contexts(opts.get('--context') or [])
+    check_process_inspection()   # before cleanup or a resume's round reservation
+    ctx = Ctx()
+    with contextlib.suppress(Exception):
+        maybe_cleanup(cfg)
+
+    def make_prompt(rnd, max_rounds, prepared, mode, previous=''):
+        return build_prompt(question, contexts, rnd, max_rounds, mode, previous)
+
+    head = next((ln.strip() for ln in question.splitlines() if ln.strip()), '')
+    tdir = submit_task(ctx, cfg, 'ask', opts, opts.get('--label'), head, make_prompt)
+    return report(tdir, wait_for(tdir, wait_s), cfg)
+
+
+# --------------------------------------------------------------------------- review
+
+def git_out(root, *args):
+    """Run git in root and return stdout; raise Refuse on failure."""
+    try:
+        r = subprocess.run(['git', '-C', str(root), *args], capture_output=True, text=True, errors='replace',
+                           timeout=60, env=git_env())
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Refuse('cannot run git: %s' % e)
+    if r.returncode != 0:
+        raise Refuse('git %s failed: %s' % (' '.join(args[:2]), r.stderr.strip()[:500]))
+    return r.stdout
+
+
+def literal_abspath(p, base_dir):
+    """Absolute path without following a symlink in the last component (the review is of the named path itself).
+    The parent is resolved as the system resolves it: symlinks before "..", so link/../x is where link points."""
+    joined = os.path.join(str(base_dir), os.path.expanduser(p))
+    head, name = os.path.split(joined.rstrip('/') or '/')
+    if name in ('', '.', '..'):
+        return Path(os.path.realpath(joined))
+    return Path(os.path.realpath(head or '/')) / name
+
+
+def review_target(paths, base, workdir):
+    """What is under review, as the "Under review" text of the prompt. alt-agent states the scope and the helper
+    inspects it itself (nothing is computed, inlined or snapshotted here).
+    - Paths given and no --base: the current content of those files / directories (no git needed); paths are
+      relative to the caller's current directory.
+    - Otherwise, inside a git repository: the repository of this round's helper workdir (for a resume, the
+      original conversation's working directory); the changes against HEAD, or since the merge base with --base (resolved
+      now, so the starting point stays fixed), including uncommitted and untracked files. Paths given with --base
+      limit the scope to them and may be deleted files."""
+    cwd = Path.cwd()
+    resolved = [literal_abspath(p, cwd) for p in paths]
+    if resolved and not base:
+        for p in paths:   # as given, so the system decides (README.md/../x or README.md/ do not open)
+            if not os.path.lexists(os.path.join(str(cwd), os.path.expanduser(p))):
+                raise Refuse('path to review does not exist: %s' % p)
+        lines = ['- %s (%s)' % (p, 'directory' if p.is_dir() else 'file') for p in resolved]
+        return 'The current content of the following files / directories:\n\n' + '\n'.join(lines)
+    # The repository is always the one containing this round's helper workdir; named paths are not used to
+    # locate it (that would follow directory symlinks or pick a submodule's own repository by mistake)
+    root = git_root(Path(workdir))
+    if not root:
+        raise Refuse('not inside a git repository: specify the paths to review' if not base else '--base must be used inside a git repository')
+    for p in resolved:
+        if p != root and root not in p.parents:
+            raise Refuse('path %s is not inside repository %s' % (p, root))
+    if base:
+        if base.startswith('-'):
+            raise Refuse('--base must be a git ref, not an option: %r' % base)
+        mb = git_out(root, 'merge-base', base, 'HEAD').strip()
+        scope = ('all changes since %s (the merge base of HEAD and %s): its commits since then plus uncommitted '
+                 'changes and untracked files' % (mb, base))
+    elif subprocess.run(['git', '-C', str(root), 'rev-parse', '--verify', '-q', 'HEAD'], capture_output=True,
+                        env=git_env()).returncode == 0:
+        scope = 'uncommitted changes against HEAD: staged, unstaged and untracked files'
+    else:
+        scope = 'the repository has no commits yet: all of its files'
+    text = 'Repository: %s\nScope: %s' % (root, scope)
+    if resolved:
+        text += '\nLimited to these paths:\n' + '\n'.join('- %s' % p for p in resolved)
+    return text + '\n\nThe changes are not included here; inspect them in the repository yourself.'
+
+
+def read_contexts(paths):
+    out = []
+    for p in paths:
+        ap = Path(p).expanduser().resolve()
+        try:
+            out.append((ap, ap.read_text(encoding='utf-8')))
+        except (OSError, UnicodeDecodeError) as e:
+            raise Refuse('cannot read context file %s: %s' % (p, e))
+    return out
+
+
+def cmd_review(argv):
+    opts, rest = parse_args(argv, {'--goal': 'value', '--base': 'value', '--context': 'multi',
+                                   '--profile': 'value', '--label': 'value', '--resume': 'value',
+                                   '--mode': 'value', '--wait': 'value'})
+    cfg = load_config()
+    check_mode_name(opts)
+    wait_s = wait_seconds(opts, cfg)
+    goal = (opts.get('--goal') or '').strip()
+    if not goal and not opts.get('--resume'):
+        raise Refuse('review needs --goal to state the review goal')
+    check_label(opts.get('--label'))
+    if '--base' in opts and not opts['--base'].strip():
+        raise Refuse('--base needs a git ref (it was given but empty)')
+    contexts = read_contexts(opts.get('--context') or [])
+    check_process_inspection()   # before cleanup or a resume's round reservation
+    ctx = Ctx()
+    with contextlib.suppress(Exception):
+        maybe_cleanup(cfg)
+
+    def make_prompt(rnd, max_rounds, target, mode, previous=''):
+        return build_review_prompt(goal, target, contexts, rnd, max_rounds, mode, previous)
+
+    head = goal.splitlines()[0] if goal else '(re-review, same goal as before)'
+    tdir = submit_task(ctx, cfg, 'review', opts, opts.get('--label'), head, make_prompt,
+                       prepare=lambda workdir: review_target(rest, opts.get('--base'), workdir))
+    return report(tdir, wait_for(tdir, wait_s), cfg)
+
+
+# --------------------------------------------------------------------------- wait / cancel / status / doctor
+
+def cmd_wait(argv):
+    opts, rest = parse_args(argv, {'--wait': 'value'})
+    if len(rest) != 1:
+        raise Refuse('usage: alt-agent wait <id|label|last> [--wait <sec>]')
+    cfg = load_config()
+    wait_s = wait_seconds(opts, cfg)
+    tdir = resolve_any(rest[0])
+    return report(tdir, wait_for(tdir, wait_s), cfg)
+
+
+def cmd_cancel(argv):
+    _, rest = parse_args(argv, {})
+    if len(rest) != 1:
+        raise Refuse('usage: alt-agent cancel <id|label|last>')
+    tdir = resolve_any(rest[0])
+    with task_lock(tdir):
+        meta = read_json(tdir / 'meta.json', {}) or {}
+        if not meta.get('id'):
+            raise Refuse('the record of task %s is gone (cleaned up) or damaged' % tdir.name)
+        if meta.get('status') == 'running':
+            # persist the cancellation first: a worker that has not started the helper will not start it; if this
+            # call is interrupted, it can be retried or the recovery path takes over
+            drop_orphan_reply(tdir)
+            meta.update(status='cancelled', ended_at=now(), error='cancelled', reap_pending=True)
+            write_json(tdir / 'meta.json', meta)
+        elif not meta.get('reap_pending'):
+            print('[%s] already %s; nothing to cancel' % (meta.get('id'), meta.get('status')))
+            if meta.get('status') in ('failed', 'cancelled'):
+                print(delivery_note(meta))
+            return EXIT_OK
+    left = reap(tdir)
+    if left:
+        print('[%s] %s, but %d process(es) have not exited' % (meta['id'], meta['status'], left))
+    else:
+        print('[%s] %s; its processes have been terminated' % (meta['id'], meta['status']))
+    if meta.get('status') in ('failed', 'cancelled'):
+        print(delivery_note(meta))
+    return EXIT_FAIL if left else EXIT_OK
+
+
+def task_line(d, meta, cfg, where='', fresh=False):
+    """fresh: the caller has just refreshed meta (and prints details from it), so it is not read again."""
+    if not fresh and (meta.get('status') == 'running' or meta.get('reap_pending')):
+        meta = refresh(d)
+    start = num(meta.get('started_at')) or num(meta.get('submitted_at')) or now()
+    dur = fmt_dur((num(meta.get('ended_at')) or now()) - start)
+    return '  %-22s %-9s %7s  %-10s r%-5s %-12s %s%s' % (
+        meta.get('id'), meta.get('status'), dur, meta.get('profile') or '-',
+        rounds_text(meta, cfg), meta.get('label') or '-', meta.get('question_head') or '', where)
+
+
+def scope_origin(ctx):
+    return 'from %s' % ctx.scope_source if ctx.scope_source else 'no host session id: grouped by working directory'
+
+
+def cmd_status(argv):
+    opts, rest = parse_args(argv, {'--all': 'flag', '--limit': 'value'})
+    cfg = load_config()
+    if len(rest) > 1:
+        raise Refuse('usage: alt-agent status [id|label|last] [--all] [--limit <n>]')
+    if rest:
+        tdir = resolve_any(rest[0])
+        chain, d, seen = [], tdir, set()
+        while d and d.name not in seen:
+            seen.add(d.name)
+            m = refresh(d)
+            if not m.get('id'):   # gone meanwhile (cleaned up): the chain ends here
+                break
+            chain.append((d, m))
+            d = find_task(m['resume_of']) if m.get('resume_of') else None
+        if not chain:
+            raise Refuse('the record of task %s is gone (cleaned up) or damaged' % tdir.name)
+        head = chain[0][1]
+        print('task %s  tier: %s  profile: %s' % (head.get('id'), head.get('tier'), head.get('profile')))
+        print('workdir: %s\nscope: %s\ndirectory: %s' % (head.get('workdir'), head.get('scope'), tdir))
+        print('rounds: %s (newest first)' % rounds_text(head, cfg))
+        for d, m in chain:
+            print(task_line(d, m, cfg, fresh=True))   # the row and its details come from the same read
+            if m.get('status') == 'running':
+                print('      %s' % activity_text(d))
+            if m.get('error') and m.get('status') != 'done':
+                print('      error: %s' % m['error'])
+            if m.get('warning'):
+                print('      note: %s' % m['warning'])
+            if m.get('reap_error'):
+                print('      note: %s' % m['reap_error'])
+        if head.get('round', 1) > len(chain):
+            print('  (other rounds have been cleaned up or are not on this chain)')
+        return EXIT_OK
+
+    try:
+        limit = int(opts.get('--limit', 20))
+    except ValueError:
+        limit = -1
+    if limit < 0:
+        raise Refuse('--limit needs a whole number of tasks (0 for all)')
+    ctx = Ctx()   # no cleanup here (ask / review run it): status only reads, and refreshes only the rows it shows
+    print('scope: %s (%s)' % (ctx.scope, scope_origin(ctx)))
+    print('workdir for a new task: %s' % ctx.workdir)
+    print('round limit: %d    config: %s' % (cfg['max_rounds'], cfg['source']))
+    print('profiles (a new conversation names one with --profile):')
+    for text in profile_lines(cfg):
+        print(text)
+    every = opts.get('--all')
+    rows = list_tasks(None if every else ctx.scope)
+    shown = rows if limit == 0 else rows[:limit]   # only the shown rows are refreshed (process checks)
+    title = 'tasks in all scopes' if every else 'tasks in this scope'
+    if not rows:
+        print('%s: (none)' % title)
+        return EXIT_OK
+    print('%s (%d of %d%s):' % (title, len(shown), len(rows),
+                               '' if len(shown) == len(rows) else '; --limit <n> for more, 0 for all'))
+    for d, meta in shown:
+        if every:
+            where = '  scope: %s  workdir: %s' % (meta.get('scope'), meta.get('workdir'))
+        else:   # one host session can span several working directories
+            where = '' if meta.get('workdir') == str(ctx.workdir) else '  workdir: %s' % meta.get('workdir')
+        print(task_line(d, meta, cfg, where))
+    return EXIT_OK
+
+
+def cmd_config(argv):
+    """Print the config text verbatim, so stdout can be redirected into a file; where it came from goes to
+    stderr. It is not validated here (doctor does that), so a broken config can still be read."""
+    opts, rest = parse_args(argv, {'--default': 'flag'})
+    if rest == ['edit'] and not opts:
+        return config_edit()
+    if rest:
+        raise Refuse('usage: alt-agent config [--default] | alt-agent config edit')
+    path = DATA / 'config.toml'
+    if opts.get('--default'):
+        text, source = DEFAULT_CONFIG, 'built-in default'
+    elif path.exists():
+        try:
+            text, source = path.read_text(encoding='utf-8'), str(path)
+        except (OSError, UnicodeDecodeError) as e:
+            raise Refuse('cannot read config file %s: %s' % (path, e))
+    else:
+        text, source = DEFAULT_CONFIG, 'built-in default (%s does not exist)' % path
+    print('# config: %s' % source, file=sys.stderr)
+    sys.stdout.write(text)
+    return EXIT_OK
+
+
+def config_problem(text):
+    """What is wrong with a config text (None if it is valid), for the interactive editor."""
+    try:
+        validate_config(tomllib.loads(text), 'edited config')
+    except tomllib.TOMLDecodeError as e:
+        return 'cannot parse: %s' % e
+    except Refuse as e:
+        return str(e)
+    return None
+
+
+def config_edit():
+    """The interactive editor lives in alt_agent_config.py next to this file; only this command loads it."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise Refuse('config edit is interactive and needs a terminal; alt-agent config prints the config')
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'alt_agent_config.py')
+    spec = importlib.util.spec_from_file_location('alt_agent_config', path)
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+    except OSError as e:
+        raise Fail('cannot load the editor %s: %s' % (path, e))
+    err = mod.run(DATA / 'config.toml', DEFAULT_CONFIG, config_problem)
+    if err:
+        raise Refuse(err)
+    return EXIT_OK
+
+
+LIVE_FIRST = ('alt-agent doctor --live is checking that this helper works. Remember the code word %s for the next '
+              'round. Reply with just OK.')
+LIVE_RESUME = 'alt-agent doctor --live, second round: which code word did I ask you to remember? Reply with just the word.'
+
+
+def live_check(cfg, wait, line):
+    """doctor --live: a real first round for every selectable profile and, where the profile can resume, a resume
+    that must recall the profile's own code word from its first round; all profiles at once. Each round is an
+    ordinary ask: a round with no reply within wait keeps running like any task, and is reported with its id."""
+    print('live check: one real round per selectable profile, plus a resume where it can resume (up to %gs per '
+          'round; the rounds are ordinary tasks, listed by alt-agent status):' % wait)
+    words = {name: 'ALT-%s' % secrets.token_hex(3).upper() for name in cfg['selectable']}
+    modes = {name: next(m for m in MODES if m in (cfg['profiles'][name]['modes'] or MODES)) for name in cfg['selectable']}
+
+    def outcome(proc):
+        """(ok, task id, duration or reason, reply) of one ask (or the OSError that kept it from starting)."""
+        if isinstance(proc, OSError):
+            return False, None, 'failed: could not start it: %s' % proc, ''
+        out, err = proc.communicate()
+        m = re.match(r'\[(\S+)\] (\w+)\s+(\S+)', out)
+        tid = m.group(1) if m else None
+        body = out.splitlines()[1:]
+        if body and body[-1].startswith('rounds: '):
+            body = body[:-1]
+        tail = len(body)
+        while tail and body[tail - 1].startswith('note: '):
+            tail -= 1
+        notes = [x[len('note: '):] for x in body[tail:]]   # the notes after the reply or error, e.g. processes not yet reaped
+        if proc.returncode == EXIT_OK and m:
+            if notes:
+                return False, tid, 'replied, but %s' % '; '.join(notes), ''
+            return True, tid, m.group(3), '\n'.join(body)
+        if proc.returncode == EXIT_RUNNING and tid:
+            return False, tid, ('no reply within %gs, and it was still running then (alt-agent status %s shows it now; '
+                                'alt-agent cancel %s stops it)' % (wait, tid, tid)), ''
+        errors = [x[len('error: '):] for x in out.splitlines() if x.startswith('error: ')]
+        why = errors[0] if errors else (err.strip().splitlines() or ['exit code %s' % proc.returncode])[-1]
+        why = 'failed: ' + why.replace('alt-agent: refused: ', 'refused: ') + ''.join('; ' + n for n in notes)
+        return False, tid, why + (' (alt-agent status %s)' % tid if tid else ''), ''
+
+    def rounds(submissions):
+        """Run every round in submissions ({name: ask arguments}) at once; {name: outcome}."""
+        procs = {}
+        for name, args in submissions.items():
+            try:
+                procs[name] = subprocess.Popen([sys.executable, SELF, 'ask', *args, '--mode', modes[name], '--wait',
+                                                '%g' % wait], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
+            except OSError as e:   # e.g. a process limit: the rounds already started are still collected
+                procs[name] = e
+        return {name: outcome(p) for name, p in procs.items()}
+
+    try:
+        firsts = rounds({name: [LIVE_FIRST % words[name], '--profile', name] for name in cfg['selectable']})
+        resumable = {name for name, r in firsts.items() if r[0] and can_resume(cfg['profiles'][name])}
+        resumes = rounds({name: [LIVE_RESUME, '--resume', firsts[name][1]] for name in resumable}
+                         if cfg['max_rounds'] > 1 else {})
+    except KeyboardInterrupt:
+        raise Fail('interrupted; check rounds already submitted keep running like any task: alt-agent status lists '
+                   'them, and alt-agent cancel <id> stops one')
+    for name in cfg['selectable']:
+        ok, tid, info, _ = firsts[name]
+        head = '%s (mode %s): first round ' % (name, modes[name])
+        if not ok:
+            line(False, head + info, '  ')
+        elif name not in resumable:
+            line(True, head + '%s; no resume template, so resume not checked' % info, '  ')
+        elif name not in resumes:
+            line(True, head + '%s; max_rounds is 1, so resume not checked' % info, '  ')
+        else:
+            rok, rtid, rinfo, reply = resumes[name]
+            if not rok:
+                line(False, head + '%s; resume %s' % (info, rinfo), '  ')
+            elif words[name].lower() not in reply.lower():
+                line(False, head + '%s; resume %s, but its reply does not name the code word %s, so it may not '
+                     'continue the first round (alt-agent status %s)' % (info, rinfo, words[name], rtid), '  ')
+            else:
+                line(True, head + '%s; resume %s, recalls the first round' % (info, rinfo), '  ')
+
+
+def cmd_doctor(argv):
+    """Self-check for humans: config, data directory, host session detection, each profile's executor. Makes no
+    model call and alt-agent itself writes nothing; the executors run their own --version / --help probes,
+    which may involve their own caching or temporary files. With --live it also makes a real round (and a resume)
+    with each selectable profile."""
+    opts, rest = parse_args(argv, {'--live': 'flag', '--wait': 'value'})
+    if rest or ('--wait' in opts and not opts.get('--live')):
+        raise Refuse('usage: alt-agent doctor [--live [--wait <sec>]]')
+    live_wait = wait_seconds(opts, {'wait': 300.0}) if opts.get('--live') else None
+    problems = 0
+
+    def line(ok, msg, indent=''):
+        nonlocal problems
+        problems += 0 if ok else 1
+        print('%s%s %s' % (indent, '✓' if ok else '✗', msg))
+
+    line(True, 'alt-agent %s, Python %s, %s' % (VERSION, sys.version.split()[0], sys.platform))
+    probe = DATA
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    writable = os.access(probe, os.W_OK | os.X_OK)
+    line(writable, 'data directory %s%s (checked by permissions%s)' % (
+        DATA, '' if DATA.exists() else ' not created yet', '' if probe == DATA else ' of the nearest existing parent %s' % probe))
+    try:
+        check_process_inspection()
+        line(True, 'process inspection via %s' % PROC_METHOD)
+    except Refuse as e:
+        line(False, str(e))
+    ctx = Ctx()
+    line(True, 'workdir for a new task: %s' % ctx.workdir)
+    line(True, 'scope: %s (%s)' % (ctx.scope, scope_origin(ctx)))
+    try:
+        cfg = load_config()
+    except Refuse as e:
+        line(False, str(e))
+        return EXIT_FAIL
+    line(True, 'config valid: %s' % cfg['source'])
+    print('max_rounds = %d, wait = %ss, record = %s' % (cfg['max_rounds'], int(cfg['wait']), cfg['record']))
+    print('selectable: %s' % ', '.join(cfg['selectable']))
+    for name, prof in cfg['profiles'].items():
+        print('profile %s (%s%s):' % (name, prof['executor'], ', selectable' if name in cfg['selectable'] else ''))
+        for ok, msg in ADAPTERS[prof['executor']].doctor(prof):
+            line(ok, msg, '  ')
+    if live_wait is not None:
+        live_check(cfg, live_wait, line)
+    print('no problems found' if not problems else '%d problem(s) found' % problems)
+    return EXIT_OK if not problems else EXIT_FAIL
+
+
+# --------------------------------------------------------------------------- entry point
+
+COMMANDS = {'ask': cmd_ask, 'review': cmd_review, 'wait': cmd_wait, 'status': cmd_status, 'cancel': cmd_cancel,
+            'config': cmd_config, 'doctor': cmd_doctor}
+
+
+def main():
+    os.umask(0o077)
+    argv = sys.argv[1:]
+    with contextlib.suppress(AttributeError):
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')    # e.g. a refusal quoting an argument with
+        sys.stderr.reconfigure(encoding='utf-8', errors='replace')    # bytes that are not valid UTF-8
+    if argv and argv[0] == '_run':
+        cmd_run(argv[1:])
+        return EXIT_OK
+    if not argv or argv[0] in ('-h', '--help', 'help'):
+        print(__doc__.strip())
+        return EXIT_OK if argv else EXIT_REFUSED
+    if argv[0] in ('-V', '--version'):
+        print('alt-agent', VERSION)
+        return EXIT_OK
+    fn = COMMANDS.get(argv[0])
+    try:
+        check_depth()   # refuse every public subcommand inside a helper's environment (depth = 1)
+        if not fn:
+            raise Refuse('unknown subcommand: %s (see alt-agent --help)' % argv[0])
+        return fn(argv[1:])
+    except Refuse as e:
+        print('alt-agent: refused: %s' % e, file=sys.stderr)
+        return EXIT_REFUSED
+    except Fail as e:
+        print('alt-agent: failed: %s' % e, file=sys.stderr)
+        return EXIT_FAIL
+    except OSError as e:   # typically a host sandbox, or a read-only mount, that does not let alt-agent write its data
+        if e.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+        where = str(e.filename or '')
+        hint = ('; alt-agent keeps its task records and locks in %s: let it write there (a host that sandboxes '
+                'shell commands may need to allow this or run the call outside the sandbox), or set ALT_AGENT_HOME '
+                'to a writable directory' % DATA) if where.startswith(str(DATA)) else ''
+        print('alt-agent: refused: cannot write %s (%s)%s' % (where or '?', e.strerror or e, hint), file=sys.stderr)
+        return EXIT_REFUSED
+
+
+if __name__ == '__main__':
+    sys.exit(main())

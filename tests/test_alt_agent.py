@@ -1,0 +1,1903 @@
+"""alt-agent regression tests: a fake executor covers async waiting, cancellation, recovery, resume, context, scope detection and cleanup.
+
+Run: python3 -m unittest discover -s tests -v
+"""
+import importlib.machinery
+import importlib.util
+import errno
+import json
+import os
+import re
+import shlex
+import signal
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SKILL = ROOT / 'skills' / 'alt-agent'
+TOOL = SKILL / 'scripts' / 'alt-agent'
+FAKE = ROOT / 'tests' / 'fake-executor'
+FAKE_CMD = shlex.quote(str(FAKE))   # command profiles run through bash: quote the path (it may contain spaces)
+
+
+def load_module():
+    loader = importlib.machinery.SourceFileLoader('alt_agent_mod', str(TOOL))
+    spec = importlib.util.spec_from_loader('alt_agent_mod', loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+# Variables cleared from the test environment (the tests may themselves run inside an agent): host session ids
+# decide the scope, ALT_AGENT_DEPTH would refuse every call, and the rest would change what the helper receives
+TEST_CLEAR = ('CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'ALT_AGENT_DEPTH',
+              'CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_SKIP_PROMPT_HISTORY', 'GIT_DIR', 'GIT_WORK_TREE',
+              'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES')
+
+SESSION = 'aaaaaaaa-1111-2222-3333-444444444444'
+SCOPE = 'claude-code-' + SESSION
+
+
+def config(**over):
+    base = {
+        'record': '"full"', 'max_rounds': '3', 'wait': '"10s"',
+        'retention': '{ days = 30, log_max = "1MB" }',
+    }
+    base.update({k: v for k, v in over.items() if k != 'extra'})
+    head = '\n'.join('%s = %s' % kv for kv in base.items())
+    return head + '''
+selectable = ["fake", "fake-review"]
+
+[profiles.fake]
+executor = "command"
+command  = "%(fake)s --mode {mode} --session {session}"
+resume   = "%(fake)s --mode {mode} --resume {session}"
+modes    = { plan = "plan", edit = "edit", auto = "auto", danger = "danger" }
+note     = "fake executor"
+
+[profiles.fake-review]
+executor = "command"
+command  = "%(fake)s --mode {mode} --session {session}"
+modes    = { plan = "plan", edit = "edit", auto = "auto", danger = "danger" }
+
+[profiles.hidden]
+executor = "command"
+command  = "%(fake)s --mode {mode} --session {session}"
+resume   = "%(fake)s --mode {mode} --resume {session}"
+modes    = { plan = "plan", edit = "edit", auto = "auto", danger = "danger" }
+''' % {'fake': FAKE_CMD} + over.get('extra', '')
+
+
+def proc_running(pid):
+    """The process exists and is not a zombie. Linux reads /proc, other platforms use ps."""
+    if os.path.exists('/proc/self/stat'):
+        try:
+            s = Path('/proc/%d/stat' % pid).read_text()
+        except OSError:
+            return False
+        return s[s.rindex(')') + 2:].split()[0] not in ('Z', 'X')
+    r = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)
+    return bool(r.stdout.strip()) and not r.stdout.strip().startswith('Z')
+
+
+def wait_until(pred, timeout=5.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return pred()
+
+
+class AltAgentTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix='alt-agent-test-')
+        self.tmp = Path(self._tmp.name).resolve()
+        self.home = self.tmp / 'data'
+        self.proj = self.tmp / 'proj'
+        self.state = self.tmp / 'state'
+        for d in (self.home, self.proj, self.state):
+            d.mkdir()
+        self.write_config(config())
+        self.env = {k: v for k, v in os.environ.items() if k not in TEST_CLEAR}
+        # guard: any unexpected real codex call during tests fails immediately, without network access
+        guard = self.tmp / 'bin'
+        guard.mkdir()
+        (guard / 'codex').write_text('#!/bin/sh\necho "test guard: real codex must not run" >&2\nexit 97\n')
+        (guard / 'codex').chmod(0o755)
+        self.env.update(ALT_AGENT_HOME=str(self.home), FAKE_STATE=str(self.state),
+                        CLAUDECODE='1', CLAUDE_CODE_SESSION_ID=SESSION,
+                        PATH='%s:%s' % (guard, os.environ.get('PATH', '')))
+
+    def tearDown(self):
+        # safety net: stop tasks still running at the end of a test
+        for meta_path in self.home.glob('tasks/*/meta.json'):
+            try:
+                meta = json.loads(meta_path.read_text())
+            except ValueError:
+                continue
+            if isinstance(meta, dict) and meta.get('status') == 'running':
+                self.run_tool('cancel', meta['id'])
+        self._tmp.cleanup()
+
+    def write_config(self, text):
+        (self.home / 'config.toml').write_text(text)
+
+    def run_tool(self, *args, cwd=None, env=None, timeout=60, profile='fake'):
+        """Runs alt-agent. A new ask / review conversation must name a profile: unless the call gives --profile or
+        --resume itself, profile is added (None: the call is run as given)."""
+        if profile and args[:1] in (('ask',), ('review',)) and not {'--profile', '--resume'} & set(args):
+            args = (*args, '--profile', profile)
+        e = dict(self.env)
+        for k, v in (env or {}).items():
+            if v is None:
+                e.pop(k, None)
+            else:
+                e[k] = v
+        return subprocess.run([sys.executable, str(TOOL), *args], cwd=str(cwd or self.proj), env=e,
+                              capture_output=True, text=True, timeout=timeout)
+
+    def task_dirs(self):
+        return sorted(self.home.glob('tasks/2*'))
+
+    def meta(self, tid):
+        [d] = [d for d in self.task_dirs() if d.name == tid]
+        return json.loads((d / 'meta.json').read_text())
+
+    @staticmethod
+    def task_id(out):
+        m = re.search(r'\[(\d{8}-[a-z]+-[0-9a-f]{6})\]', out)
+        assert m, out
+        return m.group(1)
+
+    def fake_pids(self):
+        files = list(self.state.glob('pids-*'))
+        self.assertEqual(len(files), 1)
+        return [int(p) for p in files[0].read_text().split()]
+
+    # ------------------------------------------------------------------ basic calls
+
+    def test_refuses_up_front_when_processes_cannot_be_inspected(self):
+        # e.g. a sandbox that blocks ps: refuse before writing anything, so no failed task is left behind
+        r = self.run_tool('ask', 'x', env={'ALT_AGENT_FAULT': 'no-inspection'})
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('cannot inspect processes', r.stderr)
+        self.assertEqual(self.task_dirs(), [])
+        self.assertFalse((self.home / 'tasks').exists())   # checked before anything is written
+        r = self.run_tool('review', '--goal', 'g', '.', env={'ALT_AGENT_FAULT': 'no-inspection'})
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('cannot inspect processes', r.stderr)
+        r = self.run_tool('ask', 'first', '--label', 'c')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        convs = list(self.home.glob('conversations/*.json'))
+        self.assertEqual(len(convs), 1)
+        before = convs[0].read_text()
+        r = self.run_tool('ask', '--resume', 'c', 'second', env={'ALT_AGENT_FAULT': 'no-inspection'})
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(convs[0].read_text(), before)          # no round reserved
+        self.assertEqual(len(self.task_dirs()), 1)
+        r = self.run_tool('doctor', env={'ALT_AGENT_FAULT': 'no-inspection'})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('cannot inspect processes', r.stdout)
+
+    def test_config_example_matches_builtin_default(self):
+        # the example shipped in the skill directory must stay identical to the built-in default
+        self.assertEqual((SKILL / 'config.example.toml').read_text(encoding='utf-8'), load_module().DEFAULT_CONFIG)
+
+    def test_copied_skill_dir_runs_standalone(self):
+        # skill installers copy only the skill directory: the copy must run on its own (worker and gate re-exec it)
+        copy = self.tmp / 'elsewhere' / 'alt-agent'
+        shutil.copytree(SKILL, copy)
+        other = self.tmp / 'other-project'
+        other.mkdir()
+        r = subprocess.run([str(copy / 'scripts' / 'alt-agent'), 'ask', 'hello', '--profile', 'fake'], cwd=str(other), env=self.env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('turn=1', r.stdout)
+        self.assertIn('cwd=%s' % other, r.stdout)
+        meta = json.loads(next(self.home.glob('tasks/*/meta.json')).read_text())
+        self.assertEqual(meta['exec']['command'], FAKE_CMD + ' --mode {mode} --session {session}')
+
+    def test_helper_env(self):
+        # listed independently of the main program, so dropping or adding a name there makes this test fail
+        drop = ('CLAUDE_CODE_CHILD_NOTES_DIR', 'CLAUDE_CODE_SKIP_PROMPT_HISTORY', 'GIT_DIR', 'GIT_WORK_TREE',
+                'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES')
+        # everything else passes through as is, host session variables included (tested harmless)
+        keep = {'CLAUDECODE': '1', 'CLAUDE_CODE_MESSAGING_SOCKET': '/tmp/s.sock', 'CODEX_THREAD_ID': 'T',
+                'OTHER_HOST_SESSION_ID': 'H', 'CLAUDE_CONFIG_DIR': '/tmp/cfg', 'CODEX_HOME': '/tmp/codex',
+                'CLAUDE_CODE_EFFORT_LEVEL': 'low', 'HTTPS_PROXY': 'http://proxy:3128', 'ANTHROPIC_API_KEY': 'k1',
+                'SOME_UNKNOWN_SETTING': 'v'}
+        dropped = {k: '/nonexistent' if k.startswith('GIT_') else 'x' for k in drop}
+        r = self.run_tool('ask', 'hi', env={**dropped, **keep, 'FAKE_CHECK_VARS': ','.join([*drop, *keep]),
+                                            'FAKE_SHOW_VALUES': ','.join(keep)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('leaked=%s ' % ','.join(keep), r.stdout)
+        self.assertIn('values=%s ' % ';'.join('%s=%s' % kv for kv in keep.items()), r.stdout)   # values unchanged
+        self.assertEqual(self.meta(self.task_id(r.stdout))['scope'], 'claude-code-' + SESSION)  # read from the caller
+
+    def test_git_location_vars_do_not_redirect(self):
+        # called with GIT_DIR / GIT_WORK_TREE pointing at repo B (as from a git hook): repo A is still used,
+        # by alt-agent's own git calls and by the helper
+        a = self.make_repo()
+        (a / 'sub').mkdir()
+        b = self.tmp / 'repoB'
+        b.mkdir()
+        self.git(b, 'init', '-q', '-b', 'main')
+        (b / 'b.txt').write_text('b\n')
+        self.git(b, 'add', 'b.txt')
+        self.git(b, 'commit', '-q', '-m', 'b')
+        redirect = {'GIT_DIR': str(b / '.git'), 'GIT_WORK_TREE': str(b), 'GIT_OBJECT_DIRECTORY': str(b / '.git' / 'objects'),
+                    'FAKE_CHECK_VARS': 'GIT_DIR,GIT_WORK_TREE,GIT_OBJECT_DIRECTORY'}
+        r = self.run_tool('ask', 'x', cwd=a / 'sub', env=redirect)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('cwd=%s' % a, r.stdout)
+        self.assertIn('leaked=- ', r.stdout)
+        mb = subprocess.run(['git', '-C', str(a), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+        for base in ('main', 'HEAD'):
+            r = self.run_tool('review', '--goal', 'g', '--base', base, cwd=a / 'sub', env=redirect)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('Repository: %s\n' % a, r.stdout)
+            self.assertIn('since %s ' % mb, r.stdout)
+
+    def test_workdir_path_kept_exactly(self):
+        # a repository whose name ends in a space, next to one that does not: the exact one is used
+        spaced, plain = self.tmp / 'app ', self.tmp / 'app'
+        for d in (spaced, plain):
+            (d / 'sub').mkdir(parents=True)
+            self.git(d, 'init', '-q')
+        self.assertEqual(self.first_meta(spaced / 'sub')['workdir'], str(spaced))
+        bad = self.tmp / os.fsdecode(b'bad-\xff')                     # not representable in UTF-8
+        try:
+            bad.mkdir()
+        except OSError as e:
+            if e.errno != errno.EILSEQ:
+                raise
+            self.skipTest('this file system allows only UTF-8 names (e.g. APFS), so such a directory cannot exist')
+        r = self.run_tool('ask', 'x', cwd=bad)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('not valid UTF-8', r.stderr)
+
+    def test_ask_done_and_records(self):
+        r = self.run_tool('ask', 'hello', 'world')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('turn=1', r.stdout)
+        self.assertIn('depth=1', r.stdout)            # the helper has ALT_AGENT_DEPTH
+        self.assertIn('claudecode=1', r.stdout)       # host session variables pass through (tested harmless)
+        self.assertIn('host_session=%s' % SESSION, r.stdout)
+        self.assertIn('cwd=%s' % self.proj, r.stdout)  # the helper runs in the project directory
+        self.assertIn('consultant', r.stdout)          # the first round carries the preamble
+        self.assertIn('hello world', r.stdout)
+        self.assertIn('rounds: 1/3', r.stdout)
+        [d] = self.task_dirs()
+        self.assertEqual(d.parent, self.home / 'tasks')                # all tasks in one flat directory
+        meta = json.loads((d / 'meta.json').read_text())
+        self.assertEqual((meta['status'], meta['round'], meta['tier']), ('done', 1, 'ask'))
+        self.assertEqual((meta['scope'], meta['workdir']), (SCOPE, str(self.proj)))
+        self.assertFalse((self.home / 'projects').exists())
+        self.assertTrue(meta['session_id'])
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ['input.md', 'lock', 'log.txt', 'meta.json', 'reply.md', 'stdout.txt'])
+        self.assertIn('hello world', (d / 'reply.md').read_text())
+        self.assertTrue((self.home / 'state.lock').exists())
+        self.assertFalse((self.home / 'locks').exists())        # no per-session / per-conversation lock files
+        [conv] = list((self.home / 'conversations').glob('*.json'))
+        self.assertEqual(json.loads(conv.read_text()), {'rounds': 1, 'last_task': d.name})
+
+    def test_question_from_file(self):
+        q = self.tmp / 'q.md'
+        q.write_text('question from a file')
+        r = self.run_tool('ask', '-f', str(q))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('question from a file', r.stdout)
+
+    def test_mode_per_round(self):
+        r = self.run_tool('ask', 'q1', '--label', 'm')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('mode: plan', r.stdout.splitlines()[0])                  # default
+        self.assertIn('Permission mode for this round: plan (read-only', r.stdout)
+        r = self.run_tool('ask', 'q2', '--resume', 'm', '--mode', 'edit')
+        self.assertIn('mode: edit', r.stdout.splitlines()[0])
+        self.assertIn('Permission mode for this round: edit', r.stdout)     # stated on resumes too
+        r = self.run_tool('ask', 'q3', '--resume', 'm')
+        self.assertIn('mode: plan', r.stdout.splitlines()[0])                  # not inherited from the previous round
+        self.assertEqual(self.meta(self.task_id(r.stdout))['mode'], 'plan')
+        (self.proj / 'x.md').write_text('x')
+        r = self.run_tool('review', '--goal', 'g', 'x.md', '--mode', 'danger')
+        self.assertIn('Permission mode for this round: danger', r.stdout)
+        r = self.run_tool('ask', 'x', '--mode', 'yolo')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('unknown --mode', r.stderr)
+
+    def test_command_contract(self):
+        r = self.run_tool('ask', 'first', '--label', 'k', '--mode', 'edit')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sid = re.search(r'session=(\S+)', r.stdout).group(1)
+        self.assertIn('mode=edit', r.stdout)
+        self.assertEqual(self.meta(self.task_id(r.stdout))['session_id'], sid)   # the id alt-agent generated
+        r = self.run_tool('ask', 'second', '--resume', 'k')                       # the fake refuses unknown resumes
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('turn=2 session=%s mode=plan' % sid, r.stdout)
+
+    def test_reply_kept_as_is(self):
+        r = self.run_tool('ask', 'FAKE_CRLF')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [d] = self.task_dirs()
+        self.assertEqual((d / 'reply.md').read_bytes(), b'first\r\nsecond\rlast\n')
+        self.assertIn('first\r\nsecond\rlast\n', subprocess.run([sys.executable, str(TOOL), 'wait', d.name], env=self.env,
+                                                               cwd=str(self.proj), capture_output=True).stdout.decode())
+
+    def test_command_profile_modes_declared(self):
+        self.write_config(config().replace('selectable = ["fake", "fake-review"]', 'selectable = ["fake", "fake-review", "full"]')
+                          + '\n[profiles.full]\nexecutor = "command"\ncommand = "%s --mode {mode} --session {session}"\n'
+                            'resume = "%s --mode {mode} --resume {session}"\nmodes = { danger = "danger" }\n'
+                          % (FAKE_CMD, FAKE_CMD))
+        r = self.run_tool('ask', 'x', '--profile', 'full')               # the default mode plan is not declared
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('does not support --mode plan', r.stderr)
+        self.assertEqual(self.task_dirs(), [])
+        r = self.run_tool('ask', 'x', '--profile', 'full', '--mode', 'danger', '--label', 'f')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [conv] = list((self.home / 'conversations').glob('*.json'))
+        before = conv.read_text()
+        r = self.run_tool('ask', 'y', '--resume', 'f')                     # refused before any round is reserved
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(conv.read_text(), before)
+        r = self.run_tool('ask', 'y', '--resume', 'f', '--mode', 'danger')
+        self.assertIn('rounds: 2/3', r.stdout)
+
+    def test_doctor_command_profile(self):
+        self.write_config(config(extra='\n[profiles.broken]\nexecutor = "command"\ncommand = "x {mode} {session}"\nresume = "if then fi ( {mode} {session}"\n'
+                                       'modes = { plan = "", edit = "\'" }\n'))
+        r = self.run_tool('doctor')
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('command syntax (mode plan) ok', r.stdout)
+        self.assertIn('command syntax (mode edit) error', r.stdout)      # every mode's arguments are checked
+        self.assertIn('resume syntax (mode plan) error', r.stdout)
+        self.assertIn('resume syntax (mode edit) error', r.stdout)
+        self.assertIn('modes: plan, edit, auto, danger; resume: yes', r.stdout)
+
+    def test_refusals(self):
+        cases = [
+            (('ask', '   '), {}, 'question is empty'),
+            (('ask', 'x'), {'ALT_AGENT_DEPTH': '1'}, 'ALT_AGENT_DEPTH'),
+            (('ask', 'x', '--profile', 'hidden'), {}, 'selectable'),
+            (('ask', 'x', '--profile', 'nope'), {}, 'does not exist'),
+            (('ask', 'x', '--profile', ''), {}, 'does not exist'),           # not silently the default
+            (('ask', 'x', '--label', 'bad label'), {}, 'label'),
+            (('ask', 'x', '--bogus'), {}, 'unknown option'),
+            (('review', 'x'), {}, '--goal'),
+            (('review', '--goal', 'g'), {}, 'specify the paths to review'),
+            (('review', '--goal', 'g', 'missing.md'), {}, 'does not exist'),
+            (('review', '--goal', 'g', '.', '--context', 'nope.md'), {}, 'cannot read context file'),
+            (('review', '--goal', 'g', '--base', ''), {}, 'given but empty'),
+            (('wait', '20260101-ask-000000'), {}, 'not found'),
+            (('ask', 'x', '--wait', 'nan'), {}, 'finite'),
+            (('ask', 'x', '--wait', 'inf'), {}, 'finite'),
+            (('status',), {'ALT_AGENT_DEPTH': '1'}, 'ALT_AGENT_DEPTH'),
+            (('handoff',), {}, 'unknown subcommand'),
+            (('ask', 'x', '--project', '.'), {}, 'unknown option'),
+            (('ask', 'x', '--context', 'nope.md'), {}, 'cannot read context file'),
+            (('status', '--limit', '-1'), {}, '--limit'),
+            (('cancel', 'last'), {'ALT_AGENT_DEPTH': '1'}, 'ALT_AGENT_DEPTH'),
+            (('wait', '20260101-ask-000000'), {'ALT_AGENT_DEPTH': '1'}, 'ALT_AGENT_DEPTH'),
+        ]
+        for args, env, msg in cases:
+            with self.subTest(args=args):
+                r = self.run_tool(*args, env=env)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(msg, r.stderr)
+        self.assertEqual(self.task_dirs(), [])
+
+    # ------------------------------------------------------------------ review
+
+    def git(self, repo, *args):
+        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                       check=True, capture_output=True)
+
+    def make_repo(self, commit=True):
+        repo = self.tmp / 'repo'
+        repo.mkdir()
+        self.git(repo, 'init', '-q', '-b', 'main')
+        (repo / 'a.txt').write_text('line1\n')
+        if commit:
+            self.git(repo, 'add', 'a.txt')
+            self.git(repo, 'commit', '-q', '-m', 'init')
+        return repo
+
+    def test_review_paths_and_context(self):
+        (self.proj / 'plan.md').write_text('PLAN-BODY')
+        (self.proj / 'docs').mkdir()
+        ctxf = self.tmp / 'compat.md'
+        ctxf.write_text('must stay compatible with old clients')
+        r = self.run_tool('review', '--goal', 'assess the migration plan', 'plan.md', 'docs', '--context', str(ctxf),
+                          '--label', 'rv')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for s_ in ('Independently review', 'at most 3 rounds', '## Review goal', 'assess the migration plan', '%s (file)' % (self.proj / 'plan.md'),
+                   '%s (directory)' % (self.proj / 'docs'), '## Background material', 'compat.md', 'must stay compatible with old clients'):
+            self.assertIn(s_, r.stdout)
+        self.assertNotIn('PLAN-BODY', r.stdout)            # path mode only lists paths; the helper reads them itself
+        self.assertEqual(self.meta(self.task_id(r.stdout))['tier'], 'review')
+
+    def test_ask_context(self):
+        # background goes with the task: attached explicitly each round, nothing is added automatically
+        a, b = self.tmp / 'a.md', self.tmp / 'b.md'
+        a.write_text('## heading inside A\n    indented')
+        b.write_text('B-BODY')
+        r = self.run_tool('ask', 'q1', '--context', str(a), '--context', str(b), '--label', 'c')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt = r.stdout.split('---', 1)[1]
+        self.assertIn('## Background material', prompt)
+        self.assertIn('<<<<<< file content begins\n## heading inside A\n    indented\n>>>>>> file content ends', prompt)
+        self.assertLess(prompt.index('A\n    indented'), prompt.index('B-BODY'))    # in the order given
+        self.assertLess(prompt.index('B-BODY'), prompt.index('## Question'))
+        r = self.run_tool('ask', 'q2', '--resume', 'c')
+        self.assertNotIn('B-BODY', r.stdout.split('---', 1)[1])      # not resent automatically
+        r = self.run_tool('ask', 'q3', '--resume', 'c', '--context', str(b))
+        self.assertIn('## Background material added this round', r.stdout)
+        q = self.tmp / 'q.md'
+        q.write_text('question from file')
+        r = self.run_tool('ask', '-f', str(q), '--context', str(a))
+        self.assertIn('question from file', r.stdout)
+        self.assertIn('heading inside A', r.stdout)
+        bad = self.tmp / 'bad.md'
+        bad.write_bytes(b'\xff\xfe')
+        [conv] = [c for c in (self.home / 'conversations').glob('*.json') if json.loads(c.read_text())['rounds'] == 3]
+        before = conv.read_text()
+        r = self.run_tool('ask', 'q4', '--resume', 'c', '--context', str(bad))
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(conv.read_text(), before)                   # refused before any round is reserved
+
+    def test_invalid_utf8_refused_before_reservation(self):
+        name = os.fsdecode(b'bad-\xff.txt')                          # a valid file name that is not UTF-8
+        try:
+            (self.proj / name).write_text('x')
+        except OSError as e:
+            if e.errno != errno.EILSEQ:
+                raise
+            self.skipTest('this file system allows only UTF-8 names (e.g. APFS), so such a file cannot exist')
+        (self.proj / 'ok.md').write_text('x')
+        r = self.run_tool('review', '--goal', 'g', 'ok.md', '--label', 'u')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [conv] = list((self.home / 'conversations').glob('*.json'))
+        before = conv.read_text()
+        r = self.run_tool('review', name, '--resume', 'u')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('not valid UTF-8', r.stderr)
+        self.assertEqual(conv.read_text(), before)
+        self.assertEqual(len(self.task_dirs()), 1)
+
+    def test_review_git_uncommitted(self):
+        repo = self.make_repo()
+        (repo / 'a.txt').write_text('line1\nline2-added\n')
+        (repo / 'new.txt').write_text('new')
+        (repo / 'sub').mkdir()
+        r = self.run_tool('review', '--goal', 'g', cwd=repo / 'sub')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('Repository: %s' % repo, r.stdout)
+        self.assertIn('uncommitted changes against HEAD: staged, unstaged and untracked files', r.stdout)
+        self.assertIn('inspect them in the repository yourself', r.stdout)
+        self.assertNotIn('line2-added', r.stdout)           # the diff is not computed or inlined
+        self.assertNotIn('new.txt', r.stdout)
+        self.assertIn('cwd=%s' % repo, r.stdout)           # the helper runs at the repository root
+        [d] = self.task_dirs()
+        self.assertFalse((d / 'review.diff').exists())
+
+    def test_review_git_without_commits(self):
+        repo = self.make_repo(commit=False)
+        r = self.run_tool('review', '--goal', 'g', cwd=repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('no commits yet', r.stdout)
+
+    def test_review_clean_tree_not_refused(self):
+        # alt-agent no longer pre-checks for changes: the helper looks for itself
+        repo = self.make_repo()
+        r = self.run_tool('review', '--goal', 'g', cwd=repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_review_base_and_path_limit(self):
+        repo = self.make_repo()
+        self.git(repo, 'checkout', '-q', '-b', 'feature')
+        (repo / 'b.txt').write_text('feature-commit\n')
+        self.git(repo, 'add', 'b.txt')
+        self.git(repo, 'commit', '-q', '-m', 'feat')
+        (repo / 'a.txt').write_text('line1\nworking-change\n')
+        mb = subprocess.run(['git', '-C', str(repo), 'merge-base', 'main', 'HEAD'], capture_output=True, text=True).stdout.strip()
+        r = self.run_tool('review', '--goal', 'g', '--base', 'main', cwd=repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('all changes since %s (the merge base of HEAD and main)' % mb, r.stdout)   # full SHA, fixed now
+        self.assertNotIn('feature-commit', r.stdout)
+        self.assertNotIn('Limited to these paths', r.stdout)
+        r = self.run_tool('review', '--goal', 'g', '--base', 'main', 'b.txt', cwd=repo)
+        self.assertIn('Limited to these paths:\n- %s' % (repo / 'b.txt'), r.stdout)
+        r = self.run_tool('review', '--goal', 'g', '--base', 'nope', cwd=repo)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('merge-base', r.stderr)
+        r = self.run_tool('review', '--goal', 'g', '--base=--independent', cwd=repo)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('not an option', r.stderr)
+        r = self.run_tool('review', '--goal', 'g', '--base', os.fsdecode(b'bad-\xff'), cwd=repo)   # git echoes the byte
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+
+    def test_review_resume(self):
+        (self.proj / 'x.md').write_text('v1')
+        r = self.run_tool('review', '--goal', 'find bugs', 'x.md', '--label', 'rv')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        extra = self.tmp / 'more.md'
+        extra.write_text('EXTRA-CONSTRAINT')
+        r = self.run_tool('review', 'x.md', '--resume', 'rv', '--context', str(extra))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for s_ in ('round 2/3', '(same as the previous round)', '## Under review (this round)', 'Background material added this round', 'EXTRA-CONSTRAINT', 'turn=2'):
+            self.assertIn(s_, r.stdout)
+        self.assertNotIn('Independently review', r.stdout)
+        r = self.run_tool('ask', 'x', '--resume', 'rv')
+        self.assertEqual(r.returncode, 2)                  # tier mismatch
+        self.run_tool('ask', 'q', '--label', 'qa')
+        r = self.run_tool('review', '--goal', 'g', 'x.md', '--resume', 'qa')
+        self.assertEqual(r.returncode, 2)
+        r = self.run_tool('review', 'x.md', '--resume', 'last')   # last picks the most recent review of this tier
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('round 3/3', r.stdout)
+
+    def test_review_profile(self):
+        (self.proj / 'x.md').write_text('x')
+        r = self.run_tool('review', '--goal', 'g', 'x.md', '--profile', 'fake-review')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('profile: fake-review', r.stdout)
+        r = self.run_tool('review', '--goal', 'g', 'x.md', '--profile', 'hidden')
+        self.assertEqual(r.returncode, 2)
+
+    def test_review_resume_uses_conversation_repo(self):
+        repo = self.make_repo()
+        (repo / 'a.txt').write_text('line1\nchange-in-A\n')
+        r = self.run_tool('review', '--goal', 'g', cwd=repo)
+        tid = self.task_id(r.stdout)
+        other = self.tmp / 'repoB'
+        other.mkdir()
+        self.git(other, 'init', '-q')
+        (other / 'b.txt').write_text('B-only')
+        r = self.run_tool('review', '--resume', tid, cwd=other)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('Repository: %s\n' % repo, r.stdout)
+        self.assertNotIn(str(other), r.stdout.split('---', 1)[1])
+        self.assertIn('cwd=%s' % repo, r.stdout)
+
+    def test_review_untracked_unicode_and_deleted_path(self):
+        repo = self.make_repo()
+        (repo / 'old.py').write_text('old-content\n')
+        self.git(repo, 'add', 'old.py')
+        self.git(repo, 'commit', '-q', '-m', 'old')
+        self.git(repo, 'checkout', '-q', '-b', 'feature')
+        self.git(repo, 'rm', '-q', 'old.py')
+        self.git(repo, 'commit', '-q', '-m', 'rm')
+        r = self.run_tool('review', '--goal', 'g', '--base', 'main', 'old.py', 'café [draft].md', cwd=repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)      # deleted and not-yet-existing paths are accepted with --base
+        self.assertIn('- %s\n- %s' % (repo / 'old.py', repo / 'café [draft].md'), r.stdout)
+
+    def test_review_context_is_delimited(self):
+        (self.proj / 'x.md').write_text('x')
+        ctxf = self.tmp / 'doc.md'
+        ctxf.write_text('## a heading that must not be taken as part of the prompt')
+        r = self.run_tool('review', '--goal', 'g', 'x.md', '--context', str(ctxf))
+        self.assertIn('<<<<<< file content begins\n## a heading that must not be taken as part of the prompt\n>>>>>> file content ends', r.stdout)
+
+    def test_resume_refused_when_last_round_meta_missing(self):
+        r = self.run_tool('ask', 'a', '--label', 'm')
+        t1 = self.task_id(r.stdout)
+        r = self.run_tool('ask', 'b', '--resume', 'm')
+        t2 = self.task_id(r.stdout)
+        [d] = [d for d in self.task_dirs() if d.name == t2]
+        (d / 'meta.json').unlink()
+        r = self.run_tool('ask', 'c', '--resume', t1)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('cannot confirm', r.stderr)
+
+    def test_doctor_does_not_write(self):
+        fresh = self.tmp / 'fresh-home'
+        r = self.run_tool('doctor', env={'ALT_AGENT_HOME': str(fresh)})
+        self.assertFalse(fresh.exists())
+        self.assertIn('not created yet', r.stdout)
+        before = sorted(p.name for p in self.home.iterdir())
+        self.run_tool('doctor')
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), before)
+
+    def test_profile_args_not_restricted(self):
+        # profiles are maintained by humans and trusted: native arguments are passed through unchecked;
+        # network = true from older configs is accepted and ignored
+        self.write_config(config(extra='\n[profiles.cl]\nexecutor = "claude"\nargs = ["--verbose", "--settings", "{}"]\n'
+                                       '\n[profiles.cx]\nexecutor = "codex"\nnetwork = true\nargs = ["-c", "sandbox_mode=\\"x\\""]\n'))
+        r = self.run_tool('status')
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_review_base_symlink_path(self):
+        repo = self.make_repo()
+        outside = self.tmp / 'outside'
+        outside.mkdir()
+        self.git(repo, 'checkout', '-q', '-b', 'feature')
+        os.symlink(str(outside), str(repo / 'ext'))
+        self.git(repo, 'add', 'ext')
+        self.git(repo, 'commit', '-q', '-m', 'link')
+        r = self.run_tool('review', '--goal', 'g', '--base', 'main', 'ext', cwd=repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('- %s\n' % (repo / 'ext'), r.stdout)            # the link itself, not its target
+        self.assertNotIn(str(outside), r.stdout.split('---', 1)[1])
+
+    def test_review_path_through_symlink_and_dotdot(self):
+        # link/../plan.md is where the system resolves it: next to link's target, not next to link
+        other = self.tmp / 'other'
+        (other / 'sub').mkdir(parents=True)
+        (other / 'plan.md').write_text('OTHER')
+        (self.proj / 'plan.md').write_text('LOCAL')
+        os.symlink(str(other / 'sub'), str(self.proj / 'link'))
+        r = self.run_tool('review', '--goal', 'g', 'link/../plan.md')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('- %s (file)' % (other / 'plan.md'), r.stdout)
+        for bad in ('plan.md/../plan.md', 'plan.md/'):                 # do not open as given (ENOTDIR)
+            r = self.run_tool('review', '--goal', 'g', bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stdout + r.stderr))
+
+    def test_review_context_keeps_indentation(self):
+        (self.proj / 'x.md').write_text('x')
+        ctxf = self.tmp / 'snippet.py'
+        ctxf.write_text('    indented_first_line()\nsecond()\n')
+        r = self.run_tool('review', '--goal', 'g', 'x.md', '--context', str(ctxf))
+        self.assertIn('<<<<<< file content begins\n    indented_first_line()\nsecond()\n>>>>>> file content ends', r.stdout)
+
+    def test_doctor_version_from_stdout(self):
+        fake_codex = self.tmp / 'bin' / 'codex-probe'
+        fake_codex.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 9.9.9"; '
+                              'echo "WARNING: cannot create alias" >&2; exit 0; fi\n'
+                              'echo "--json --output-last-message --skip-git-repo-check --config --dangerously-bypass-approvals-and-sandbox"\n')
+        fake_codex.chmod(0o755)
+        self.write_config(config(extra='\n[profiles.cx]\nexecutor = "codex"\ncommand = "%s"\nversion = "9.9.9"\n'
+                                 % fake_codex))
+        r = self.run_tool('doctor', env={'CODEX_HOME': str(self.tmp)})
+        self.assertIn('version codex-cli 9.9.9', r.stdout)
+        self.assertIn('codex exec resume options complete', r.stdout)
+        self.assertNotIn('but the installed one is', r.stdout)
+
+    # ------------------------------------------------------------------ doctor
+
+    def test_doctor(self):
+        r = self.run_tool('doctor')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('config valid', r.stdout)
+        self.assertIn('no problems found', r.stdout)
+        self.write_config(config(extra='\n[profiles.cx]\nexecutor = "codex"\ncommand = "/nonexistent/codex"\n'))
+        r = self.run_tool('doctor')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('executable /nonexistent/codex not found', r.stdout)
+        self.write_config('broken = = toml')
+        r = self.run_tool('doctor')
+        self.assertEqual(r.returncode, 1)
+        r = self.run_tool('doctor', env={'ALT_AGENT_DEPTH': '1'})
+        self.assertEqual(r.returncode, 2)
+
+    def test_doctor_live(self):
+        # a real round per selectable profile, and a resume that must recall the first round's code word
+        r = self.run_tool('doctor', '--live', '--wait', '30', env={'FAKE_RECALL': '1'})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r'✓ fake \(mode plan\): first round \S+; resume \S+, recalls the first round')
+        self.assertRegex(r.stdout, r'✓ fake-review \(mode plan\): first round \S+; no resume template')
+        self.assertNotIn('hidden', r.stdout.split('live check')[1])
+        self.assertEqual(len(self.task_dirs()), 3)            # ordinary tasks: two first rounds and one resume
+        self.assertIn('no problems found', r.stdout)
+        # a resume that does not continue the conversation is caught
+        r = self.run_tool('doctor', '--live', '--wait', '30')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('does not name the code word', r.stdout)
+        # a failing helper, and one that does not answer in time (its task is cancelled)
+        self.write_config(config().replace('selectable = ["fake", "fake-review"]', 'selectable = ["fake", "broken"]')
+                          + '\n[profiles.broken]\nexecutor = "command"\ncommand = "echo no key >&2; exit 7"\n'
+                            'modes = { plan = "" }\n')
+        r = self.run_tool('doctor', '--live', '--wait', '30', env={'FAKE_RECALL': '1'})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('✗ broken (mode plan): first round failed:', r.stdout)
+        self.assertIn('✓ fake (mode plan)', r.stdout)
+        r = self.run_tool('doctor', '--live', '--wait', '1', env={'FAKE_DELAY': '5'})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('no reply within 1s, and it was still running then (alt-agent status ', r.stdout)   # not cancelled
+        self.assertIn('running', [json.loads((d / 'meta.json').read_text())['status'] for d in self.task_dirs()])
+        self.assertEqual(self.run_tool('doctor', '--wait', '5').returncode, 2)   # --wait only with --live
+
+    def test_doctor_live_details(self):
+        # each profile gets its own code word, so one profile's conversation cannot pass for another's
+        self.run_tool('doctor', '--live', '--wait', '30', env={'FAKE_RECALL': '1'})
+        words = [re.search(r'code word (ALT-\w+)', (d / 'input.md').read_text()).group(1)
+                 for d in self.task_dirs() if 'Remember the code word' in (d / 'input.md').read_text()]
+        self.assertEqual(len(words), 2)
+        self.assertEqual(len(set(words)), 2)
+        # with max_rounds = 1 there is no resume to check, and that is not a problem
+        self.write_config(config(max_rounds='1'))
+        r = self.run_tool('doctor', '--live', '--wait', '30')
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn('max_rounds is 1, so resume not checked', r.stdout)
+        # a flag given a value is refused before anything runs
+        before = len(self.task_dirs())
+        r = self.run_tool('doctor', '--live=false')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('--live takes no value', r.stderr)
+        self.assertEqual(len(self.task_dirs()), before)
+
+    def test_doctor_live_interrupted(self):
+        # Ctrl-C: the check says the submitted rounds keep running (they are ordinary tasks) instead of claiming more
+        e = {**self.env, 'FAKE_DELAY': '30'}
+        p = subprocess.Popen([sys.executable, str(TOOL), 'doctor', '--live', '--wait', '60'], cwd=str(self.proj),
+                             env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        end = time.time() + 20
+        while time.time() < end and len(self.task_dirs()) < 2:
+            time.sleep(0.1)
+        p.send_signal(signal.SIGINT)
+        out, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 1, out + err)
+        self.assertIn('interrupted; check rounds already submitted keep running like any task', err)
+        self.assertNotIn('Traceback', err)
+
+    def test_unwritable_data_directory_is_a_refusal(self):
+        self.run_tool('status')   # the data directory exists
+        os.chmod(self.home, 0o555)
+        try:
+            r = self.run_tool('ask', 'x')
+        finally:
+            os.chmod(self.home, 0o755)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('cannot write', r.stderr)
+        self.assertIn('ALT_AGENT_HOME', r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+
+    def test_config(self):
+        # stdout is the config text verbatim (redirectable), the source goes to stderr, nothing is validated
+        default = load_module().DEFAULT_CONFIG
+        r = self.run_tool('config')
+        self.assertEqual((r.returncode, r.stdout), (0, (self.home / 'config.toml').read_text()))
+        self.assertIn(str(self.home / 'config.toml'), r.stderr)
+        self.write_config('broken = = toml')
+        r = self.run_tool('config')
+        self.assertEqual((r.returncode, r.stdout), (0, 'broken = = toml'))
+        r = self.run_tool('config', '--default')
+        self.assertEqual((r.returncode, r.stdout), (0, default))
+        fresh = self.tmp / 'fresh-home'
+        r = self.run_tool('config', env={'ALT_AGENT_HOME': str(fresh)})
+        self.assertEqual((r.returncode, r.stdout), (0, default))
+        self.assertIn('does not exist', r.stderr)
+        self.assertFalse(fresh.exists())
+        (self.home / 'config.toml').write_bytes(b'\xff')
+        self.assertEqual(self.run_tool('config').returncode, 2)
+        self.assertEqual(self.run_tool('config', 'x').returncode, 2)
+        self.assertEqual(self.run_tool('config', env={'ALT_AGENT_DEPTH': '1'}).returncode, 2)
+
+    def test_invalid_config_refused(self):
+        bad = [
+            config().replace('selectable = ["fake", "fake-review"]', 'default = "fake"\nselectable = ["fake"]'),   # from an older version
+            config().replace('selectable = ["fake", "fake-review"]', 'selectable = []'),
+            config().replace('selectable = ["fake", "fake-review"]\n', ''),
+            config(extra='\n[profiles.cx]\nexecutor = "codex"\nfamily = "openai"\n'),
+            config(extra='\n[roles]\nask = "fake"\n'),
+            config(extra='\n[profiles.cx]\nexecutor = "codex"\ncaps = ["ask", "review", "resume"]\n'),
+            config(extra='\n[quota]\nper_day = 3\n'),
+            config(max_rounds='0'),
+            config(extra='\n[projects."/x".roles]\nask = "fake"\n'),
+            'this is = = not toml',
+            'profiles = "codex"\n',
+            config().replace('selectable = ["fake", "fake-review"]', 'selectable = "fake"'),
+            config(extra='\n[profiles.cx]\nexecutor = "codex"\nnetwork = false\n'),
+            config(extra='\n[profiles.cx]\nexecutor = []\n'),
+            config(extra='\n[profiles.cx]\nexecutor = "codex"\nargs = "-s x"\n'),
+            config(extra='\n[profiles.cx]\nexecutor = "codex"\ncommand = "./tests/codex"\n'),
+            config(extra='\n[profiles.c]\nexecutor = "command"\ncommand = "x"\n'),
+            config(extra='\n[profiles.c]\nexecutor = "command"\ncommand = "x"\nmodes = {}\n'),
+            config(extra='\n[profiles.c]\nexecutor = "command"\ncommand = "x"\nmodes = ["plan"]\n'),
+            config(extra='\n[profiles.c]\nexecutor = "command"\ncommand = "x {mode}"\nmodes = { yolo = "" }\n'),
+            config(extra='\n[profiles.c]\nexecutor = "command"\ncommand = " "\nmodes = { plan = "" }\n'),
+            config(extra='\n[profiles.c]\nexecutor = "command"\ncommand = "x"\nmodes = { plan = "" }\nmodel = "m"\n'),
+            config(extra='\n[profiles.c]\nexecutor = "command"\ncommand = "x"\nmodes = { plan = "" }\nargs = []\n'),
+            config(extra='\n[profiles.c]\nexecutor = "command"\ncommand = "x"\nmodes = { plan = "--ro" }\n'),
+            config(extra='\n[profiles.c]\nexecutor = "command"\ncommand = "x \\"${mode}\\""\nmodes = { plan = "--ro" }\n'),
+            config(extra='\n[profiles.c]\nexecutor = "command"\ncommand = "x ${session}"\nresume = "x -r {session}"\nmodes = { plan = "" }\n'),
+            config(extra='\n[profiles.c]\nexecutor = "command"\ncommand = "x {mode} {session}"\nresume = "x -r {session}"\nmodes = { plan = "--ro" }\n'),
+            config(extra='\n[profiles.c]\nexecutor = "command"\ncommand = "x"\nresume = "x -r {session}"\nmodes = { plan = "" }\n'),
+            config(extra='\n[profiles.c]\nexecutor = "command"\ncommand = "x {session}"\nresume = "x -r"\nmodes = { plan = "" }\n'),
+            config(extra='\n[profiles.cx]\nexecutor = "codex"\nmodes = { plan = "" }\n'),
+            config(extra='\n[profiles.cx]\nexecutor = "codex"\nresume = "x"\n'),
+        ]
+        for text in bad:
+            with self.subTest(text=text[-60:]):
+                self.write_config(text)
+                r = self.run_tool('ask', 'x')
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn('config', r.stderr)
+        self.write_config(config(extra='\n[profiles.cx]\nexecutor = "codex"\nnetwork = false\n'))
+        r = self.run_tool('ask', 'x')
+        self.assertIn('network is no longer supported', r.stderr)   # refused rather than silently going online
+
+    def test_failures(self):
+        r = self.run_tool('ask', 'FAKE_FAIL')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('failed', r.stdout)
+        self.assertIn('command exit code 1', r.stdout)
+        self.assertIn('failing on purpose', r.stdout)         # stderr tail in the error, kept in meta.json
+        [d] = self.task_dirs()
+        self.assertIn('partial output', (d / 'stdout.txt').read_text())   # the output is kept for diagnosis
+        self.assertFalse((d / 'reply.md').exists())
+        r = self.run_tool('ask', 'FAKE_NOREPLY')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('gave no reply', r.stdout)
+        r = self.run_tool('status')
+        self.assertEqual(r.stdout.count('failed'), 2, r.stdout)
+
+    def test_missing_executor_binary(self):
+        self.write_config(config().replace(FAKE_CMD + ' ', '/nonexistent/fake '))
+        r = self.run_tool('ask', 'x')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('command exit code 127', r.stdout)
+        self.assertIn('/nonexistent/fake', r.stdout)          # the stderr tail is part of the error
+
+    # ------------------------------------------------------------------ async and cancellation
+
+    def test_wait_after_timeout(self):
+        r = self.run_tool('ask', 'FAKE_SLEEP=1.5', '--wait', '0')
+        self.assertEqual(r.returncode, 3, r.stderr)
+        tid = self.task_id(r.stdout)
+        self.assertIn('alt-agent wait %s' % tid, r.stdout)
+        r = self.run_tool('wait', tid, '--wait', '0')
+        self.assertEqual(r.returncode, 3)
+        r = self.run_tool('wait', tid, '--wait', '15')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('turn=1', r.stdout)
+
+    def test_submitter_killed_task_survives(self):
+        """The host kills the foreground call (its whole process group); the task continues and the result is fetched by id from another directory."""
+        e = dict(self.env)
+        p = subprocess.Popen([sys.executable, str(TOOL), 'ask', 'FAKE_SLEEP=2', '--wait', '30', '--profile', 'fake'],
+                             cwd=str(self.proj), env=e, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        self.assertTrue(wait_until(lambda: len(self.task_dirs()) == 1))
+        time.sleep(0.5)
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        tid = self.task_dirs()[0].name
+        elsewhere = self.tmp / 'elsewhere'
+        elsewhere.mkdir()
+        r = self.run_tool('wait', tid, '--wait', '15', cwd=elsewhere, env={'CLAUDE_CODE_SESSION_ID': None})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('turn=1', r.stdout)
+
+    def test_cancel_kills_process_group(self):
+        r = self.run_tool('ask', 'FAKE_SLEEP=60 FAKE_CHILD', '--wait', '1')
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        tid = self.task_id(r.stdout)
+        self.assertTrue(wait_until(lambda: list(self.state.glob('pids-*'))))
+        time.sleep(0.2)
+        pids = self.fake_pids()
+        self.assertEqual(len(pids), 2)
+        self.assertTrue(all(proc_running(p) for p in pids))
+        worker = self.meta(tid)['pid']
+        r = self.run_tool('cancel', tid)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('cancelled', r.stdout)
+        self.assertTrue(wait_until(lambda: not any(proc_running(p) for p in pids + [worker])))
+        self.assertEqual(self.meta(tid)['status'], 'cancelled')
+        r = self.run_tool('wait', tid)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('error: cancelled', r.stdout)
+        r = self.run_tool('cancel', tid)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn('nothing to cancel', r.stdout)
+
+    def test_cancel_kills_stubborn_group_member(self):
+        r = self.run_tool('ask', 'FAKE_SLEEP=60 FAKE_STUBBORN', '--wait', '1')
+        tid = self.task_id(r.stdout)
+        self.assertTrue(wait_until(lambda: list(self.state.glob('pids-*'))))
+        time.sleep(0.3)
+        pids = self.fake_pids()
+        self.assertEqual(len(pids), 2)
+        r = self.run_tool('cancel', tid)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(wait_until(lambda: not any(proc_running(p) for p in pids)))
+
+    def test_cancel_retry_after_interruption(self):
+        """cancel is killed after writing the final state but before signalling: a second cancel must take over the reaping."""
+        r = self.run_tool('ask', 'FAKE_SLEEP=60 FAKE_CHILD', '--wait', '1')
+        tid = self.task_id(r.stdout)
+        self.assertTrue(wait_until(lambda: list(self.state.glob('pids-*'))))
+        time.sleep(0.2)
+        pids = self.fake_pids()
+        [d] = self.task_dirs()
+        meta = json.loads((d / 'meta.json').read_text())
+        meta.update(status='cancelled', reap_pending=True, error='cancelled', ended_at=time.time())
+        (d / 'meta.json').write_text(json.dumps(meta))
+        self.assertTrue(all(proc_running(p) for p in pids))
+        r = self.run_tool('cancel', tid)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(wait_until(lambda: not any(proc_running(p) for p in pids)))
+        self.assertNotIn('reap_pending', self.meta(tid))
+        self.assertFalse((d / 'reply.md').exists())
+
+    def test_cancel_lean_finalizes_files(self):
+        self.write_config(config(record='"lean"'))
+        r = self.run_tool('ask', 'FAKE_SLEEP=60', '--wait', '0.5')
+        tid = self.task_id(r.stdout)
+        r = self.run_tool('cancel', tid)
+        self.assertEqual(r.returncode, 0)
+        [d] = self.task_dirs()
+        self.assertTrue(wait_until(lambda: sorted(p.name for p in d.iterdir()) == ['lock', 'meta.json']),
+                        sorted(p.name for p in d.iterdir()))
+
+    def test_gate_blocks_without_go(self):
+        """If the worker never releases the gate (e.g. it crashes before registering), the helper command never runs."""
+        marker = self.tmp / 'ran'
+        r, w = os.pipe()
+        os.close(w)
+        p = subprocess.run([sys.executable, str(TOOL), '_gate', str(r), 'touch', str(marker)], pass_fds=(r,))
+        os.close(r)
+        self.assertEqual(p.returncode, 125)
+        self.assertFalse(marker.exists())
+
+    def test_worker_crash_recovery(self):
+        r = self.run_tool('ask', 'FAKE_SLEEP=60 FAKE_CHILD', '--wait', '1')
+        tid = self.task_id(r.stdout)
+        self.assertTrue(wait_until(lambda: list(self.state.glob('pids-*'))))
+        time.sleep(0.2)
+        pids = self.fake_pids()
+        os.kill(self.meta(tid)['pid'], signal.SIGKILL)
+        r = self.run_tool('wait', tid, '--wait', '5')
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('worker process is gone', r.stdout)
+        # the helper (and its children) are cleaned up as orphans
+        self.assertTrue(wait_until(lambda: not any(proc_running(p) for p in pids)))
+
+    # ------------------------------------------------------------------ resume and rounds
+
+    def test_resume_and_round_limit(self):
+        r = self.run_tool('ask', 'first', '--label', 'conv')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_tool('ask', 'second', '--resume', 'conv')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('turn=2', r.stdout)
+        self.assertIn('rounds: 2/3', r.stdout)
+        self.assertIn('label: conv', r.stdout)         # label carried over
+        self.assertNotIn('consultant', r.stdout)        # a resume does not resend the preamble
+        r = self.run_tool('ask', 'third', '--resume', 'last')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('turn=3', r.stdout)
+        self.assertIn('rounds: 3/3', r.stdout)
+        r = self.run_tool('ask', 'fourth', '--resume', 'conv')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('round limit', r.stderr)
+        r = self.run_tool('ask', 'x', '--resume', 'conv', '--profile', 'fake')
+        self.assertEqual(r.returncode, 2)
+        r = self.run_tool('ask', 'x', '--resume', 'conv', '--profile', '')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('keeps the original profile', r.stderr)
+        r = self.run_tool('status', 'conv')
+        self.assertEqual(r.returncode, 0)
+        self.assertIn('rounds: 3/3', r.stdout)
+        self.assertEqual(r.stdout.count(' done '), 3, r.stdout)
+
+    def test_resume_scope(self):
+        r = self.run_tool('ask', 'first', '--label', 'mine')
+        tid = self.task_id(r.stdout)
+        other = {'CLAUDE_CODE_SESSION_ID': 'bbbbbbbb-0000'}
+        r = self.run_tool('ask', 'x', '--resume', 'mine', env=other)
+        self.assertEqual(r.returncode, 2)               # labels resolve only within this session
+        self.assertIn('in this scope', r.stderr)
+        r = self.run_tool('ask', 'x', '--resume', tid, env=other)
+        self.assertEqual(r.returncode, 0, r.stderr)     # task ids resolve globally
+        self.assertIn('turn=2', r.stdout)
+
+    def test_resume_requires_done(self):
+        r = self.run_tool('ask', 'FAKE_SLEEP=30', '--label', 'slow', '--wait', '0')
+        self.assertEqual(r.returncode, 3)
+        r = self.run_tool('ask', 'x', '--resume', 'slow')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('first round', r.stderr)
+        r = self.run_tool('ask', 'FAKE_FAIL', '--label', 'bad')
+        r = self.run_tool('ask', 'x', '--resume', 'bad')
+        self.assertEqual(r.returncode, 2)
+
+    def test_stale_id_cannot_bypass_round_limit(self):
+        r = self.run_tool('ask', 'first')
+        tid = self.task_id(r.stdout)
+        for expect in ('2/3', '3/3'):
+            r = self.run_tool('ask', 'again', '--resume', tid)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('rounds: ' + expect, r.stdout)
+        r = self.run_tool('ask', 'again', '--resume', tid)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('round limit', r.stderr)
+        r = self.run_tool('status', 'last')
+        self.assertEqual(r.stdout.count(' done '), 3, r.stdout)   # the chain via resume_of is complete
+
+    def test_resume_checks_profile(self):
+        self.run_tool('ask', 'first', '--label', 'p')
+        block = ('executor = "command"\ncommand  = "%s --mode {mode} --session {session}"\nresume   = "%s --mode {mode} --resume {session}"\n'
+                 'modes    = { plan = "plan", edit = "edit", auto = "auto", danger = "danger" }') % (FAKE_CMD, FAKE_CMD)
+        self.write_config(config().replace(block, block.split('\nresume')[0] + '\nmodes    = { plan = "plan" }'))
+        r = self.run_tool('ask', 'x', '--resume', 'p')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('cannot resume (a command profile needs a resume template)', r.stderr)
+        self.write_config(config().replace(block, 'executor = "codex"\ncommand  = "%s"' % FAKE))
+        r = self.run_tool('ask', 'x', '--resume', 'p')
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn('changed from command to codex', r.stderr)
+        # a command profile whose command changed (e.g. now over ssh) must not receive the old session id
+        for field in ('command  = "', 'resume   = "'):
+            self.write_config(config().replace(block, block.replace(field + FAKE_CMD, field + 'exec ' + FAKE_CMD)))
+            r = self.run_tool('ask', 'x', '--resume', 'p')
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn('commands of profile', r.stderr)
+
+    def test_cross_project_resume_uses_original_cwd(self):
+        r = self.run_tool('ask', 'first')
+        tid = self.task_id(r.stdout)
+        other = self.tmp / 'other'
+        other.mkdir()
+        r = self.run_tool('ask', 'second', '--resume', tid, cwd=other)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('cwd=%s' % self.proj, r.stdout)
+        meta = self.meta(self.task_id(r.stdout))
+        self.assertEqual(meta['workdir'], str(self.proj))
+
+    def test_cross_dir_resume_scope_and_paths(self):
+        # without a host session id: the new round belongs to the caller's directory scope, but runs in the
+        # conversation's working directory; relative paths on the command line are the caller's
+        nohost = {'CLAUDE_CODE_SESSION_ID': None, 'CLAUDECODE': None}
+        a, b = self.tmp / 'A', self.tmp / 'B'
+        a.mkdir(), b.mkdir()
+        (b / 'ctx.md').write_text('FROM-B')
+        r = self.run_tool('ask', 'first', '--label', 'x', cwd=a, env=nohost)
+        t1 = self.task_id(r.stdout)
+        r = self.run_tool('ask', 'second', '--resume', t1, '--context', 'ctx.md', '--label', 'y', cwd=b, env=nohost)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('cwd=%s' % a, r.stdout)                       # runs where the conversation started
+        self.assertIn('FROM-B', r.stdout)                            # the attachment resolved from the caller's cwd
+        t2 = self.task_id(r.stdout)
+        self.assertNotEqual(self.meta(t1)['scope'], self.meta(t2)['scope'])
+        self.assertEqual(self.meta(t2)['workdir'], str(a))
+        r = self.run_tool('status', cwd=b, env=nohost)
+        self.assertIn(t2, r.stdout)
+        self.assertNotIn(t1, r.stdout)
+        self.assertIn('workdir: %s' % a, r.stdout)                   # the round runs elsewhere: shown on its line
+        r = self.run_tool('wait', 'y', cwd=b, env=nohost)            # the label resolves in B's scope
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.run_tool('wait', 'x', cwd=b, env=nohost)
+        self.assertEqual(r.returncode, 2)                            # A's label is not visible from B
+
+    def test_resume_refused_past_retention_or_damaged_record(self):
+        r = self.run_tool('ask', 'first', '--label', 'o')
+        t1 = self.task_id(r.stdout)
+        [conv] = list((self.home / 'conversations').glob('*.json'))
+        conv.write_text(json.dumps({'rounds': 2}))                   # damaged: no last task
+        r = self.run_tool('ask', 'again', '--resume', 'o')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('damaged', r.stderr)
+        d = next(d for d in self.task_dirs() if d.name == t1)
+        meta = json.loads((d / 'meta.json').read_text())
+        meta['submitted_at'] = meta['ended_at'] = time.time() - 40 * 86400
+        (d / 'meta.json').write_text(json.dumps(meta))
+        conv.unlink()                                                 # as cleanup would remove it
+        r = self.run_tool('ask', 'again', '--resume', t1)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('past the retention period', r.stderr)
+        self.assertEqual(list((self.home / 'conversations').glob('*.json')), [])   # not recreated from round 1
+
+    def test_resume_refused_when_workdir_gone(self):
+        gone = self.tmp / 'gone'
+        gone.mkdir()
+        r = self.run_tool('ask', 'first', '--label', 'g', cwd=gone)
+        shutil.rmtree(gone)
+        [conv] = list((self.home / 'conversations').glob('*.json'))
+        before = conv.read_text()
+        r = self.run_tool('ask', 'again', '--resume', 'g')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('no longer exists', r.stderr)
+        self.assertEqual(conv.read_text(), before)
+
+    # ------------------------------------------------------------------ working directory and scope
+
+    def first_meta(self, cwd, env=None):
+        r = self.run_tool('ask', 'where', cwd=cwd, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return self.meta(self.task_id(r.stdout))
+
+    def test_workdir(self):
+        self.assertEqual(self.first_meta(self.proj)['workdir'], str(self.proj))
+        deep = self.proj / 'a' / 'b'
+        deep.mkdir(parents=True)
+        self.assertEqual(self.first_meta(deep)['workdir'], str(deep))        # outside git: the directory itself
+        repo = self.tmp / 'repo'
+        (repo / 'src').mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        self.assertEqual(self.first_meta(repo / 'src')['workdir'], str(repo))  # inside git: the work tree root
+        r = self.run_tool('doctor', cwd=repo / 'src')
+        self.assertIn('workdir for a new task: %s' % repo, r.stdout)
+
+    def test_scope(self):
+        self.assertEqual(self.first_meta(self.proj)['scope'], SCOPE)
+        nohost = {'CLAUDE_CODE_SESSION_ID': None, 'CLAUDECODE': None, 'ALT_AGENT_SESSION': 'ignored'}
+        p1 = self.first_meta(self.proj, nohost)['scope']
+        other = self.tmp / 'other'
+        other.mkdir()
+        p2 = self.first_meta(other, nohost)['scope']
+        self.assertTrue(p1.startswith('dir-') and p2.startswith('dir-') and p1 != p2, (p1, p2))
+        # UUIDv7 ids share a timestamp prefix: the full id is used
+        v7a = {'CLAUDE_CODE_SESSION_ID': None, 'CODEX_THREAD_ID': '01900000-0000-7000-8000-000000000001'}
+        v7b = {'CLAUDE_CODE_SESSION_ID': None, 'CODEX_THREAD_ID': '01900000-0000-7000-8000-000000000002'}
+        self.assertEqual(self.first_meta(self.proj, v7a)['scope'], 'codex-01900000-0000-7000-8000-000000000001')
+        self.assertNotEqual(self.first_meta(self.proj, v7a)['scope'], self.first_meta(self.proj, v7b)['scope'])
+        both = {'CODEX_THREAD_ID': 'x'}                                       # Claude Code takes precedence
+        self.assertEqual(self.first_meta(self.proj, both)['scope'], SCOPE)
+        r = self.run_tool('doctor', env=nohost)
+        self.assertIn('no host session id: grouped by working directory', r.stdout)
+
+    # ------------------------------------------------------------------ round order, interrupted submission and round notes
+
+    def test_round_info_in_prompt(self):
+        r = self.run_tool('ask', 'q1', '--label', 'n')
+        self.assertIn('at most 3 rounds', r.stdout)
+        self.assertIn('cannot send you anything while you work on a round', r.stdout)   # first round only
+        r = self.run_tool('review', '--goal', 'g', '.')
+        self.assertIn('cannot send you anything while you work on a round', r.stdout)
+        r = self.run_tool('ask', 'q', '--profile', 'fake-review')     # no resume template: no later round
+        self.assertIn('only this one round', r.stdout)
+        self.assertNotIn('later round', r.stdout)
+        r = self.run_tool('ask', 'q2', '--resume', 'n')
+        self.assertIn('round 2/3 of this conversation.)', r.stdout)
+        self.assertNotIn('cannot send you anything', r.stdout)
+        self.assertNotIn('the last one', r.stdout)
+        r = self.run_tool('ask', 'q3', '--resume', 'n')
+        self.assertIn('round 3/3 of this conversation, and the last one', r.stdout)
+        self.write_config(config(max_rounds='1'))
+        r = self.run_tool('ask', 'single')
+        self.assertIn('only this one round', r.stdout)
+        self.assertIn('cannot send you anything while you work', r.stdout)
+
+    def test_submitter_killed_after_reserve(self):
+        self.run_tool('ask', 'base', '--label', 'k')
+        r = self.run_tool('ask', 'lost', '--resume', 'k', env={'ALT_AGENT_FAULT': 'after-reserve'})
+        self.assertEqual(r.returncode, 99)
+        r = self.run_tool('ask', 'next', '--resume', 'k')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('rounds: 3/3', r.stdout)            # the reserved round 2 is never reused
+        self.assertIn('turn=2', r.stdout)                   # round 2 never ran
+
+    def test_submitter_killed_after_publish(self):
+        self.run_tool('ask', 'base', '--label', 'k')
+        fast = {'ALT_AGENT_REGISTER_GRACE': '1'}
+        r = self.run_tool('ask', 'orphan', '--resume', 'k', env={**fast, 'ALT_AGENT_FAULT': 'after-publish'})
+        self.assertEqual(r.returncode, 99)
+        orphan = [d.name for d in self.task_dirs() if self.meta(d.name)['round'] == 2]
+        self.assertEqual(len(orphan), 1)
+        r = self.run_tool('ask', 'next', '--resume', 'k', env=fast)
+        self.assertEqual(r.returncode, 2)                    # still considered running within the grace period
+        time.sleep(1.2)
+        r = self.run_tool('ask', 'next', '--resume', 'k', env=fast)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('rounds: 3/3', r.stdout)
+        m = self.meta(orphan[0])
+        self.assertEqual(m['status'], 'failed')
+        self.assertIn('worker process is gone', m['error'])
+
+    def test_finish_crash_keeps_records_consistent(self):
+        # the worker dies after writing reply.md but before publishing done: meta.json decides (failed), the orphaned reply is removed
+        r = self.run_tool('ask', 'x', env={'ALT_AGENT_FAULT': 'finish-after-reply'})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('worker process is gone', r.stdout)
+        [d] = self.task_dirs()
+        self.assertEqual(json.loads((d / 'meta.json').read_text())['status'], 'failed')
+        self.assertFalse((d / 'reply.md').exists())
+
+    def test_orphan_reply_removed_while_reaping_pending(self):
+        r = self.run_tool('ask', 'x', '--wait', '0', env={'ALT_AGENT_FAULT': 'finish-after-reply'})
+        tid = self.task_id(r.stdout)
+        [d] = self.task_dirs()
+        self.assertTrue(wait_until(lambda: (d / 'reply.md').exists() and not proc_running(self.meta(tid)['pid'])))
+        r = self.run_tool('wait', tid, env={'ALT_AGENT_FAULT': 'reap-incomplete'})   # reaping cannot be confirmed
+        self.assertEqual(r.returncode, 1, r.stdout)
+        m = self.meta(tid)
+        self.assertEqual((m['status'], m.get('reap_pending')), ('failed', True))
+        self.assertFalse((d / 'reply.md').exists())
+
+    def test_missing_task_lock_refused_cleanly(self):
+        r = self.run_tool('ask', 'x')
+        [d] = self.task_dirs()
+        (d / 'lock').unlink()
+        r = self.run_tool('cancel', d.name)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('no lock file', r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+        self.assertFalse((d / 'lock').exists())
+
+    def test_vanished_record_refused_at_once(self):
+        r = self.run_tool('ask', 'x')
+        [d] = self.task_dirs()
+        (d / 'meta.json').write_text('{}')               # the record is gone between lookup and reading
+        for args in (('wait', d.name, '--wait', '30'), ('status', d.name), ('cancel', d.name)):
+            with self.subTest(args=args):
+                t = time.time()
+                r = self.run_tool(*args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn('gone (cleaned up) or damaged', r.stderr)
+                self.assertLess(time.time() - t, 10)       # wait does not poll until its deadline
+
+    def test_status_chain_stops_at_vanished_round(self):
+        r = self.run_tool('ask', 'one', '--label', 'v')
+        t1 = self.task_id(r.stdout)
+        r = self.run_tool('ask', 'two', '--resume', 'v')
+        t2 = self.task_id(r.stdout)
+        (next(d for d in self.task_dirs() if d.name == t1) / 'meta.json').write_text('{}')   # removed meanwhile
+        r = self.run_tool('status', t2)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn('None', r.stdout)
+        self.assertIn('other rounds have been cleaned up', r.stdout)
+
+    def test_done_without_reply_reported_as_damaged(self):
+        r = self.run_tool('ask', 'x')
+        [d] = self.task_dirs()
+        (d / 'reply.md').unlink()
+        r = self.run_tool('wait', d.name)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('record is damaged', r.stdout)
+
+    def test_resume_refused_while_round_active(self):
+        self.run_tool('ask', 'base', '--label', 'a')
+        r2 = self.run_tool('ask', 'FAKE_SLEEP=2 second', '--resume', 'a', '--wait', '0')
+        self.assertEqual(r2.returncode, 3)
+        r = self.run_tool('ask', 'third', '--resume', 'a')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('still running', r.stderr)
+        r = self.run_tool('wait', self.task_id(r2.stdout), '--wait', '15')
+        self.assertIn('turn=2', r.stdout)
+        r = self.run_tool('ask', 'third', '--resume', 'a')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('turn=3', r.stdout)
+
+    # ------------------------------------------------------------------ rounds that ended without a reply
+
+    def test_cancelled_round_is_reported_and_stated_on_resume(self):
+        self.run_tool('ask', 'base', '--label', 'n')
+        r2 = self.run_tool('ask', 'FAKE_SLEEP=30 second', '--resume', 'n', '--wait', '0')
+        t2 = self.task_id(r2.stdout)
+        self.assertTrue(wait_until(lambda: self.meta(t2).get('child_pid')))
+        r = self.run_tool('cancel', t2)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn('alt-agent had tried to launch the helper for this round', r.stdout)
+        self.assertNotIn('changed files', r.stdout)            # plan mode: nothing could be changed
+        r = self.run_tool('cancel', t2)                        # already cancelled: still says so
+        self.assertIn('alt-agent had tried to launch the helper for this round', r.stdout)
+        r = self.run_tool('wait', t2)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('alt-agent had tried to launch the helper for this round', r.stdout)
+        r = self.run_tool('ask', 'third', '--resume', 'n')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt = r.stdout.split('\n---\n', 1)[1]
+        self.assertIn('round 2 was cancelled after alt-agent had tried to launch you', prompt)
+        self.assertNotIn('may have been changed', prompt)
+
+    def test_failed_rounds_listed_on_resume(self):
+        self.write_config(config(max_rounds='5'))
+        self.run_tool('ask', 'base', '--label', 'f')
+        r = self.run_tool('ask', 'FAKE_FAIL', '--resume', 'f', '--mode', 'edit')
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('alt-agent had tried to launch the helper for this round', r.stdout)
+        self.assertIn('in edit mode it may have changed files', r.stdout)
+        self.assertNotIn('resume', r.stdout.split('rounds:')[0].split('error:')[1].split('note:', 1)[1])   # promises nothing
+        r = self.run_tool('ask', 'FAKE_FAIL again', '--resume', 'f')
+        self.assertEqual(r.returncode, 1, r.stdout)
+        r = self.run_tool('ask', 'fourth', '--resume', 'f')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt = r.stdout.split('\n---\n', 1)[1]
+        self.assertIn('round 2 failed after alt-agent had tried to launch you', prompt)
+        self.assertIn('round 3 failed after alt-agent had tried to launch you', prompt)
+        self.assertIn('files may have been changed', prompt)  # round 2 ran in edit mode
+        r = self.run_tool('ask', 'fifth', '--resume', 'f')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('failed after', r.stdout)            # only rounds since the last reply are stated
+
+    def test_interrupted_reservation_does_not_hide_earlier_rounds(self):
+        self.write_config(config(max_rounds='5'))
+        self.run_tool('ask', 'base', '--label', 'g')
+        r = self.run_tool('ask', 'FAKE_FAIL', '--resume', 'g', '--mode', 'edit')
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.run_tool('ask', 'lost', '--resume', 'g', env={'ALT_AGENT_FAULT': 'after-reserve'})   # round 3: reserved, never published
+        r = self.run_tool('ask', 'FAKE_FAIL four', '--resume', 'g')
+        self.assertEqual(r.returncode, 1, r.stdout)
+        r = self.run_tool('ask', 'five', '--resume', 'g')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt = r.stdout.split('\n---\n', 1)[1]
+        self.assertIn('round 2 failed after alt-agent had tried to launch you', prompt)
+        self.assertIn('round 4 failed after alt-agent had tried to launch you', prompt)
+        self.assertNotIn('round 3', prompt)
+
+    def test_claude_lost_writes_noted(self):
+        # a claude helper whose transcript writes were lost: stream-json exits 0, so the reply is kept with a note
+        fake = self.tmp / 'fake-claude'
+        events = [{'type': 'system', 'subtype': 'init', 'session_id': 'S'},
+                  {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'the answer', 'session_id': 'S'},
+                  {'type': 'system', 'subtype': 'session_writes_lost', 'error_code': 'ENOSPC', 'lost': ['transcript']}]
+        fake.write_text('#!/bin/sh\ncat > /dev/null\ncat <<"EOF"\n%s\nEOF\n' % '\n'.join(json.dumps(e) for e in events))
+        fake.chmod(0o755)
+        self.write_config(config(extra='\n[profiles.cl]\nexecutor = "claude"\ncommand = "%s"\n' % fake)
+                          .replace('selectable = ["fake", "fake-review"]', 'selectable = ["fake", "fake-review", "cl"]'))
+        r = self.run_tool('ask', 'q', '--profile', 'cl')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('the answer', r.stdout)
+        self.assertIn('note: claude reported lost writes: transcript (ENOSPC)', r.stdout)
+        r = self.run_tool('status', self.task_id(r.stdout))
+        self.assertIn('lost writes', r.stdout)
+
+    def test_expired_rounds_not_reported(self):
+        # cleanup may remove an expired reply before the expired failure that preceded it: that failure stays unreported
+        self.write_config(config(max_rounds='6'))
+        self.run_tool('ask', 'base', '--label', 'x')
+        t2 = self.task_id(self.run_tool('ask', 'FAKE_FAIL', '--resume', 'x').stdout)
+        t3 = self.task_id(self.run_tool('ask', 'three', '--resume', 'x').stdout)
+        self.run_tool('ask', 'FAKE_FAIL four', '--resume', 'x')
+        old = time.time() - 40 * 86400
+        for tid in (t2, t3):
+            [d] = [d for d in self.task_dirs() if d.name == tid]
+            m = json.loads((d / 'meta.json').read_text())
+            m.update(submitted_at=old, started_at=old, ended_at=old)
+            (d / 'meta.json').write_text(json.dumps(m))
+        [d3] = [d for d in self.task_dirs() if d.name == t3]
+        shutil.rmtree(d3)                                      # the reply is gone, the failure before it not yet
+        r = self.run_tool('ask', 'five', '--resume', 'x')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt = r.stdout.split('\n---\n', 1)[1]
+        self.assertIn('round 4 failed', prompt)
+        self.assertNotIn('round 2', prompt)
+
+    def test_round_that_never_started_the_helper(self):
+        self.run_tool('ask', 'base', '--label', 's')
+        r = self.run_tool('ask', 'FAKE_FAIL', '--resume', 's')
+        t2 = self.task_id(r.stdout)
+        [d2] = [d for d in self.task_dirs() if d.name == t2]
+        m = json.loads((d2 / 'meta.json').read_text())
+        for k in ('child_pid', 'child_start'):                # as if the helper was never started
+            m.pop(k, None)
+        (d2 / 'meta.json').write_text(json.dumps(m))
+        r = self.run_tool('wait', t2)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('alt-agent had not tried to launch the helper for this round', r.stdout)
+        r = self.run_tool('ask', 'third', '--resume', 's')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('round 2 failed before alt-agent tried to launch you', r.stdout.split('\n---\n', 1)[1])
+
+    def test_running_task_shows_output_activity(self):
+        r = self.run_tool('ask', 'FAKE_SLEEP=30', '--wait', '0')
+        tid = self.task_id(r.stdout)
+        self.assertTrue(wait_until(lambda: (self.home / 'tasks' / tid / 'log.txt').exists()
+                                   and (self.home / 'tasks' / tid / 'log.txt').stat().st_size > 0))
+        r = self.run_tool('wait', tid, '--wait', '0')
+        self.assertEqual(r.returncode, 3)
+        self.assertIn('output so far', r.stdout)
+        self.assertRegex(r.stdout, r'log\.txt \d+B, last written \d+s ago')
+        self.assertIn('stdout.txt empty', r.stdout)
+        self.assertIn(str(self.home / 'tasks' / tid), r.stdout)
+        r = self.run_tool('status', tid)
+        self.assertIn('output so far', r.stdout)
+        self.run_tool('cancel', tid)
+        r = self.run_tool('status', tid)
+        self.assertNotIn('output so far', r.stdout)           # only while running
+
+    def test_concurrent_resumes_one_wins(self):
+        self.run_tool('ask', 'base', '--label', 'c')
+        procs = [subprocess.Popen([sys.executable, str(TOOL), 'ask', 'FAKE_SLEEP=1 n%d' % i, '--resume', 'c',
+                                   '--wait', '20'], cwd=str(self.proj), env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for i in range(2)]
+        outs = [p.communicate(timeout=30) for p in procs]
+        self.assertEqual(sorted(p.returncode for p in procs), [0, 2], outs)
+        ok = next(o for (o, _), p in zip(outs, procs) if p.returncode == 0)
+        self.assertIn('turn=2', ok)
+        self.assertIn('rounds: 2/3', ok)
+
+    def test_dead_previous_round_reaped_on_resume(self):
+        self.run_tool('ask', 'base', '--label', 'c')
+        r2 = self.run_tool('ask', 'FAKE_SLEEP=60 FAKE_CHILD', '--resume', 'c', '--wait', '1')
+        t2 = self.task_id(r2.stdout)
+        self.assertTrue(wait_until(lambda: self.meta(t2).get('child_pid')))
+        time.sleep(0.5)
+        pids = self.fake_pids()
+        self.assertEqual(len(pids), 2)
+        os.kill(self.meta(t2)['pid'], signal.SIGKILL)
+        r = self.run_tool('ask', 'after', '--resume', 'c', '--wait', '20')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('turn=3', r.stdout)
+        self.assertFalse(any(proc_running(p) for p in pids))   # the old helper is reaped before the new round starts
+        self.assertEqual(self.meta(t2)['status'], 'failed')
+
+    def test_leftover_group_member_killed_after_normal_exit(self):
+        r = self.run_tool('ask', 'FAKE_CHILD')
+        self.assertEqual(r.returncode, 0, r.stdout)
+        pids = self.fake_pids()
+        self.assertEqual(len(pids), 2)
+        self.assertTrue(wait_until(lambda: not proc_running(pids[1]), 3))
+
+    def test_status_uses_task_max_rounds(self):
+        r = self.run_tool('ask', 'q')
+        tid = self.task_id(r.stdout)
+        self.write_config(config(max_rounds='5'))
+        r = self.run_tool('status', tid)
+        self.assertIn('rounds: 1/3', r.stdout)
+        self.assertIn('r1/3', r.stdout)
+
+    def test_unfinished_reap_blocks_resume(self):
+        fault = {'ALT_AGENT_FAULT': 'reap-incomplete'}
+        r = self.run_tool('ask', 'q', '--label', 'z', env=fault)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('note:', r.stdout)
+        tid = self.task_id(r.stdout)
+        m = self.meta(tid)
+        self.assertEqual((m['status'], m.get('reap_pending')), ('done', True))
+        r = self.run_tool('ask', 'next', '--resume', 'z', env=fault)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('leftover processes', r.stderr)
+        r = self.run_tool('cancel', tid)                       # the marker is cleared once reaping is confirmed
+        self.assertEqual(r.returncode, 0, r.stdout)
+        m = self.meta(tid)
+        self.assertNotIn('reap_pending', m)
+        self.assertEqual(m['status'], 'done')
+        [d] = [d for d in self.task_dirs() if d.name == tid]
+        self.assertIn('turn=1', (d / 'reply.md').read_text())   # the reply survives the reaping
+        r = self.run_tool('ask', 'next', '--resume', 'z')
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_resume_refused_when_last_round_unreadable(self):
+        r = self.run_tool('ask', 'a', '--label', 'u')
+        t1 = self.task_id(r.stdout)
+        r = self.run_tool('ask', 'b', '--resume', 'u')
+        t2 = self.task_id(r.stdout)
+        [d] = [d for d in self.task_dirs() if d.name == t2]
+        (d / 'meta.json').write_text('not json')
+        r = self.run_tool('ask', 'c', '--resume', t1)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('cannot confirm', r.stderr)
+
+    def test_lean_cancel_immediately(self):
+        self.write_config(config(record='"lean"'))
+        r = self.run_tool('ask', 'FAKE_SLEEP=60', '--wait', '0')
+        self.run_tool('cancel', self.task_id(r.stdout))
+        [d] = self.task_dirs()
+        time.sleep(1)
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ['lock', 'meta.json'])
+
+    def test_cleanup_keeps_running_conversation(self):
+        self.run_tool('ask', 'base', '--label', 'r')
+        r = self.run_tool('ask', 'FAKE_SLEEP=30', '--resume', 'r', '--wait', '0')
+        [conv] = list((self.home / 'conversations').glob('*.json'))
+        old = time.time() - 40 * 86400
+        os.utime(conv, (old, old))
+        (self.home / '.cleanup-stamp').unlink()
+        self.run_tool('ask', 'trigger the cleanup')
+        self.assertTrue(conv.exists())
+        self.run_tool('cancel', self.task_id(r.stdout))
+
+    # ------------------------------------------------------------------ status / cleanup / record level
+
+    def test_new_conversation_must_name_a_profile(self):
+        # there is no default: a call without --profile is refused and lists the choices with their notes
+        for args in (('ask', 'x'), ('review', '--goal', 'g', 'file.txt')):
+            with self.subTest(args=args):
+                r = self.run_tool(*args, profile=None)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn('a new conversation needs --profile', r.stderr)
+                self.assertIn('  fake  modes: plan, edit, auto, danger; resume  fake executor', r.stderr)
+                self.assertIn('  fake-review  modes:', r.stderr)
+                self.assertNotIn('hidden', r.stderr)
+        self.assertEqual(self.task_dirs(), [])
+        for name, why in (('hidden', 'not in selectable'), ('nope', 'does not exist')):
+            r = self.run_tool('ask', 'x', '--profile', name)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn(why, r.stderr)
+            self.assertIn('  fake  modes:', r.stderr)
+        # a resume keeps its conversation's profile and needs none
+        r = self.run_tool('ask', 'first', '--label', 'np', '--profile', 'fake-review')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_tool('ask', 'first', '--label', 'np2')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_tool('ask', 'second', '--resume', 'np2')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.meta(self.task_id(r.stdout))['profile'], 'fake')
+
+    def test_leftover_default_is_refused_with_a_reason(self):
+        self.write_config(config().replace('selectable =', 'default = "fake"\nselectable ='))
+        r = self.run_tool('ask', 'x')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('default is no longer used', r.stderr)
+
+    def test_status(self):
+        r = self.run_tool('ask', 'status-question', '--label', 'st')
+        tid = self.task_id(r.stdout)
+        r = self.run_tool('status')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for s in (tid, 'status-question', 'round limit: 3',
+                  '  fake  modes: plan, edit, auto, danger; resume  fake executor',
+                  '  fake-review  modes: plan, edit, auto, danger; no resume'):
+            self.assertIn(s, r.stdout)
+        self.assertNotIn('hidden', r.stdout)
+        self.assertNotIn('default', r.stdout)
+        r = self.run_tool('status', '--all', env={'CLAUDE_CODE_SESSION_ID': 'cccccccc'})
+        self.assertIn('scope: %s  workdir: %s' % (SCOPE, self.proj), r.stdout)
+        self.assertIn(tid, r.stdout)
+        r = self.run_tool('status', env={'CLAUDE_CODE_SESSION_ID': 'cccccccc'})
+        self.assertIn('tasks in this scope: (none)', r.stdout)
+        self.run_tool('ask', 'second')
+        r = self.run_tool('status', '--limit', '1')
+        self.assertIn('tasks in this scope (1 of 2; --limit <n> for more, 0 for all):', r.stdout)
+        self.assertNotIn(tid, r.stdout)                                # newest first
+        r = self.run_tool('status', '--all', '--limit', '0')
+        self.assertIn('tasks in all scopes (2 of 2):', r.stdout)
+        r = self.run_tool('status', tid, cwd=self.tmp)
+        self.assertIn('directory:', r.stdout)
+
+    def test_cleanup_expired(self):
+        r = self.run_tool('ask', 'old')
+        tid = self.task_id(r.stdout)
+        r = self.run_tool('ask', 'new')
+        [d] = [d for d in self.task_dirs() if d.name == tid]
+        meta = json.loads((d / 'meta.json').read_text())
+        meta['submitted_at'] = meta['ended_at'] = time.time() - 40 * 86400
+        (d / 'meta.json').write_text(json.dumps(meta))
+        (self.home / '.cleanup-stamp').unlink()
+        convs = {json.loads(c.read_text())['last_task']: c for c in (self.home / 'conversations').glob('*.json')}
+        long_ago = time.time() - 40 * 86400
+        os.utime(convs[tid], (long_ago, long_ago))      # the record's mtime is its last update
+        self.run_tool('status')                         # status only reads: no cleanup
+        self.assertIn(tid, [d.name for d in self.task_dirs()])
+        self.run_tool('ask', 'trigger the cleanup')     # ask / review run it
+        names = [d.name for d in self.task_dirs()]
+        self.assertNotIn(tid, names)
+        self.assertEqual(len(names), 2)
+        self.assertFalse(convs[tid].exists())
+        self.assertTrue(next(c for t, c in convs.items() if t != tid).exists())
+
+    def test_cleanup_leaves_damaged_task_dirs(self):
+        # only unfinished .tmp- assemblies are removed; a task directory without meta.json is a damaged record and
+        # stays, because a resume refuses to continue past it (removing it would let a resume through)
+        tasks = self.home / 'tasks'
+        stale_tmp, lock_only, damaged = tasks / '.tmp-old', tasks / '20260101-ask-aaaaaa', tasks / '20260101-ask-cccccc'
+        fresh_tmp = tasks / '.tmp-inflight'                          # a task being published right now
+        fresh_tmp.mkdir(parents=True)
+        for d in (stale_tmp, lock_only, damaged):
+            d.mkdir(parents=True)
+            (d / 'lock').touch()
+        (damaged / 'input.md').write_text('x')
+        long_ago = time.time() - 2 * 86400
+        for d in (stale_tmp, lock_only, damaged):
+            os.utime(d, (long_ago, long_ago))
+        not_object = tasks / '20260101-ask-dddddd'                   # valid JSON, but not a record
+        not_object.mkdir()
+        (not_object / 'meta.json').write_text('["broken"]')
+        (not_object / 'lock').touch()
+        bad_time = tasks / '20260101-ask-eeeeee'                     # a timestamp that is not a number
+        bad_time.mkdir()
+        (bad_time / 'meta.json').write_text(json.dumps({'id': bad_time.name, 'status': 'done', 'tier': 'ask',
+                                                         'scope': SCOPE, 'submitted_at': 'unknown'}))
+        (bad_time / 'lock').touch()
+        r = self.run_tool('ask', 'trigger the cleanup', '--label', 'after')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.run_tool('status')                                  # one damaged record breaks neither status ...
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.run_tool('status', '--all')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.run_tool('ask', 'again', '--resume', 'after')       # ... nor label lookup
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(stale_tmp.exists())
+        self.assertTrue(fresh_tmp.exists())
+        self.assertTrue(lock_only.exists())
+        self.assertTrue(damaged.exists())
+
+    def test_relative_data_home(self):
+        (self.proj / 'reldata').mkdir()
+        (self.proj / 'reldata' / 'config.toml').write_text(config())
+        r = self.run_tool('ask', 'rel', cwd=self.proj, env={'ALT_AGENT_HOME': 'reldata'})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(list((self.proj / 'reldata').glob('tasks/*/reply.md')))
+
+    def test_lean_record(self):
+        self.write_config(config(record='"lean"'))
+        r = self.run_tool('ask', 'lean')
+        self.assertEqual(r.returncode, 0)
+        [d] = self.task_dirs()
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ['lock', 'meta.json', 'reply.md'])
+
+    def test_log_truncated(self):
+        self.write_config(config(retention='{ days = 30, log_max = "2KB" }'))
+        r = self.run_tool('ask', 'x' * 20000)
+        self.assertEqual(r.returncode, 0)
+        [d] = self.task_dirs()
+        out = (d / 'stdout.txt').read_text()
+        self.assertIn('cut from the middle', out)
+        self.assertLess(len(out.encode()), 2300)
+        self.assertIn('x' * 20000, (d / 'reply.md').read_text())   # the reply itself is never truncated
+        self.assertIn('x' * 20000, r.stdout)
+
+
+
+class ProcIdentityTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+
+    def test_ps_failure_is_unknown(self):
+        mod = self.mod
+        with mock.patch.object(mod, 'HAVE_PROC', False), \
+                mock.patch.object(mod.subprocess, 'run', side_effect=subprocess.TimeoutExpired('ps', 5)):
+            self.assertEqual(mod.proc_start(os.getpid()), mod.UNKNOWN)
+            self.assertIsNone(mod.proc_alive(os.getpid(), 'x'))
+            self.assertFalse(mod.worker_gone({'pid': os.getpid(), 'pid_start': 'x'}))   # unknown is not dead
+            self.assertIsNone(mod.group_alive(os.getpid(), 'x'))
+            self.assertEqual(mod.kill_task_procs({'pid': os.getpid() + 1, 'pid_start': 'x'}, grace=0), 1)
+
+    def test_ps_error_with_empty_output_is_unknown(self):
+        # macOS ps can report a failed sysctl on stderr, print nothing and still exit 0: not "process gone"
+        mod = self.mod
+        failed = subprocess.CompletedProcess(['ps'], 0, stdout='', stderr='ps: sysctl failed\n')
+        with mock.patch.object(mod, 'HAVE_PROC', False), mock.patch.object(mod.subprocess, 'run', return_value=failed), \
+                mock.patch.object(mod.os, 'killpg', return_value=None):   # independent of the runner's process group
+            self.assertEqual(mod.proc_start(os.getpid()), mod.UNKNOWN)
+            self.assertIsNone(mod.group_members(os.getpgrp()))   # ps -A lists at least itself; empty means failure
+
+    def test_check_process_inspection_refuses_unreadable_identity(self):
+        mod = self.mod
+        for value in (None, mod.UNKNOWN):
+            with self.subTest(value=value), mock.patch.object(mod, 'proc_start', return_value=value):
+                with self.assertRaises(mod.Refuse):
+                    mod.check_process_inspection()
+        mod.check_process_inspection()   # the real environment can inspect itself
+
+    def test_group_permission_error_is_unknown(self):
+        # EPERM may come from a sandbox denying inspection of our own helper group: unknown, not empty
+        with mock.patch.object(self.mod.os, 'killpg', side_effect=PermissionError('denied')):
+            self.assertIsNone(self.mod.group_members(12345))
+
+    def test_ps_fallback_alive_and_gone(self):
+        mod = self.mod
+        p = subprocess.Popen(['true'])
+        p.wait()
+        with mock.patch.object(mod, 'HAVE_PROC', False):
+            me = mod.proc_start(os.getpid())
+            self.assertTrue(me and me != mod.UNKNOWN)
+            self.assertTrue(mod.proc_alive(os.getpid(), me))
+            self.assertIsNone(mod.proc_start(p.pid))                      # exited: definitely gone
+
+
+class CommandTemplateTest(unittest.TestCase):
+    def test_fill(self):
+        A = load_module().CommandAdapter
+        prof = {'command': 'run {mode} --id {session} ${HOME} {a,b}', 'resume': 'run {mode} -r {session}',
+                'modes': {'plan': '--ro', 'danger': ''}}
+        self.assertEqual(A.command(prof, {'mode': 'plan', 'preset_session': 'P'}, Path('/t')),
+                         ['bash', '-c', 'run --ro --id P ${HOME} {a,b}'])   # other braces are left to bash
+        self.assertEqual(A.command(prof, {'mode': 'danger', 'resume_session': 'S', 'preset_session': None}, Path('/t')),
+                         ['bash', '-c', 'run  -r S'])
+        # ${mode} / ${session} are bash expansions, not tokens; a mode's arguments are not substituted again
+        prof = {'command': 'run "${mode}" {mode} ${session}-{session}', 'resume': None, 'modes': {'plan': '--tag {session}'}}
+        self.assertEqual(A.command(prof, {'mode': 'plan', 'preset_session': 'P'}, Path('/t')),
+                         ['bash', '-c', 'run "${mode}" --tag {session} ${session}-P'])
+
+
+class LockTest(unittest.TestCase):
+    def test_task_lock_does_not_recreate_removed_task(self):
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as t:
+            gone = Path(t) / 'tasks' / '20260101-ask-000000'
+            with self.assertRaises(mod.Refuse):
+                with mod.task_lock(gone):
+                    pass
+            self.assertFalse(gone.parent.exists())
+            # nor a lock file in a directory being removed (a late cancel during cleanup)
+            gone.mkdir(parents=True)
+            with self.assertRaises(mod.Refuse):
+                with mod.task_lock(gone):
+                    pass
+            self.assertEqual(list(gone.iterdir()), [])
+
+
+    def test_report_on_vanished_record(self):
+        # the task was cleaned up between resolving its id and reading it: a clear refusal, not a KeyError
+        mod = load_module()
+        with self.assertRaises(mod.Refuse):
+            mod.report(Path('/nonexistent/tasks/20260101-ask-000000'), {}, {'max_rounds': 5})
+
+    @unittest.skipIf(os.geteuid() == 0, 'root ignores file permissions')
+    def test_task_lock_opens_writable(self):
+        # an exclusive flock on NFS needs a writable descriptor: a read-only lock file must be rejected, not used
+        mod = load_module()
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / 'lock').touch(mode=0o400)
+            with self.assertRaises(PermissionError):
+                with mod.task_lock(Path(t)):
+                    pass
+
+
+class GroupAliveTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+
+    @unittest.skipUnless(os.path.exists('/proc/self/stat'), 'needs /proc')
+    def test_gone_group_is_empty_even_if_proc_unreadable(self):
+        p = subprocess.Popen(['true'], start_new_session=True)
+        p.wait()
+        with mock.patch.object(self.mod.Path, 'read_text', side_effect=PermissionError('denied')):
+            self.assertEqual(self.mod.group_members(p.pid), [])
+
+    def test_unreadable_proc_entry_is_unknown(self):
+        with mock.patch.object(self.mod, 'HAVE_PROC', True), \
+                mock.patch.object(self.mod.Path, 'read_text', side_effect=PermissionError('denied')):
+            self.assertIsNone(self.mod.group_members(os.getpgrp()))
+
+    def test_leader_identity_and_zombie(self):
+        p = subprocess.Popen(['sleep', '0.3'], start_new_session=True)
+        start = self.mod.proc_start(p.pid)
+        self.assertTrue(self.mod.group_alive(p.pid, start))
+        self.assertFalse(self.mod.group_alive(p.pid, start + '9'))     # start time differs: the pid was reused
+        time.sleep(0.6)                                                # exited but not reaped: a zombie
+        self.assertFalse(self.mod.group_alive(p.pid, start))
+        p.wait()
+
+    @unittest.skipUnless(os.path.exists('/proc/self/stat'), 'needs /proc')
+    def test_members_after_leader_exit(self):
+        p = subprocess.Popen(['sh', '-c', 'sleep 30 & sleep 0.3'], start_new_session=True)
+        start = self.mod.proc_start(p.pid)
+        p.wait()
+        try:
+            self.assertTrue(self.mod.group_alive(p.pid, start))        # the leader exited, members remain
+            boot, ticks = start.rsplit(':', 1)
+            later = '%s:%d' % (boot, int(ticks) + 10 ** 6)
+            self.assertFalse(self.mod.group_alive(p.pid, later))       # the member predates the "leader": not the same group
+            self.assertFalse(self.mod.group_alive(p.pid, 'other-boot:' + ticks))
+        finally:
+            os.killpg(p.pid, signal.SIGKILL)
+
+
+class ClaudeAdapterTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+
+    def parse(self, text, rc=0):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            (t / 'stdout.txt').write_text(text)
+            return self.mod.ClaudeAdapter.parse(t, rc)
+
+    def test_parse(self):
+        ok = json.dumps({'type': 'result', 'is_error': False, 'result': 'conclusion', 'session_id': 'S',
+                         'usage': {'input_tokens': 10, 'output_tokens': 5}})
+        self.assertEqual(self.parse(ok), {'reply': 'conclusion', 'session_id': 'S', 'error': None, 'warning': None})
+        pretty = json.dumps(json.loads(ok), indent=2)                 # one document over several lines
+        self.assertEqual(self.parse(pretty)['reply'], 'conclusion')
+        self.assertEqual(self.parse(json.dumps([{'type': 'system'}, json.loads(ok)], indent=2))['reply'], 'conclusion')
+        # an array written one element per line: some lines parse on their own, the document is still one array
+        first = dict(json.loads(ok), result='earlier')
+        arr = [{'type': 'system'}, first, {'type': 'assistant'}, json.loads(ok), {'type': 'system', 'subtype': 'x'}]
+        text = '[\n' + ',\n'.join(json.dumps(e) for e in arr) + '\n]\n'
+        self.assertEqual(self.parse(text)['reply'], 'conclusion')
+        err = json.dumps({'is_error': True, 'result': 'Credit balance too low', 'session_id': 'S'})
+        self.assertEqual(self.parse(err, rc=1)['error'], 'Credit balance too low')
+        self.assertIn('cannot parse', self.parse('garbage', rc=1)['error'])
+        self.assertEqual(self.parse(json.dumps({'is_error': False, 'result': ''}))['error'], 'the helper gave no reply')
+
+    def test_parse_message_array(self):
+        arr = json.dumps([{'type': 'system'}, {'type': 'assistant'},
+                          {'type': 'result', 'is_error': False, 'result': 'ok', 'session_id': 'S'}])
+        self.assertEqual(self.parse(arr)['reply'], 'ok')
+
+    def test_parse_stream(self):
+        # JSON lines (e.g. --output-format stream-json from a profile's args): the reply is the last result event
+        lines = [{'type': 'system', 'subtype': 'init', 'session_id': 'S'},
+                 {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'input': {'command': 'ls'}}]}},
+                 {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'content': 'a\nb'}]}},
+                 {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'final answer', 'session_id': 'S'}]
+        text = '\n'.join(json.dumps(x) for x in lines) + '\n'
+        self.assertEqual(self.parse(text), {'reply': 'final answer', 'session_id': 'S', 'error': None, 'warning': None})
+        lost = text + json.dumps({'type': 'system', 'subtype': 'session_writes_lost', 'error_code': 'ENOSPC',
+                                  'lost': ['transcript']}) + '\n'
+        r = self.parse(lost)                                          # stream-json still exits 0: keep the reply, say so
+        self.assertEqual((r['reply'], r['error']), ('final answer', None))
+        self.assertIn('transcript (ENOSPC)', r['warning'])
+        # a line that only starts like a result is a diagnostic, not the reply
+        noisy = text + '{"type": "result", "is_error": false, "result": "bogus", "session_id": "X"} [debug] trailing\n'
+        self.assertEqual((self.parse(noisy)['reply'], self.parse(noisy)['session_id']), ('final answer', 'S'))
+        self.assertEqual(self.parse('not json\n' + text)['reply'], 'final answer')       # a stray line is skipped
+        failed = text.replace('"is_error": false', '"is_error": true').replace('final answer', 'Prompt is too long')
+        self.assertEqual(self.parse(failed, rc=1)['error'], 'Prompt is too long')
+        cut = '\n'.join(json.dumps(x) for x in lines[:3]) + '\n'           # killed before the result
+        r = self.parse(cut, rc=143)
+        self.assertEqual((r['reply'], r['session_id']), (None, 'S'))
+        self.assertIn("no result", r["error"])
+
+    def test_command(self):
+        A = self.mod.ClaudeAdapter
+        prof = {'command': None, 'model': 'opus', 'args': ['--effort', 'high']}
+        new = A.command(prof, {'preset_session': 'P'}, Path('/t'))
+        self.assertEqual(new[:6], ['claude', '-p', '--output-format', 'json', '--permission-mode', 'plan'])   # default
+        for gone in ('--safe-mode', '--strict-mcp-config', '--tools', '--allowedTools'):
+            self.assertNotIn(gone, new)            # no tool or setting restrictions: only the permission mode
+        self.assertEqual(new[-4:], ['--effort', 'high', '--session-id', 'P'])
+        for mode, native in (('plan', 'plan'), ('edit', 'acceptEdits'), ('auto', 'auto'), ('danger', 'bypassPermissions')):
+            # passed explicitly on resumes too: claude -r would otherwise restore the previous mode
+            res = A.command(prof, {'resume_session': 'S', 'mode': mode}, Path('/t'))
+            self.assertEqual(res[res.index('--permission-mode') + 1], native)
+            self.assertEqual(res[-2:], ['-r', 'S'])
+        self.assertTrue(A.preset_session())
+
+
+class CodexParseTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+
+    def parse(self, events, rc=0, last=None):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            (t / 'stdout.txt').write_text('\n'.join(json.dumps(e) for e in events) + '\nnot json\n')
+            if last is not None:
+                (t / 'last-message.txt').write_text(last)
+            return self.mod.CodexAdapter.parse(t, rc)
+
+    START = {'type': 'thread.started', 'thread_id': '01900000-0000-7000-8000-000000000001'}
+    PROGRESS = {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'let me look at the files first'}}
+    DONE = {'type': 'turn.completed', 'usage': {'input_tokens': 100, 'cached_input_tokens': 80, 'output_tokens': 7}}
+
+    def test_normal(self):
+        r = self.parse([self.START, {'type': 'turn.started'}, self.PROGRESS, self.DONE], last='final reply')
+        self.assertEqual((r['reply'], r['error']), ('final reply', None))
+        self.assertEqual(r['session_id'], self.START['thread_id'])
+
+    def test_progress_then_turn_failed(self):
+        r = self.parse([self.START, self.PROGRESS, {'type': 'turn.failed', 'error': {'message': 'boom'}}])
+        self.assertEqual(r['error'], 'boom')
+
+    def test_no_turn_completed(self):
+        r = self.parse([self.START, self.PROGRESS])
+        self.assertIn('turn.completed', r['error'])
+
+    def test_fallback_to_last_agent_message(self):
+        final = {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'conclusion'}}
+        r = self.parse([self.START, self.PROGRESS, final, self.DONE])
+        self.assertEqual((r['reply'], r['error']), ('conclusion', None))
+
+    def test_nonzero_exit(self):
+        r = self.parse([self.START, {'type': 'error', 'message': 'token expired'}], rc=1)
+        self.assertEqual(r['error'], 'token expired')
+
+    def test_missing_session_id(self):
+        r = self.parse([self.DONE], last='x')
+        self.assertIsNone(r['session_id'])
+        self.assertIsNone(r['error'])
+
+    def test_command_modes(self):
+        C = self.mod.CodexAdapter
+        prof = {'executor': 'codex', 'command': None, 'model': 'm', 'args': ['-c', 'model_reasoning_effort="high"']}
+        expect = {
+            'plan': ['sandbox_mode="read-only"', 'approval_policy="never"', 'approvals_reviewer="user"'],
+            'edit': ['sandbox_mode="workspace-write"', 'approval_policy="never"', 'approvals_reviewer="user"'],
+            'auto': ['sandbox_mode="workspace-write"', 'approval_policy="on-request"', 'approvals_reviewer="auto_review"'],
+        }
+        for meta in ({}, {'resume_session': 'S'}):
+            for mode in ('plan', 'edit', 'auto', 'danger', None):
+                cmd = C.command(prof, {**meta, 'mode': mode}, Path('/t'))
+                if mode == 'danger':
+                    self.assertIn('--dangerously-bypass-approvals-and-sandbox', cmd)
+                    self.assertFalse([a for a in cmd if 'sandbox_mode' in a])
+                else:
+                    # every key set every round (also on resume, via -c): nothing is inherited from an earlier round
+                    self.assertEqual([cmd[k + 1] for k, a in enumerate(cmd) if a == '-c'][:3], expect[mode or 'plan'])
+                self.assertNotIn('-s', cmd)
+                self.assertEqual(cmd[-1], '-')
+                self.assertIn('model_reasoning_effort="high"', cmd)
+        res = C.command(prof, {'resume_session': 'S'}, Path('/t'))
+        self.assertEqual(res[:3], ['codex', 'exec', 'resume'])
+        self.assertEqual(res[-2], 'S')
+
+
+if __name__ == '__main__':
+    unittest.main()

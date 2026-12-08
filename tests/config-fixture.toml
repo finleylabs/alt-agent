@@ -1,0 +1,48 @@
+# alt-agent config (maintained by humans; AI agents should not edit it)
+selectable = ["codex"]       # profiles the AI may pick with --profile; every new conversation names one
+wait       = "60s"           # longest single wait for ask / review / wait; keep it below the host's shell timeout; --wait overrides
+record     = "full"          # full | lean (lean drops the input, logs and output of finished tasks; meta.json and reply.md stay)
+retention  = { days = 30, log_max = "1MB" }
+max_rounds = 5               # max rounds per conversation (first call + resumes)
+
+# Profiles: each profile sets an executor ("codex", "claude" or "command"). The AI sees each selectable profile's
+# note (with its modes and whether it can resume) in alt-agent status and when a call names no profile, so say
+# there what the helper is good at, when to use it and its limits.
+# The main session picks the permission mode per round (--mode plan / edit / auto / danger); the adapter maps
+# it to the executor's own options.
+[profiles.codex]
+executor = "codex"
+# model  = "..."             # if unset, codex's own configured model and reasoning effort apply
+args     = []                # extra native arguments (output, session and permission options are set by the adapter)
+note     = "Strong at deep reasoning, debugging and careful code review; use it for hard problems and independent second opinions; slow, often minutes per round"
+
+# Claude Code as a helper: it shares the model family of a Claude Code main session, so it is less
+# independent. It loads your usual Claude Code setup (CLAUDE.md, skills, MCP, hooks). Uncomment it and add it
+# to selectable to enable it.
+# [profiles.claude-code]
+# executor = "claude"
+# model    = "opus"            # if unset, Claude Code's own configured model applies
+# args     = []
+# note     = "Strong at writing and long-form analysis; use it to review plans, documents and large changes, or as a fallback"
+
+# Other CLIs run through bash command templates (executor = "command"), in the working directory. The prompt
+# arrives on stdin; stdout is the reply; a non-zero exit is a failure. command runs a first round, resume a
+# resumed one (without it the profile cannot resume). alt-agent replaces {session} with the helper session id
+# (new on the first round, the same one on resumes) and {mode} with the arguments modes gives for the round's
+# mode; modes also lists the supported modes (others are refused).
+
+# pi in print mode (-p); --tools limits its tools for plan and edit, danger keeps its default tools (with bash).
+# [profiles.pi]
+# executor = "command"
+# command  = "pi -p --session-id {session} {mode}"
+# resume   = "pi -p --session {session} {mode}"
+# modes    = { plan = "--tools read,grep,find,ls", edit = "--tools read,grep,find,ls,edit,write", danger = "" }
+# note     = "Light and fast; use it for quick questions, lookups and small edits; its strength depends on the model it is set to"
+
+# Any other CLI (agy, a helper on another machine over ssh, your own script, ...): adapt this template.
+# For a remote helper, say in note that it cannot see local files: the main session then sends what is needed.
+# [profiles.my-cli]
+# executor = "command"
+# command  = "my-agent --print {mode}"
+# modes    = { plan = "--read-only" }
+# note     = "what it is good at, when to use it, its limits"

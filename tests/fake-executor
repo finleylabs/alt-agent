@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Fake executor for tests, run through a command profile, so the tests exercise the public command contract:
+the prompt on stdin, the reply on stdout, a non-zero exit for failure. The test profile passes the mode and
+the session id on the command line: --mode <mode> and --session <id> (first round) or --resume <id>.
+Directives in the prompt control its behaviour:
+
+  FAKE_SLEEP=<sec>  sleep before replying
+  FAKE_FAIL         write partial output, then exit with code 1
+  FAKE_NOREPLY      exit normally without a reply
+  FAKE_CRLF         reply with carriage returns, which must be kept as is
+  FAKE_CHILD        spawn a sleep child (same process group) to verify that cancel kills the whole group
+  FAKE_STUBBORN     spawn a child that ignores SIGTERM (same process group); only SIGKILL ends it
+
+Environment (for checks whose prompt the test does not write, such as doctor --live):
+
+  FAKE_RECALL=1     on a resume, also print the prompts of the session's earlier rounds (a helper that remembers)
+  FAKE_DELAY=<sec>  sleep before replying
+
+Process ids go to $FAKE_STATE/pids-<session id>, the turn count to $FAKE_STATE/turns-<session id>, the prompts
+to $FAKE_STATE/prompts-<session id>.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+prompt = sys.stdin.read()
+args = sys.argv[1:]
+mode = args[args.index('--mode') + 1] if '--mode' in args else '-'
+resume = '--resume' in args
+sid = args[args.index('--resume' if resume else '--session') + 1]
+state = Path(os.environ.get('FAKE_STATE', '/tmp/alt-agent-fake'))
+state.mkdir(parents=True, exist_ok=True)
+
+turns = state / ('turns-' + sid)
+if resume != turns.exists():   # a resume must name a known session; a first round must not
+    print('fake: session %s %s' % (sid, 'not found' if resume else 'already exists'), file=sys.stderr)
+    sys.exit(3)
+turn = int(turns.read_text()) + 1 if turns.exists() else 1
+turns.write_text(str(turn))
+history = state / ('prompts-' + sid)
+earlier = history.read_text() if history.exists() else ''
+with open(history, 'a') as f:
+    f.write(prompt + '\n')
+if os.environ.get('FAKE_DELAY'):
+    time.sleep(float(os.environ['FAKE_DELAY']))
+
+pids = [os.getpid()]
+if 'FAKE_CHILD' in prompt:
+    child = subprocess.Popen(['sleep', '300'])
+    pids.append(child.pid)
+if 'FAKE_STUBBORN' in prompt:
+    stubborn = subprocess.Popen([sys.executable, '-c',
+                                 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)'])
+    pids.append(stubborn.pid)
+(state / ('pids-' + sid)).write_text(' '.join(map(str, pids)))
+print('fake: started session %s turn %d' % (sid, turn), file=sys.stderr, flush=True)
+
+m = re.search(r'FAKE_SLEEP=(\d+(?:\.\d+)?)', prompt)
+if m:
+    end = time.time() + float(m.group(1))
+    while time.time() < end:
+        time.sleep(0.05)
+if 'FAKE_FAIL' in prompt:
+    print('partial output before the failure')
+    print('fake: failing on purpose', file=sys.stderr)
+    sys.exit(1)
+if 'FAKE_NOREPLY' in prompt:
+    sys.exit(0)
+if 'FAKE_CRLF' in prompt:
+    sys.stdout.write('first\r\nsecond\rlast\n')
+    sys.exit(0)
+
+leaked = ','.join(k for k in os.environ.get('FAKE_CHECK_VARS', '').split(',') if k and k in os.environ) or '-'
+values = ';'.join('%s=%s' % (k, os.environ[k]) for k in os.environ.get('FAKE_SHOW_VALUES', '').split(',')
+                  if k and k in os.environ) or '-'
+print('turn=%d session=%s mode=%s depth=%s claudecode=%s host_session=%s leaked=%s values=%s cwd=%s\n---\n%s' % (
+    turn, sid, mode, os.environ.get('ALT_AGENT_DEPTH', '-'),
+    os.environ.get('CLAUDECODE', '-'), os.environ.get('CLAUDE_CODE_SESSION_ID', '-'), leaked, values, os.getcwd(), prompt))
+if resume and os.environ.get('FAKE_RECALL'):
+    print('earlier rounds:\n' + earlier)

@@ -1,0 +1,151 @@
+# alt-agent
+
+*[English](README.md) | 中文*
+
+让 Agent 与其他 Agent 协同工作。
+
+无需切换客户端、引入编排框架或常驻服务：以自包含的 skill 与 CLI 形式直接运行在你常用的任意 Agent 中，调用任意 CLI 作为协作 Agent。
+
+- **咨询、评审与多轮追问** — 用 `ask` 提问、用 `review` 评审文件、方案或代码变更，按需用 `--context` 传入背景，并通过 `--resume` 复用原生会话延续对话。
+- **任意 CLI 接入** — 直接支持 Codex、Claude Code 与 pi，也支持通过自定义命令（command profile）接入其他本地或远端 CLI。
+- **按轮授予权限** — 默认只读（`--mode plan`），也可按轮授予修改文件或执行命令的权限（`edit`、`auto`、`danger`）。
+- **后台异步执行** — 协作 Agent 在独立后台进程中运行，单次等待限时（默认 60 秒），未完成则返回任务 id；主 Agent 可继续工作，稍后用 `alt-agent wait <id>` 获取结果。
+
+## 环境要求
+
+- Python 3.11+
+- Linux 或 macOS（Windows 请使用 WSL）；command profile 需要 `bash`
+- 至少一个可作为协作 Agent 的 CLI：Codex、Claude Code，或以 command profile 接入的其他 CLI
+
+## 快速开始
+
+1. 将 skill 安装到你的 Agent（Claude Code、Codex 或其他支持 skill 的 Agent）：
+
+   方式一：使用 `npx`
+
+   ```sh
+   npx skills add finleylabs/alt-agent
+   ```
+
+   方式二：使用 `git clone`
+
+   ```sh
+   git clone https://github.com/finleylabs/alt-agent.git
+   mkdir -p ~/.claude/skills && cp -r alt-agent/skills/alt-agent ~/.claude/skills/
+   ```
+
+   方式三：下载压缩包
+
+   ```sh
+   curl -fsSL https://github.com/finleylabs/alt-agent/archive/refs/heads/main.tar.gz | tar -xz
+   mkdir -p ~/.claude/skills && cp -r alt-agent-main/skills/alt-agent ~/.claude/skills/
+   ```
+
+   方式二、三用于其他 Agent 时，将 `skills/alt-agent` 复制到该 Agent 的 skill 目录。
+
+2. 运行 skill 目录下的 `scripts/alt-agent config edit`，通过 `+ add profile` 添加至少一个协作 Agent 并在 `selectable` 中启用，保存后可用 `doctor --live` 验证。
+3. 在对话中直接让主 Agent 向另一个模型咨询或评审，或由主 Agent 在需要时自行触发。
+4. skill 通过 `alt-agent` 在后台调用协作 Agent（默认为只读的 `plan` 模式，除非本次调用授予更高权限），完成后将回复原样返回当前会话。
+
+示例：
+
+```text
+> CI 上的缓存测试仍然失败，怀疑与 src/clock.py 的时区处理有关，请咨询另一个模型。
+
+● Skill(alt-agent)
+  ⎿ Loaded skills/alt-agent/SKILL.md
+
+● Bash(alt-agent ask "Why does the cache test fail only on CI? I suspect the TZ handling in src/clock.py." --profile astra --label cache-bug)
+  ⎿ [20261201-ask-a1b2c3] done  48s  profile: astra  mode: plan  label: cache-bug
+    <协作 Agent 的完整回复>
+    rounds: 1/5
+```
+
+## 使用方式
+
+以下 `alt-agent` 指 skill 自带的 `scripts/alt-agent`，通常由 Agent 自动调用；如需手动运行，可直接执行该脚本或将其软链到 `PATH`：
+
+```sh
+mkdir -p ~/.local/bin && ln -sf ~/.claude/skills/alt-agent/scripts/alt-agent ~/.local/bin/alt-agent   # skill 路径按实际安装位置调整
+```
+
+```sh
+alt-agent ask "Why does the cache test fail only on CI? I suspect the TZ handling in src/clock.py." --profile astra --label cache-bug
+alt-agent ask --resume cache-bug "I tried that; the failure moved to test_expiry. Thoughts?"
+alt-agent ask --profile sol --mode edit "Make tests/test_clock.py independent of the machine's time zone"   # 允许修改文件
+
+alt-agent review --profile astra --goal "Check the migration plan for backward compatibility" plan.md --context requirements.md
+alt-agent review --profile astra --goal "Find correctness bugs" --base main   # 自 main 合并基点以来的全部变更
+alt-agent review --profile astra --goal "Find correctness bugs"               # 未提交变更（含未跟踪文件）
+alt-agent review --profile opus --goal "Find correctness bugs"   # 切换其他协作 Agent（可选列表见 alt-agent status）
+
+alt-agent wait <id>        # 继续等待（单次等待有时限，可重复）；运行中显示输出文件路径、大小与最近写入时间
+alt-agent status           # 当前范围内的近期任务与可用 profile
+alt-agent status --all     # 所有范围的近期任务（--limit <n> 显示更多，0 为全部）
+alt-agent cancel <id>      # 取消任务，并反馈是否已尝试启动协作 Agent（若已尝试，该轮请求可能已送达）
+alt-agent config           # 输出当前生效的配置（--default：内置默认配置）
+alt-agent config edit      # 在终端中交互式编辑配置
+alt-agent doctor           # 检查配置和执行器，不调用模型
+alt-agent doctor --live    # 额外对 selectable 中的每个 profile 发起真实调用（支持时含恢复对话测试）
+```
+
+`ask`、`review`、`wait` 支持 `--wait <seconds>`；`ask`、`review` 支持 `--mode plan|edit|auto|danger`（默认 `plan`，按轮指定）与 `--context <file>`（可重复）；`ask -f q.md` 从文件读取问题。
+
+### 修改工作区文件
+
+`--mode edit` 允许协作 Agent 修改工作目录中的文件；`--mode auto` 进一步允许其执行命令（如运行测试），较高风险的操作交由自动审批；`--mode danger` 则取消沙箱与权限检查。权限模式按轮生效，恢复对话时如需继续写入，须重新指定 `--mode`。
+
+```sh
+alt-agent ask --profile sol --mode auto --label tz-fix "Make tests/test_clock.py independent of the machine's time zone, and run the tests"
+alt-agent wait tz-fix      # 若 ask 返回退出码 3（运行中），此命令返回 3 时重复执行，返回 0 后再继续
+git diff                   # 检查实际变更
+alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fix that too"
+```
+
+- 协作 Agent 直接修改当前工作区而非副本：建议从干净的工作区或独立提交开始，用 `git diff` 审查变更，不需要的修改可通过 git 回退。
+- 请勿在同一工作目录中并发执行多个写入任务。
+- 各执行器通过自身权限设置实施对应模式（Claude 协作 Agent 会加载完整的 Claude Code 配置，包括 `CLAUDE.md`、skills、MCP 与 hooks）；command profile 的权限控制取决于对应命令自身的能力，可能仅支持部分模式（详见 `alt-agent status`）。
+
+### 在沙箱中执行命令的主 Agent
+
+alt-agent 将任务记录与锁文件存放在 `~/.alt-agent`（或 `$ALT_AGENT_HOME`），并通过检查进程状态监管后台进程。若主 Agent 在沙箱中执行 shell 命令（如 Codex、Trae），需同时满足两项条件：允许写入数据目录（或将 `ALT_AGENT_HOME` 指向可写目录，并将 `config.toml` 放在其中），以及允许查询进程；若沙箱禁止进程查询，则需批准 alt-agent 在沙箱外运行，否则将拒绝执行（退出码 2）并说明原因。alt-agent 启动的子进程通常会继承该沙箱，因此协作 Agent 仍需具备访问模型 API 所需的网络权限。
+
+## 配置
+
+配置文件位于 `~/.alt-agent/config.toml`（若设置了 `ALT_AGENT_HOME`，则为 `$ALT_AGENT_HOME/config.toml`）。首次使用前需至少启用一个 profile：可通过 `alt-agent config edit` 交互式配置，或首次初始化时生成模板文件后手动编辑（模板与 [`config.example.toml`](skills/alt-agent/config.example.toml) 一致，内含示例 profile 与配置说明）：
+
+```sh
+mkdir -p ~/.alt-agent && alt-agent config --default > ~/.alt-agent/config.toml   # 首次初始化（会覆盖已有文件）
+```
+
+```toml
+selectable = ["astra"]       # 主 Agent 可通过 --profile 选择的 profile；每个新对话均须指定一个
+wait       = "60s"           # 单次最长等待；需低于主 Agent 的 shell 超时
+record     = "full"          # full | lean（lean 删除已结束任务的输入、日志与执行器输出）
+retention  = { days = 30, log_max = "1MB" }
+max_rounds = 5               # 每段对话最大轮次（首轮 + 追问）
+
+[profiles.astra]             # 取消注释后的 astra 示例
+executor = "codex"
+model    = "gpt-6.2-astra"
+args     = ["-c", "model_reasoning_effort=\"xhigh\""]   # 额外原生参数
+note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding subtle bugs in a patch, checking a technical argument, finding where a design could fail. Speed: slow. Capability: highest. Rule-following: high."
+```
+
+### `alt-agent config edit`
+
+内置终端配置编辑器，直接在提示符下方打开，可交互式管理 profile、模型与推理强度、`selectable` 以及全局参数；保存前会高亮预览变更并校验配置，同时保留原有注释与排版。
+
+![alt-agent config edit](docs/config-edit.svg)
+
+## 开发与测试
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+测试通过 `command` profile 运行 `tests/fake-executor`，不会调用真实模型；`PATH` 最前方的守卫 `codex` 会拦截任何意外的真实调用。
+
+## 许可证
+
+[MIT](LICENSE)

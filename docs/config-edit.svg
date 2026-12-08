@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="330" viewBox="0 0 960 330">
+<rect width="100%" height="100%" rx="10" fill="#1e1f24"/>
+<rect width="100%" height="34" rx="10" fill="#2b2d33"/><rect y="24" width="100%" height="10" fill="#2b2d33"/>
+<circle cx="20" cy="17" r="6" fill="#ff5f57"/>
+<circle cx="40" cy="17" r="6" fill="#febc2e"/>
+<circle cx="60" cy="17" r="6" fill="#28c840"/>
+<text x="480" y="22" fill="#9da5b4" font-family="sans-serif" font-size="13" text-anchor="middle">alt-agent config edit</text>
+<g font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="14" xml:space="preserve">
+<text x="18.0" y="67" fill="#d4d4d4" font-weight="bold">? alt-agent config  ~/.alt-agent/config.toml</text>
+<text x="18.0" y="87" fill="#7f848e">  up/down move  left/right buttons  Enter choose  Esc exit</text>
+<text x="18.0" y="107" fill="#56b6c2">&gt; selectable      astra, opus</text>
+<text x="18.0" y="127" fill="#d4d4d4">  wait            60s</text>
+<text x="18.0" y="147" fill="#d4d4d4">  max_rounds      5</text>
+<text x="18.0" y="167" fill="#d4d4d4">  record          full</text>
+<text x="18.0" y="187" fill="#d4d4d4">  retention       30 days, log 1MB</text>
+<text x="18.0" y="207" fill="#7f848e">                  </text>
+<text x="18.0" y="227" fill="#d4d4d4">  astra           Hard analysis, rigorous review, feasibility of plans. E.g. finding subtle bugs in a patch,…</text>
+<text x="18.0" y="247" fill="#d4d4d4">  opus            Open-ended planning and writing. E.g. developing alternatives, comparing architecture trad…</text>
+<text x="18.0" y="267" fill="#d4d4d4">  + add profile   </text>
+<text x="18.0" y="307" fill="#d4d4d4">   [ Save ]    [ Exit ]</text>
+</g></svg>

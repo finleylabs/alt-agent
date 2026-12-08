@@ -1,0 +1,73 @@
+# alt-agent config (maintained by humans; AI agents should not edit it)
+selectable = []              # profiles the AI may pick with --profile; uncomment a profile below and list it here
+wait       = "60s"           # longest single wait for ask / review / wait; keep it below the host's shell timeout; --wait overrides
+record     = "full"          # full | lean (lean drops the input, logs and output of finished tasks; meta.json and reply.md stay)
+retention  = { days = 30, log_max = "1MB" }
+max_rounds = 5               # max rounds per conversation (first call + resumes)
+
+# Profiles: each profile sets an executor ("codex", "claude" or "command"). The AI sees each selectable profile's
+# note (with its modes and whether it can resume) in alt-agent status and when a call names no profile, so say
+# there what the helper is good at, when to use it and its limits.
+# The main session picks the permission mode per round (--mode plan / edit / auto / danger); the adapter maps
+# it to the executor's own options.
+# The examples below are commented out: uncomment the ones you use (or run alt-agent config edit) and list them in
+# selectable. Their notes rate speed, capability and rule-following relative to one another, at the reasoning
+# efforts set here (speed: Artificial Analysis time per task; capability: its Intelligence Index; rule-following:
+# Surge HANDBOOK). Keep a profile that runs the main session's own model out of selectable: it is no independent
+# second opinion.
+
+# Codex with GPT-6.2-Astra at xhigh effort.
+# [profiles.astra]
+# executor = "codex"
+# model    = "gpt-6.2-astra"
+# args     = ["-c", "model_reasoning_effort=\"xhigh\""]   # extra native arguments (output, session and permission options are set by the adapter)
+# note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding subtle bugs in a patch, checking a technical argument, finding where a design could fail. Speed: slow. Capability: highest. Rule-following: high."
+
+# Codex with GPT-6.2-Sol at the model's default effort (low).
+# [profiles.sol]
+# executor = "codex"
+# model    = "gpt-6.2-sol"
+# args     = []
+# note     = "Executing a clear spec. E.g. writing and running code, fixing failing tests, implementing a scoped feature, reconciling spreadsheet records. Speed: fastest. Capability: medium. Rule-following: low. Same family as astra."
+
+# Claude Code with Claude Opus 5.5 at Claude Code's default effort. It loads your usual Claude Code setup
+# (CLAUDE.md, skills, MCP, hooks), and shares the model family of a Claude Code main session.
+# [profiles.opus]
+# executor = "claude"
+# model    = "claude-opus-5-5"
+# args     = []
+# note     = "Open-ended planning and writing. E.g. developing alternatives, comparing architecture trade-offs, turning rough notes into a reasoned brief, implementing multi-file changes. Speed: medium. Capability: high. Rule-following: highest. A different family from astra and sol."
+
+# Other CLIs run through bash command templates (executor = "command"), in the working directory. The prompt
+# arrives on stdin; stdout is the reply; a non-zero exit is a failure. command runs a first round, resume a
+# resumed one (without it the profile cannot resume). alt-agent replaces {session} with the helper session id
+# (new on the first round, the same one on resumes) and {mode} with the arguments modes gives for the round's
+# mode; modes also lists the supported modes (others are refused).
+
+# pi in print mode (-p) with DeepSeek V4.1 Flash at high thinking (pi 1.5 or later, for --session-id); --tools
+# limits its tools for plan and edit, danger keeps its default tools (with bash).
+# [profiles.deepseek]
+# executor = "command"
+# command  = "pi -p --model deepseek/deepseek-flash --thinking high --session-id {session} {mode}"
+# resume   = "pi -p --model deepseek/deepseek-flash --thinking high --session {session} {mode}"
+# modes    = { plan = "--tools read,grep,find,ls", edit = "--tools read,grep,find,ls,edit,write", danger = "" }
+# note     = "Small testable tasks and extraction. E.g. fixing an isolated bug, a quick prototype, pulling figures from Chinese or English documents, tables and images. Speed: slow. Capability: low. Rule-following: lowest. A different family from the others."
+
+# A helper on another machine over ssh: Claude Code there with Claude Opus 5.5, with no tools, so it only answers
+# (plan) and cannot see local files; say so in note, and the main session sends what is needed. my-server is a
+# host from your ssh config. BatchMode fails at once instead of asking for a password; ServerAliveInterval keeps
+# the connection open while it thinks; a non-login shell may not have claude on PATH, so give its full path. A
+# dropped connection fails the round.
+# [profiles.remote-opus]
+# executor = "command"
+# command  = "ssh -o BatchMode=yes -o ServerAliveInterval=30 my-server \"~/.local/bin/claude -p --model claude-opus-5-5 --effort high --tools '' --strict-mcp-config --session-id {session}\""
+# resume   = "ssh -o BatchMode=yes -o ServerAliveInterval=30 my-server \"~/.local/bin/claude -p --model claude-opus-5-5 --effort high --tools '' --strict-mcp-config --resume {session}\""
+# modes    = { plan = "" }
+# note     = "Remote, no tools: cannot see local files or run commands; send what it needs in the question or with --context. Open-ended planning and writing. E.g. developing alternatives, comparing architecture trade-offs, turning rough notes into a reasoned brief. Speed: medium. Capability: high. Rule-following: highest. A different family from astra and sol."
+
+# Any other CLI (agy, your own script, ...): adapt this template.
+# [profiles.my-cli]
+# executor = "command"
+# command  = "my-agent --print {mode}"
+# modes    = { plan = "--read-only" }
+# note     = "what it is good at, when to use it, its limits"
