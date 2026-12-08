@@ -648,6 +648,45 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('review', '--goal', 'g', 'x.md', '--context', str(ctxf))
         self.assertIn('<<<<<< file content begins\n    indented_first_line()\nsecond()\n>>>>>> file content ends', r.stdout)
 
+    def test_usage_recorded_in_meta(self):
+        # a stand-in for codex exec: JSON events on stdout, the final message in the -o file
+        # like codex, it reports the session's running total, which a resume continues
+        fake = self.tmp / 'bin' / 'codex-usage'
+        fake.write_text('#!%s\nimport json, os, sys, uuid\nargs = sys.argv[1:]\nsys.stdin.read()\n'
+                        'sid = args[-2] if "resume" in args else str(uuid.uuid4())\n'
+                        'f = os.path.join(os.environ["FAKE_STATE"], "codex-total-" + sid)\n'
+                        'prev = json.load(open(f)) if os.path.exists(f) else [0, 0, 0]\n'
+                        'total = [prev[0] + 1000, prev[1] + 900, prev[2] + 50]\n'
+                        'json.dump(total, open(f, "w"))\n'
+                        'open(args[args.index("-o") + 1], "w").write("the reply")\n'
+                        'for ev in ({"type": "thread.started", "thread_id": sid}, {"type": "turn.completed", "usage": '
+                        '{"input_tokens": total[0], "cached_input_tokens": total[1], "output_tokens": total[2]}}):\n'
+                        '    print(json.dumps(ev))\n' % sys.executable)
+        fake.chmod(0o755)
+        one = {'input': 1000, 'cached': 900, 'output': 50}
+        for record in ('full', 'lean'):
+            self.write_config(config(record='"%s"' % record, extra='\n[profiles.cx]\nexecutor = "codex"\ncommand = "%s"\n' % fake)
+                              .replace('selectable = ["fake", "fake-review"]', 'selectable = ["fake", "cx"]'))
+            r = self.run_tool('ask', 'q', profile='cx')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            tid = self.task_id(r.stdout)
+            self.assertEqual((self.meta(tid)['usage'], self.meta(tid)['usage_total']), (one, one))
+            self.assertEqual((self.home / 'tasks' / tid / 'stdout.txt').exists(), record == 'full')   # lean: only meta keeps it
+            r = self.run_tool('ask', 'more', '--resume', tid)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            m = self.meta(self.task_id(r.stdout))
+            self.assertEqual(m['usage_total'], {'input': 2000, 'cached': 1800, 'output': 100})
+            self.assertEqual(m['usage'], one)   # this round's own use: its total minus the first round's
+
+    def test_tasks_needs_a_terminal(self):
+        r = self.run_tool('tasks')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('needs a terminal', r.stderr)
+        self.assertIn('status --all', r.stderr)
+        r = self.run_tool('tasks', 'extra')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('usage: alt-agent tasks', r.stderr)
+
     def test_doctor_version_from_stdout(self):
         fake_codex = self.tmp / 'bin' / 'codex-probe'
         fake_codex.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "codex-cli 9.9.9"; '
@@ -1771,7 +1810,8 @@ class ClaudeAdapterTest(unittest.TestCase):
     def test_parse(self):
         ok = json.dumps({'type': 'result', 'is_error': False, 'result': 'conclusion', 'session_id': 'S',
                          'usage': {'input_tokens': 10, 'output_tokens': 5}})
-        self.assertEqual(self.parse(ok), {'reply': 'conclusion', 'session_id': 'S', 'error': None, 'warning': None})
+        self.assertEqual(self.parse(ok), {'reply': 'conclusion', 'session_id': 'S', 'error': None, 'warning': None,
+                                          'usage_total': None, 'usage_own': {'input': 10, 'cached': 0, 'output': 5}})
         pretty = json.dumps(json.loads(ok), indent=2)                 # one document over several lines
         self.assertEqual(self.parse(pretty)['reply'], 'conclusion')
         self.assertEqual(self.parse(json.dumps([{'type': 'system'}, json.loads(ok)], indent=2))['reply'], 'conclusion')
@@ -1785,6 +1825,25 @@ class ClaudeAdapterTest(unittest.TestCase):
         self.assertIn('cannot parse', self.parse('garbage', rc=1)['error'])
         self.assertEqual(self.parse(json.dumps({'is_error': False, 'result': ''}))['error'], 'the helper gave no reply')
 
+    def test_usage(self):
+        # claude counts uncached input, cache writes and cache reads separately: input is their sum, cached the reads.
+        # modelUsage is the session's running total, subagents and every model included (measured with claude 2.1.332:
+        # a resume reports both rounds); usage covers this call's main loop only
+        ok = json.dumps({'type': 'result', 'is_error': False, 'result': 'x', 'session_id': 'S',
+                         'usage': {'input_tokens': 5, 'cache_creation_input_tokens': 100, 'cache_read_input_tokens': 900,
+                                   'output_tokens': 40},
+                         'modelUsage': {'claude-opus': {'inputTokens': 7, 'cacheCreationInputTokens': 100,
+                                                        'cacheReadInputTokens': 1900, 'outputTokens': 60},
+                                        'claude-haiku': {'inputTokens': 3, 'cacheCreationInputTokens': 0,
+                                                         'cacheReadInputTokens': 300, 'outputTokens': 20, 'costUSD': 0.1}}})
+        r = self.parse(ok)
+        self.assertEqual(r['usage_own'], {'input': 1005, 'cached': 900, 'output': 40})
+        self.assertEqual(r['usage_total'], {'input': 2310, 'cached': 2200, 'output': 80})
+        failed = json.dumps({'is_error': True, 'result': 'boom', 'usage': {'input_tokens': 3, 'output_tokens': 1}})
+        self.assertEqual(self.parse(failed, rc=1)['usage_own'], {'input': 3, 'cached': 0, 'output': 1})   # a failed round used tokens too
+        r = self.parse(json.dumps({'type': 'result', 'is_error': False, 'result': 'x'}))
+        self.assertEqual((r['usage_own'], r['usage_total']), (None, None))
+
     def test_parse_message_array(self):
         arr = json.dumps([{'type': 'system'}, {'type': 'assistant'},
                           {'type': 'result', 'is_error': False, 'result': 'ok', 'session_id': 'S'}])
@@ -1797,7 +1856,8 @@ class ClaudeAdapterTest(unittest.TestCase):
                  {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'content': 'a\nb'}]}},
                  {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'final answer', 'session_id': 'S'}]
         text = '\n'.join(json.dumps(x) for x in lines) + '\n'
-        self.assertEqual(self.parse(text), {'reply': 'final answer', 'session_id': 'S', 'error': None, 'warning': None})
+        self.assertEqual(self.parse(text), {'reply': 'final answer', 'session_id': 'S', 'error': None, 'warning': None,
+                                            'usage_total': None, 'usage_own': None})
         lost = text + json.dumps({'type': 'system', 'subtype': 'session_writes_lost', 'error_code': 'ENOSPC',
                                   'lost': ['transcript']}) + '\n'
         r = self.parse(lost)                                          # stream-json still exits 0: keep the reply, say so
@@ -1828,6 +1888,94 @@ class ClaudeAdapterTest(unittest.TestCase):
             self.assertEqual(res[res.index('--permission-mode') + 1], native)
             self.assertEqual(res[-2:], ['-r', 'S'])
         self.assertTrue(A.preset_session())
+
+
+class RoundUsageTest(unittest.TestCase):
+    """A round's token use from the executor's running session total (see round_usage)."""
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+
+    def usage(self, meta, total, own=None, earlier=(), session_id=None):
+        records = [(Path('/x'), m) for m in earlier]
+        with mock.patch.object(self.mod, 'list_tasks', lambda scope=None: records):
+            return self.mod.round_usage(meta, total, own, session_id)
+
+    def u(self, i, c, o):
+        return {'input': i, 'cached': c, 'output': o}
+
+    def test_first_round_and_resume(self):
+        first = {'id': 'a', 'round': 1, 'session_id': 'S', 'exec': {'executor': 'codex'}, 'usage_total': self.u(100, 80, 10)}
+        resume = {'id': 'b', 'round': 2, 'resume_session': 'S', 'exec': {'executor': 'codex'}}
+        self.assertEqual(self.usage({'round': 1}, self.u(100, 80, 10)), self.u(100, 80, 10))
+        self.assertEqual(self.usage(resume, self.u(160, 130, 15), earlier=[first]), self.u(60, 50, 5))
+        # another executor's conversation with the same session id does not count
+        other = dict(first, exec={'executor': 'claude'})
+        self.assertIsNone(self.usage(resume, self.u(160, 130, 15), earlier=[other]))
+
+    def test_gap_or_implausible_difference(self):
+        first = {'id': 'a', 'round': 1, 'session_id': 'S', 'exec': {'executor': 'codex'}, 'usage_total': self.u(100, 80, 10)}
+        cancelled = {'id': 'b', 'round': 2, 'resume_session': 'S', 'exec': {'executor': 'codex'}, 'status': 'cancelled'}
+        third = {'id': 'c', 'round': 3, 'resume_session': 'S', 'exec': {'executor': 'codex'}}
+        # the round just before has no total (it may have used tokens): unknown, not 145 - 100 put on this round
+        self.assertIsNone(self.usage(third, self.u(145, 100, 20), earlier=[first, cancelled]))
+        # the round before asked to resume S but ran on another session (its total is that session's): unknown
+        elsewhere = dict(cancelled, usage_total=self.u(220, 200, 15), session_id='B', status='done')
+        self.assertIsNone(self.usage(third, self.u(500, 400, 30), earlier=[first, elsewhere]))
+        # a total lower than the earlier one (e.g. totals not restored): own, here none
+        second = dict(cancelled, usage_total=self.u(100, 80, 10), status='done', session_id='S')
+        self.assertIsNone(self.usage(third, self.u(50, 40, 5), earlier=[first, second]))
+
+    def test_claude_and_forks(self):
+        first = {'id': 'a', 'round': 1, 'session_id': 'S', 'exec': {'executor': 'claude'}, 'usage_total': self.u(100, 90, 4)}
+        resume = {'id': 'b', 'round': 2, 'resume_session': 'S', 'exec': {'executor': 'claude'}}
+        # a first claude round: modelUsage covers just this call, subagents included
+        self.assertEqual(self.usage({'round': 1, 'exec': {'executor': 'claude'}}, self.u(100, 90, 4), self.u(60, 50, 3)),
+                         self.u(100, 90, 4))
+        # a claude resume: its total depends on the version and on forks, so this call's own use (main loop)
+        self.assertEqual(self.usage(resume, self.u(450, 300, 20), self.u(200, 150, 9), [first]), self.u(200, 150, 9))
+        self.assertIsNone(self.usage(resume, self.u(450, 300, 20), None, [first]))
+        # a codex resume whose session changed (a fork): the earlier total is another session's, so unknown
+        cx_first = dict(first, exec={'executor': 'codex'})
+        cx_resume = dict(resume, exec={'executor': 'codex'})
+        self.assertIsNone(self.usage(cx_resume, self.u(500, 400, 30), None, [cx_first], session_id='OTHER'))
+        self.assertEqual(self.usage(cx_resume, self.u(500, 400, 30), None, [cx_first], session_id='S'), self.u(400, 310, 26))
+
+
+class TaskSourceTest(unittest.TestCase):
+    """What the task browser reads: worker inspections are bounded and stop when the browser leaves."""
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+
+    def run_tasks(self, n, inspect, **kw):
+        records = [(Path('/x'), {'id': 't%d' % i, 'status': 'running', 'pid': 1}) for i in range(n)]
+        self.mod.TaskSource.checked = {}
+        with mock.patch.object(self.mod, 'list_tasks', lambda scope=None: records), \
+                mock.patch.object(self.mod, 'worker_gone', inspect):
+            return self.mod.TaskSource.tasks(**kw)
+
+    def test_stops_when_leaving(self):
+        seen = []
+        out = self.run_tasks(5, lambda m: seen.append(m['id']) or True, should_stop=lambda: len(seen) >= 1)
+        self.assertEqual(seen, ['t0'])
+        self.assertEqual([m.get('worker_gone') for _, m in out], [True, None, None, None, None])
+
+    def test_time_budget_and_rotation(self):
+        seen = []
+
+        def slow(m):
+            seen.append(m['id'])
+            time.sleep(0.3)
+            return False
+        self.run_tasks(5, slow)
+        self.assertEqual(len(seen), 2)   # 0.5 s budget: the third is not started
+        # the next call starts with those never checked
+        records = [(Path('/x'), {'id': 't%d' % i, 'status': 'running', 'pid': 1}) for i in range(5)]
+        with mock.patch.object(self.mod, 'list_tasks', lambda scope=None: records), \
+                mock.patch.object(self.mod, 'worker_gone', slow):
+            self.mod.TaskSource.tasks()
+        self.assertEqual(seen[2:], ['t2', 't3'])
 
 
 class CodexParseTest(unittest.TestCase):
@@ -1868,6 +2016,17 @@ class CodexParseTest(unittest.TestCase):
     def test_nonzero_exit(self):
         r = self.parse([self.START, {'type': 'error', 'message': 'token expired'}], rc=1)
         self.assertEqual(r['error'], 'token expired')
+
+    def test_usage_total(self):
+        # turn.completed carries the session's running total (input_tokens include the cached ones): the last one counts
+        r = self.parse([self.START, self.DONE], last='x')
+        self.assertEqual(r['usage_total'], {'input': 100, 'cached': 80, 'output': 7})
+        later = {'type': 'turn.completed', 'usage': {'input_tokens': 160, 'cached_input_tokens': 120, 'output_tokens': 9}}
+        r = self.parse([self.START, self.DONE, later], last='x')
+        self.assertEqual(r['usage_total'], {'input': 160, 'cached': 120, 'output': 9})   # a snapshot, not a sum
+        odd = {'type': 'turn.completed', 'usage': {'input_tokens': 'many', 'cached_input_tokens': None, 'output_tokens': 3}}
+        self.assertEqual(self.parse([self.START, odd], last='x')['usage_total'], {'input': 0, 'cached': 0, 'output': 3})
+        self.assertIsNone(self.parse([self.START, {'type': 'turn.completed'}], last='x')['usage_total'])
 
     def test_missing_session_id(self):
         r = self.parse([self.DONE], last='x')
