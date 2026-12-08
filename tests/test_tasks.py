@@ -215,6 +215,7 @@ class BrowserTest(unittest.TestCase):
             end = time.time() + 10
             while b'alt-agent tasks' not in out and time.time() < end:
                 drain(0.1)
+            drain(0.5)   # the rest of the first frame (it may come in several reads, e.g. on macOS)
             screens.append(screen())
             for k in keys + ['q']:
                 try:
@@ -334,40 +335,32 @@ class BrowserTest(unittest.TestCase):
 
     def test_leaves_when_the_terminal_takes_no_output(self):
         # nobody reads the terminal (like an SSH client that stopped reading): redraws fill its output queue, and a
-        # kill must still end the browser within a couple of seconds, not wait for the queue to drain
-        pid, fd = pty.fork()
-        if pid == 0:
-            try:
-                os.execve(sys.executable, [sys.executable, str(TOOL), 'tasks'], self.env)
-            finally:
-                os._exit(127)
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 60, 200, 0, 0))
+        # kill must still end the browser within a couple of seconds, not wait for the queue to drain. The test keeps
+        # its own end of the browser's side of the terminal open: macOS drops unread output once that side is closed
+        master, slave = os.openpty()
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 60, 200, 0, 0))
+        proc = subprocess.Popen([sys.executable, str(TOOL), 'tasks'], stdin=slave, stdout=slave, stderr=slave,
+                                env=self.env, start_new_session=True)
         try:
             out = bytearray()
             end = time.time() + 10
             while b'alt-agent tasks' not in out and time.time() < end:
-                if select.select([fd], [], [], 0.1)[0]:
-                    out.extend(os.read(fd, 65536))
+                if select.select([master], [], [], 0.1)[0]:
+                    out.extend(os.read(master, 65536))
             for _ in range(300):   # keys make it redraw; the output is no longer read
-                os.write(fd, b'jk')
+                os.write(master, b'jk')
             time.sleep(1)
-            os.kill(pid, signal.SIGTERM)
-            end, status = time.time() + 5, None
-            while time.time() < end and status is None:
-                done, st = os.waitpid(pid, os.WNOHANG)
-                if done == pid:
-                    status = st
-                time.sleep(0.05)
-            if status is None:
-                os.kill(pid, 9)
-                os.waitpid(pid, 0)
+            proc.send_signal(signal.SIGTERM)
+            try:
+                code = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
                 self.fail('the browser did not leave while its output was blocked')
-            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+            self.assertEqual(code, 0)
             # reading again: the queued drawing was dropped, so the screen restoring did reach the terminal
             after = bytearray()
-            while select.select([fd], [], [], 0.5)[0]:
+            while select.select([master], [], [], 0.5)[0]:
                 try:
-                    data = os.read(fd, 65536)
+                    data = os.read(master, 65536)
                 except OSError:
                     break
                 if not data:
@@ -375,7 +368,11 @@ class BrowserTest(unittest.TestCase):
                 after.extend(data)
             self.assertIn(b'\x1b[?25h\x1b[?1049l', after)
         finally:
-            os.close(fd)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(slave)
+            os.close(master)
 
     def test_terminal_that_is_not_the_controlling_one(self):
         # stdin and stdout on a terminal, but no controlling terminal (a new session that never acquired one):
