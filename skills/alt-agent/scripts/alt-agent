@@ -9,6 +9,7 @@ Usage:
   alt-agent wait <id|label|last> [--wait <sec>]
   alt-agent status [id|label|last] [--all] [--limit <n>]
   alt-agent cancel <id|label|last>
+  alt-agent tasks
   alt-agent config [--default]
   alt-agent config edit
   alt-agent doctor [--live [--wait <sec>]]
@@ -24,6 +25,8 @@ directory when the host exposes no session id); for ask / review, --resume last 
 the same tier. Data and config live in $ALT_AGENT_HOME (default <home>/.alt-agent).
 config prints the config text in effect (config.toml, or the built-in default without it); --default prints
 the built-in default, e.g. to start a config file: alt-agent config --default > ~/.alt-agent/config.toml
+tasks opens a read-only task browser in the terminal: conversations of every scope (running and failed first), each
+round's reply, prompt, log and details, and per-profile statistics with token use.
 config edit opens an interactive editor in the terminal (up / down to move, Enter to open, Save / Exit buttons).
 doctor checks the config and the executors without a model call; --live also makes a real round (and a resume)
 with each selectable profile, waiting up to --wait seconds per round (default 300); a round still running then keeps
@@ -70,7 +73,7 @@ if sys.version_info < (3, 11):
     sys.exit('alt-agent requires Python 3.11 or later (it uses the standard library tomllib)')
 import tomllib  # noqa: E402
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 SELF = os.path.abspath(__file__)
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_RUNNING = 0, 1, 2, 3
 FINAL = ('done', 'failed', 'cancelled')
@@ -969,6 +972,43 @@ def maybe_cleanup(cfg):
 
 # --------------------------------------------------------------------------- executor adapters
 
+def token_usage(total, cached, output, before=None):
+    """Token use as {input, cached, output}: input counts every input token, cached the part of it read from the
+    provider's prompt cache. Added to before (e.g. one entry per model); counts that are not whole numbers count as 0."""
+    vals = [v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0 for v in (total, cached, output)]
+    out = dict(zip(('input', 'cached', 'output'), vals))
+    for k in before or {}:
+        out[k] = out.get(k, 0) + before[k]
+    return out
+
+
+def round_usage(meta, total, own, session_id=None):
+    """This round's token use. total: the executor's running total for the native session (codex; claude's
+    modelUsage, which includes subagents); own: what it reports for this call alone (claude's usage: the main loop,
+    without subagents; codex reports none). session_id: the session the executor reports for this round.
+
+    A first round's total is its own use. On a resume, codex's total continues the session, so the round's use is
+    its total minus the total of the round just before it, when that one recorded a total and the session did not
+    change (no fork); a round in between without a total may have used tokens, so then the use is unknown. Claude's
+    total on a resume depends on its version (restored from 2.1.277, and then only if the earlier process exited
+    normally) and follows forks, so a claude resume reports own instead: its main loop, subagents not counted."""
+    if not meta.get('resume_session'):
+        return total or own
+    executor = (meta.get('exec') or {}).get('executor')
+    if executor != 'codex' or not total or (session_id and session_id != meta['resume_session']):
+        return own
+    sid = meta['resume_session']
+    # the round just before, in this conversation (it resumed or started this session) and on this very session
+    # (what codex reported for it, not what it asked for)
+    before = [m for _, m in list_tasks() if num(m.get('round')) == num(meta.get('round')) - 1
+              and (m.get('resume_session') or m.get('session_id')) == sid and m.get('session_id') == sid
+              and (m.get('exec') or {}).get('executor') == executor]
+    base = before[0].get('usage_total') if len(before) == 1 else None
+    if not isinstance(base, dict):
+        return own
+    delta = {k: total[k] - (base.get(k) or 0) for k in total}
+    return delta if all(v >= 0 for v in delta.values()) else own
+
 def git_env():
     return {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
 
@@ -1038,8 +1078,10 @@ class CodexAdapter:
     @staticmethod
     def parse(tdir, rc):
         """Parse the JSONL line by line (without loading it all into memory). Success requires turn.completed;
-        the final reply comes from the -o file, falling back to the last agent_message only if it is missing."""
-        session_id, last_text, errors, completed = None, None, [], False
+        the final reply comes from the -o file, falling back to the last agent_message only if it is missing.
+        turn.completed carries the session's running token total (codex's input_tokens include the cached ones);
+        the last one is kept."""
+        session_id, last_text, errors, completed, total = None, None, [], False, None
         with contextlib.suppress(OSError), open(tdir / 'stdout.txt', encoding='utf-8', errors='replace') as f:
             for line in f:
                 try:
@@ -1053,6 +1095,9 @@ class CodexAdapter:
                     session_id = ev['thread_id']
                 if etype == 'turn.completed':
                     completed = True
+                    u = ev.get('usage')
+                    if isinstance(u, dict):
+                        total = token_usage(u.get('input_tokens'), u.get('cached_input_tokens'), u.get('output_tokens'))
                 item = ev.get('item') if isinstance(ev.get('item'), dict) else {}
                 if etype == 'item.completed' and item.get('type') == 'agent_message' and isinstance(item.get('text'), str):
                     last_text = item['text']
@@ -1074,7 +1119,7 @@ class CodexAdapter:
             error = 'the helper gave no reply'
         else:
             error = None
-        return {'reply': reply, 'session_id': session_id, 'error': error}
+        return {'reply': reply, 'session_id': session_id, 'error': error, 'usage_total': total}
 
 
 class CommandAdapter:
@@ -1197,7 +1242,9 @@ class ClaudeAdapter:
         time, and a line that is not JSON as a whole (e.g. a diagnostic) is skipped. The last result event is the
         reply; the session id comes from it or from the first event carrying one. A session_writes_lost event
         (stream-json reports it and still exits 0) is kept as a warning: the round has a reply, but a resume may
-        lack part of the conversation."""
+        lack part of the conversation. Token use: modelUsage holds the session's running total, subagents included
+        (a resume continues the earlier rounds' total); usage covers this call's main loop only. claude counts
+        uncached input, cache writes and cache reads separately, so input is their sum and cached the cache reads."""
         st = {'data': None, 'session_id': None, 'only': None, 'seen': 0, 'lost': []}
 
         def take(parsed):
@@ -1241,6 +1288,17 @@ class ClaudeAdapter:
         if not isinstance(data, dict):
             error = ('claude output has no result event (exit code %s)' if st['seen'] else 'cannot parse claude output (exit code %s)') % rc
             return {'reply': None, 'session_id': st['session_id'], 'error': error, 'warning': warning}
+        def claude_usage(u, keys):
+            n = [u.get(k) if isinstance(u.get(k), int) and not isinstance(u.get(k), bool) else 0 for k in keys[:3]]
+            return sum(n), n[2], u.get(keys[3])
+
+        total = own = None
+        for u in (data.get('modelUsage') or {}).values() if isinstance(data.get('modelUsage'), dict) else ():
+            if isinstance(u, dict):
+                total = token_usage(*claude_usage(u, ('inputTokens', 'cacheCreationInputTokens', 'cacheReadInputTokens', 'outputTokens')), total)
+        if isinstance(data.get('usage'), dict):
+            own = token_usage(*claude_usage(data['usage'], ('input_tokens', 'cache_creation_input_tokens',
+                                                            'cache_read_input_tokens', 'output_tokens')))
         reply = data.get('result') if isinstance(data.get('result'), str) else None
         if rc != 0 or data.get('is_error'):
             error = (reply or '').strip()[:2000] or 'claude exit code %s' % rc
@@ -1248,7 +1306,8 @@ class ClaudeAdapter:
             error = 'the helper gave no reply'
         else:
             error = None
-        return {'reply': reply, 'session_id': data.get('session_id') or st['session_id'], 'error': error, 'warning': warning}
+        return {'reply': reply, 'session_id': data.get('session_id') or st['session_id'], 'error': error, 'warning': warning,
+                'usage_total': total, 'usage_own': own}
 
 
 ADAPTERS = {'codex': CodexAdapter, 'claude': ClaudeAdapter, 'command': CommandAdapter}
@@ -1426,6 +1485,10 @@ def finish(tdir, me, rc, result):
                 finalize_files(tdir, meta)
             return
         ok = not result.get('error')
+        usage = None
+        with contextlib.suppress(Exception):   # token use is a side note: failing to work it out (e.g. an unreadable
+            usage = round_usage(meta, result.get('usage_total'), result.get('usage_own'),   # record) must not lose the round
+                                result.get('session_id'))
         if ok:
             # the reply first, then the final state: meta.json decides, so an interruption in between leaves a
             # running task that recovery marks failed (finalize_files then removes the orphaned reply)
@@ -1438,6 +1501,12 @@ def finish(tdir, me, rc, result):
             meta['error'] = result.get('error')
         if result.get('warning'):
             meta['warning'] = result['warning']
+        # token use, kept in meta.json so it survives record = lean (which deletes stdout.txt); the session's running
+        # total only from codex, the one executor whose total reliably continues the session (see round_usage)
+        if result.get('usage_total') and (meta.get('exec') or {}).get('executor') == 'codex':
+            meta['usage_total'] = result['usage_total']
+        if usage:
+            meta['usage'] = usage
         if result.get('reap_left'):
             # the helper exited but processes remain in its group (or their state is unknown): keep the result,
             # mark for reaping; no resume until reaping completes
@@ -2013,6 +2082,7 @@ def config_edit():
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise Refuse('config edit is interactive and needs a terminal; alt-agent config prints the config')
     import importlib.util
+    sys.dont_write_bytecode = True   # no __pycache__ in the skill directory
     path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'alt_agent_config.py')
     spec = importlib.util.spec_from_file_location('alt_agent_config', path)
     mod = importlib.util.module_from_spec(spec)
@@ -2023,6 +2093,58 @@ def config_edit():
     err = mod.run(DATA / 'config.toml', DEFAULT_CONFIG, config_problem)
     if err:
         raise Refuse(err)
+    return EXIT_OK
+
+
+class TaskSource:
+    """What the task browser reads. It only observes: unlike status, it neither marks a task whose worker is gone
+    as failed nor reaps leftover processes (both write records and may block or send signals); it reports them, and
+    status or cancel settles them."""
+
+    GONE_RECHECK = 10   # seconds before a running task's worker is inspected again (ps can be slow where /proc is missing)
+    GONE_BATCH = 20     # at most this many inspections per call
+    GONE_BUDGET = 0.5   # and no new one after this many seconds
+    checked = {}        # task id -> (when, gone)
+
+    @classmethod
+    def tasks(cls, should_stop=lambda: False):
+        """(task directory, meta) of every scope, newest submission first. A running task whose worker is gone is
+        flagged worker_gone in the returned meta only (process inspection reads, it writes nothing). Inspections stop
+        early when should_stop() says so (the browser is leaving) or after GONE_BUDGET seconds."""
+        records, t = list_tasks(), now()
+        due = [meta for _, meta in records if meta.get('status') == 'running'
+               and t - cls.checked.get(meta.get('id'), (0, False))[0] >= cls.GONE_RECHECK]
+        due.sort(key=lambda m: cls.checked.get(m.get('id'), (0, False))[0])   # never or least recently checked first
+        for meta in due[:cls.GONE_BATCH]:   # the rest wait for a later call: no long stall, and none left out for long
+            if should_stop() or now() - t > cls.GONE_BUDGET:
+                break
+            cls.checked[meta.get('id')] = (t, worker_gone(meta))
+        return [(d, dict(meta, worker_gone=True) if meta.get('status') == 'running'
+                 and cls.checked.get(meta.get('id'), (0, False))[1] else meta) for d, meta in records]
+
+
+def cmd_tasks(argv):
+    """Interactive, read-only task browser for humans. It lives in alt_agent_tasks.py next to this file; only this
+    command loads it."""
+    _, rest = parse_args(argv, {})
+    if rest:
+        raise Refuse('usage: alt-agent tasks')
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise Refuse('tasks is interactive and needs a terminal; alt-agent status --all lists the tasks')
+    import importlib.util
+    sys.dont_write_bytecode = True   # no __pycache__ in the skill directory
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'alt_agent_tasks.py')
+    spec = importlib.util.spec_from_file_location('alt_agent_tasks', path)
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+    except OSError as e:
+        raise Fail('cannot load the task browser %s: %s' % (path, e))
+    err, printed = mod.run(TaskSource())
+    if err:
+        raise Refuse(err)
+    if printed:   # p in the browser: a file path, printed after the screen is restored (escaped if not printable)
+        print(printed if printed.isprintable() else ascii(printed))
     return EXIT_OK
 
 
@@ -2158,7 +2280,7 @@ def cmd_doctor(argv):
 # --------------------------------------------------------------------------- entry point
 
 COMMANDS = {'ask': cmd_ask, 'review': cmd_review, 'wait': cmd_wait, 'status': cmd_status, 'cancel': cmd_cancel,
-            'config': cmd_config, 'doctor': cmd_doctor}
+            'tasks': cmd_tasks, 'config': cmd_config, 'doctor': cmd_doctor}
 
 
 def main():

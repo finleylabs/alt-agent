@@ -83,6 +83,7 @@ alt-agent wait <id>        # keep waiting (bounded; repeatable); while running, 
 alt-agent status           # recent tasks in your scope and available profiles
 alt-agent status --all     # recent tasks across all scopes (--limit <n> for more, 0 for all)
 alt-agent cancel <id>      # cancels the task and reports whether alt-agent had tried to launch the peer (it may have received the round)
+alt-agent tasks           # read-only terminal task browser: conversations, replies, logs, and per-profile stats
 alt-agent config           # prints the effective config (--default: built-in default)
 alt-agent config edit      # interactive terminal config editor
 alt-agent doctor           # checks config and executors; makes no model call
@@ -137,6 +138,10 @@ note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding s
 An inline terminal config editor rendered directly below your prompt for managing profiles, models, reasoning effort, `selectable`, and global settings. It previews highlighted changes and validates the config before saving, while preserving existing comments and formatting.
 
 ![alt-agent config edit](docs/config-edit.svg)
+
+### `alt-agent tasks`
+
+A read-only, full-screen task browser for the terminal (run it over SSH like any other command; no port is opened). It lists conversations across all scopes, with running and failed ones pinned to the top and a preview of the selected one; opening a conversation shows each round's reply, prompt, log, and details. Press `t` for per-profile statistics: rounds, outcomes, median and p90 duration, and token use with the share served from the prompt cache. Token use is recorded in each task's `meta.json` (so it survives `record = "lean"`) for Codex and Claude peers (for a Claude follow-up round, only the main agent loop: its subagents are not counted); command profiles report none. The browser only reads: a running task whose background process is gone, or a task whose processes have not been confirmed to exit, is listed under needs attention, and `alt-agent status <id>` or `alt-agent cancel <id>` settles it.
 
 ## Development
 

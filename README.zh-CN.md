@@ -83,6 +83,7 @@ alt-agent wait <id>        # 继续等待（单次等待有时限，可重复）
 alt-agent status           # 当前范围内的近期任务与可用 profile
 alt-agent status --all     # 所有范围的近期任务（--limit <n> 显示更多，0 为全部）
 alt-agent cancel <id>      # 取消任务，并反馈是否已尝试启动协作 Agent（若已尝试，该轮请求可能已送达）
+alt-agent tasks           # 只读的终端任务浏览器：对话、回复、日志与按 profile 的统计
 alt-agent config           # 输出当前生效的配置（--default：内置默认配置）
 alt-agent config edit      # 在终端中交互式编辑配置
 alt-agent doctor           # 检查配置和执行器，不调用模型
@@ -137,6 +138,10 @@ note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding s
 内置终端配置编辑器，直接在提示符下方打开，可交互式管理 profile、模型与推理强度、`selectable` 以及全局参数；保存前会高亮预览变更并校验配置，同时保留原有注释与排版。
 
 ![alt-agent config edit](docs/config-edit.svg)
+
+### `alt-agent tasks`
+
+只读的全屏终端任务浏览器（和其他命令一样经 SSH 运行即可，不开放任何端口）。列出所有范围的对话，运行中与失败的置顶，下方预览选中的对话；打开对话可查看每一轮的回复、提示、日志与详细信息。按 `t` 查看按 profile 的统计：轮数、结果、耗时中位数与 p90，以及 token 用量和其中命中提示缓存的比例。Codex 与 Claude 协作 Agent 的 token 用量会记录在任务的 `meta.json` 中（因此 `record = "lean"` 下也会保留；Claude 的续聊轮只统计主 Agent 循环，不含其子 Agent）；command profile 不报告用量。浏览器只读：后台进程已不在的运行中任务、进程未确认退出的任务会列在 needs attention 中，由 `alt-agent status <id>` 或 `alt-agent cancel <id>` 处理。
 
 ## 开发与测试
 
