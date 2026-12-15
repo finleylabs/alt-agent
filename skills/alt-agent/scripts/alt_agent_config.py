@@ -481,7 +481,7 @@ def pi_catalog(binary):
     return models, efforts, None
 
 
-# Where model and effort live, per agent. codex / claude: the model field and args; pi: its command templates.
+# Where model and effort live, per agent. codex / claude / agy: the model field and args; pi: its command templates.
 
 def _config_key(arg):
     return arg.split('=', 1)[0].strip()
@@ -614,7 +614,7 @@ def str_args(p):
 
 
 def model_of(p, kind):
-    """The model in effect: pi's --model; for codex / claude the model field, else a model set in args."""
+    """The model in effect: pi's --model; for codex / claude / agy the model field, else a model set in args."""
     if kind == 'pi':
         return template_value(p.get('command'), '--model')
     return p.get('model') or (args_model(str_args(p), kind) or (None, None))[1]

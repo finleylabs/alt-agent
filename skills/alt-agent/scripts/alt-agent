@@ -152,15 +152,15 @@ max_rounds = 5               # max rounds per conversation (first call + resumes
 # note     = "Open-ended planning and writing. E.g. developing alternatives, comparing architecture trade-offs, turning rough notes into a reasoned brief, implementing multi-file changes. Speed: medium. Capability: high. Rule-following: highest. A different family from astra and sol."
 
 # Antigravity CLI (agy) with Gemini 4 Hydrogen at high effort; its note is not rated like the others yet. alt-agent
-# enforces each mode with agy session settings: plan reads files and runs a fixed list of read-only commands (git
-# diff / log / show among them), edit also edits the working directory, and a tool call that would need an approval
-# ends the round. If agy is signed in under another home directory than the one alt-agent runs with, add
-# "--gemini_dir", "<that home>/.gemini" to args.
+# enforces each mode with agy session settings: plan runs commands in agy's terminal sandbox with files read-only
+# (or, where the sandbox is unavailable, runs none), edit also writes the working directory, and a tool call that
+# would need an approval ends the round (see the README for the sandbox and AppArmor). If agy is signed in under
+# another home directory than the one alt-agent runs with, add "--gemini_dir", "<that home>/.gemini" to args.
 # [profiles.hydrogen]
 # executor = "agy"
 # model    = "gemini-4-hydrogen"
 # args     = ["--effort", "high"]   # extra native arguments (output, session and permission options are set by the adapter)
-# note     = "Gemini, a different family from astra, sol and opus. In plan and edit mode it runs only a fixed list of read-only commands (ls, cat, grep, find, git diff / log / show ...); for tests or builds use --mode auto or danger."
+# note     = "Gemini, a different family from astra, sol and opus. Its commands run in a sandbox without network (none where the sandbox is unavailable); for installs or network access use --mode auto or danger."
 
 # Other CLIs run through bash command templates (executor = "command"), in the working directory. The prompt
 # arrives on stdin; stdout is the reply; a non-zero exit is a failure. command runs a first round, resume a
@@ -1342,51 +1342,43 @@ class AgyAdapter:
 
     The permission mode is enforced through session-only settings (--settings, never saved), set in full every
     round: agy restores neither the mode nor these settings on a resume, and the user's saved settings (such as
-    toolPermission = always-proceed or a saved Agent Mode) would otherwise apply. Measured with agy 1.5.28:
-    - a headless run cannot ask: a tool call that needs approval ends the whole turn without a reply (status
-      SUCCESS, exit code 0, a notice on stderr), while an explicit deny rule returns an error to the model, which
-      goes on. So the modes deny what they exclude rather than leaving it to approval.
+    toolPermission = always-proceed or a saved Agent Mode) would otherwise apply. Measured with agy 1.5.28 - 1.5.31:
+    - a headless run cannot ask: a tool call that needs approval ends the turn without a reply (status SUCCESS, exit
+      code 0, denied_actions in the result, a notice on stderr), while an explicit deny rule returns an error to the
+      model, which goes on. So the modes deny what they exclude rather than leave it to approval.
+    - agy gives the model no tool to list directories or search files: it does that with commands, which only a
+      sandbox can confine (rules match a command's spelling, not what the shell makes of it). With the terminal
+      sandbox (enableTerminalSandbox, toolPermission proceed-in-sandbox) every command runs in it without asking,
+      with no network, the working directory read-only unless write_file allows it, and /tmp writable; a deny
+      write_file(*) also refuses agy's file tools. A request to run a command outside the sandbox needs approval, so
+      it ends the round (no rule can deny only that: command(...) rules apply inside the sandbox too). Without the
+      sandbox, proceed-in-sandbox asks for every command, so plan and edit then deny commands instead.
+    - the sandbox needs unprivileged user namespaces (on Ubuntu, an AppArmor profile granting userns to agy). Whether
+      it is available is probed at submission (round_state, /config with --mode auto, no model call) and recorded in
+      the round, so the prompt and the settings agree.
     - agy's own plan mode is not read-only (a headless run approves its plan and then edits), and accept-edits
-      approves edits outside the workspace too: neither is used.
-    - in the default Agent Mode with request-review, edits in the workspace (and agy's scratch locations such as
-      /tmp) go through, reads anywhere go through (allowNonWorkspaceAccess), and an edit elsewhere needs approval,
-      which ends the round with nothing written.
-    - agy gives the model no tool to list directories or search files: it does that with commands. So plan and edit
-      allow a list of read-only commands (READ_COMMANDS, matched as whole command lines by regex, without pipes,
-      redirection or command separators) and deny their writing options (WRITE_OPTIONS; deny wins over allow, and a
-      denied call returns an error to the model). Any other command needs approval and so ends the round with
-      nothing run; the prompt tells the helper which commands it has (mode_hint).
-    - Auto mode needs agy's terminal sandbox; where it is unavailable agy warns and runs its default mode, here with
+      approves edits outside the workspace too: neither is used. In the default Agent Mode, agy's file tools edit
+      the workspace (and /tmp) freely and need approval elsewhere, which ends the round with nothing written.
+    - Auto mode needs the same sandbox; where it is unavailable agy warns and runs its default mode, here with
       request-review (reported as a warning on the round).
-    A --settings in the profile's args (inline JSON or a JSON file) is the base the mode's settings are laid over
-    (their deny rules are added to it): agy keeps only the last --settings, so a second one would drop the first."""
+    A --settings in the profile's args (inline JSON or an absolute path to a JSON file) is the base the mode's
+    settings are laid over (their rules are added to it): agy keeps only the last --settings, so a second one would
+    drop the first. Arguments that set what the adapter sets (OWNED) are refused."""
 
-    # Read-only commands for plan and edit: a whole command line of one of these, with arguments that hold no shell
-    # operator (; & | < > ` $, newline), so no pipe, redirection, substitution or second command. tail is left out
-    # (tail -f never ends, and a headless run waits for it), as are tree (-o) and file (-C), which write files.
-    ARGS = r'( [^;&|<>`$\n\r]*)?'
-    READ_COMMANDS = ['command(regex:(ls|cat|head|wc|grep|rg|find|stat)%s)' % ARGS,
-                     'command(regex:git (diff|log|show|status|ls-files|blame|grep|rev-parse)%s)' % ARGS]
-    # their options that write files or run other programs
-    WRITE_OPTIONS = ['command(regex:.* (--output|-delete|-exec|-execdir|-ok|-okdir|-fprint|-fprint0|-fprintf|-fls|'
-                     r'--pre|--ext-diff|--open-files-in-pager|-O\S*)([= ].*)?)']
-    HINT_COMMANDS = ('ls, cat, head, wc, grep, rg, find, stat, and git diff / log / show / status / ls-files / blame / '
-                     'grep / rev-parse, each as a single command without pipes, redirection, ; & $ or backticks')
-    BASE = {'agentMode': '', 'toolPermission': 'request-review', 'allowNonWorkspaceAccess': True}
-    MODES = {   # mode -> (agy arguments, session settings, allow rules, deny rules)
-        'plan': ([], BASE, READ_COMMANDS, WRITE_OPTIONS + ['write_file(/)', 'edit_file(/)']),
-        'edit': ([], BASE, READ_COMMANDS, WRITE_OPTIONS),
-        'auto': (['--mode', 'auto'], {'toolPermission': 'request-review', 'allowNonWorkspaceAccess': True}, [], []),
-        'danger': (['--dangerously-skip-permissions'],
-                   {'agentMode': '', 'toolPermission': 'always-proceed', 'allowNonWorkspaceAccess': True}, [], []),
-    }
-    DIR_FLAGS = ('--gemini_dir', '--gemini-dir')   # where agy keeps its sign-in and data (doctor passes them on)
+    REVIEW = {'agentMode': '', 'toolPermission': 'request-review', 'allowNonWorkspaceAccess': True}
+    SANDBOX = {'agentMode': '', 'toolPermission': 'proceed-in-sandbox', 'allowNonWorkspaceAccess': True,
+               'enableTerminalSandbox': True}
+    NO_WRITES = ['write_file(*)', 'edit_file(*)']
+    OWNED = ('--settings', '--mode', '--dangerously-skip-permissions', '--conversation', '--resume', '-r', '--continue',
+             '-c', '--print', '-p', '--prompt', '--prompt-interactive', '-i', '--input-format', '--output-format')
+    DIR_FLAGS = ('--gemini_dir', '--gemini-dir')   # where agy keeps its sign-in and data (probes pass them on)
     NEED = ('--input-format', '--output-format', '--conversation', '--settings', '--mode', '--dangerously-skip-permissions')
     AUTO_FALLBACK = re.compile(r'^warning: --mode auto is not available: (.*?);? continuing in the default mode', re.M)
 
     @staticmethod
     def split_settings(args):
-        """(the value of the last --settings in args or None, the other args)."""
+        """(the value of the last --settings in args or None, the other args). A --settings without a value is
+        kept in the other args (validate refuses it)."""
         value, rest, i = None, [], 0
         while i < len(args):
             a = args[i]
@@ -1402,14 +1394,18 @@ class AgyAdapter:
 
     @staticmethod
     def load_settings(value):
-        """The settings object a --settings value gives: inline JSON or the path of a JSON file. Raises ValueError."""
+        """The settings object a --settings value gives: inline JSON or the absolute path of a JSON file (the helper
+        and the caller run in different directories, so a relative path is refused). Raises ValueError."""
         if value is None:
             return {}
         if value.lstrip()[:1] in ('{', '['):   # inline JSON (an array is refused below), else a file
             text = value
         else:
+            path = Path(value).expanduser()
+            if not path.is_absolute():
+                raise ValueError('the --settings file must be an absolute path: %s' % value)
             try:
-                text = Path(value).expanduser().read_text(encoding='utf-8-sig')
+                text = path.read_text(encoding='utf-8-sig')
             except OSError as e:
                 raise ValueError('cannot read the --settings file %s: %s' % (value, e.strerror or e))
         try:
@@ -1421,12 +1417,29 @@ class AgyAdapter:
         return obj
 
     @classmethod
-    def settings(cls, mode, base):
+    def mode_config(cls, mode, sandbox, workdir):
+        """(agy arguments, session settings, allow rules, deny rules) of a round."""
+        if mode == 'plan':
+            return ([], cls.SANDBOX, [], cls.NO_WRITES) if sandbox else ([], cls.REVIEW, [], ['command(*)'] + cls.NO_WRITES)
+        if mode == 'edit':
+            if sandbox:   # commands may write the working directory too (agy's file tools may anyway)
+                return [], cls.SANDBOX, ['write_file(%s)' % os.path.realpath(workdir)], []
+            return [], cls.REVIEW, [], ['command(*)']
+        if mode == 'auto':
+            return ['--mode', 'auto'], {'toolPermission': 'request-review', 'allowNonWorkspaceAccess': True}, [], []
+        return (['--dangerously-skip-permissions'],
+                {'agentMode': '', 'toolPermission': 'always-proceed', 'allowNonWorkspaceAccess': True}, [], [])
+
+    @classmethod
+    def settings(cls, mode, base, sandbox=False, workdir='.'):
         """The session settings of a round: the profile's own, with the mode's settings laid over them and the mode's
-        allow and deny rules added to the profile's."""
-        _, own, allow, deny = cls.MODES[mode]
+        rules added to the profile's. In plan the profile's command allow rules are dropped: agy would run an
+        allowed command outside its sandbox when the helper asks for that."""
+        _, own, allow, deny = cls.mode_config(mode, sandbox, workdir)
         out = dict(base, **own)
         perms = dict(base.get('permissions') or {})
+        if mode == 'plan' and isinstance(perms.get('allow'), list):
+            perms['allow'] = [r for r in perms['allow'] if not (isinstance(r, str) and r.startswith('command('))]
         for kind, rules in (('allow', allow), ('deny', deny)):
             if rules:
                 have = perms.get(kind) if isinstance(perms.get(kind), list) else []
@@ -1436,23 +1449,62 @@ class AgyAdapter:
         return out
 
     @classmethod
-    def mode_hint(cls, mode):
+    def sandbox_available(cls, prof):
+        """(available, the reason it is not or None): asks agy (/config with --mode auto, no model call), the way
+        agy itself decides whether Auto mode can run. A probe that fails counts as unavailable."""
+        binary = prof.get('command') or 'agy'
+        rc, _, err = run_capture([binary, *cls.dir_args(prof.get('args') or []), '--mode', 'auto',
+                                  '--output-format', 'json', '-p', '/config'], timeout=30)
+        m = cls.AUTO_FALLBACK.search(err)
+        if m:
+            return False, m.group(1)[:400]
+        if rc != 0:
+            lines = err.strip().splitlines()
+            return False, 'the probe failed: agy exit code %s%s' % (rc, ': ' + lines[-1][:300] if lines else '')
+        return True, None
+
+    @classmethod
+    def round_state(cls, prof, mode):
+        """What the round depends on about this machine, worked out at submission: whether plan and edit get the
+        terminal sandbox."""
+        if mode not in ('plan', 'edit'):
+            return None
+        ok, why = cls.sandbox_available(prof)
+        return {'sandbox': ok} if ok else {'sandbox': False, 'sandbox_reason': why}
+
+    @classmethod
+    def mode_hint(cls, mode, state=None):
         """What the helper should know about this mode under agy: an action that needs approval ends the round."""
+        sandbox = bool((state or {}).get('sandbox'))
+        never = ('Never request to run a command outside the sandbox: that ends this round at once without a reply.')
         if mode == 'plan':
-            return ('Under this helper the commands you can run are: %s. File writes are refused. Any other command '
-                    'ends this round at once without a reply, so use only these.' % cls.HINT_COMMANDS)
+            if sandbox:
+                return ('Under this helper your commands run in a sandbox with no network where files are read-only '
+                        '(except temporary directories); file writes are refused. ' + never)
+            return ('Under this helper you cannot run commands on this machine (agy\'s terminal sandbox is unavailable): '
+                    'read the files you need with your file tools; file writes are refused.')
         if mode == 'edit':
-            return ('Under this helper the commands you can run are: %s. You can edit files in the working directory '
-                    'with your file tools. Any other command, or a write outside the working directory, ends this '
-                    'round at once without a reply, so stay within these.' % cls.HINT_COMMANDS)
+            if sandbox:
+                return ('Under this helper your commands run in a sandbox with no network where only the working '
+                        'directory (and temporary directories) can be written. ' + never + ' Editing a file outside '
+                        'the working directory also ends this round.')
+            return ('Under this helper you cannot run commands on this machine (agy\'s terminal sandbox is unavailable): '
+                    'read and edit files with your file tools. Editing a file outside the working directory ends this '
+                    'round at once without a reply.')
         if mode == 'auto':
             return 'Under this helper an action that would need approval ends this round at once without a reply.'
         return ''
 
     @classmethod
     def validate(cls, prof):
+        args = prof.get('args') or []
+        value, rest = cls.split_settings(args)
+        owned = sorted({a.split('=', 1)[0] for a in rest if a.split('=', 1)[0] in cls.OWNED})
+        if owned:
+            return ('args: %s %s set by the adapter for each round (output, session and permission options); remove '
+                    '%s' % (', '.join(owned), 'is' if len(owned) == 1 else 'are', 'it' if len(owned) == 1 else 'them'))
         try:
-            cls.load_settings(cls.split_settings(prof.get('args') or [])[0])
+            cls.load_settings(value)
         except ValueError as e:
             return 'args: %s' % e
         return None
@@ -1463,9 +1515,11 @@ class AgyAdapter:
 
     @staticmethod
     def stdin(tdir):
-        """The prompt as one stream-json user message (written next to input.md, removed when the task is finalized)."""
+        """The prompt as one stream-json user message, next to input.md (finalize_files removes it). Written in
+        place, not through a temporary file, so a worker killed meanwhile leaves no file finalize does not know."""
         msg = {'event': 'user', 'message': {'role': 'user', 'content': read_text(tdir / 'input.md')}}
-        write_text(tdir / 'input.jsonl', json.dumps(msg, ensure_ascii=False) + '\n')
+        with open(tdir / 'input.jsonl', 'w', encoding='utf-8') as f:
+            f.write(json.dumps(msg, ensure_ascii=False) + '\n')
         return tdir / 'input.jsonl'
 
     @classmethod
@@ -1479,9 +1533,20 @@ class AgyAdapter:
         return out
 
     @classmethod
+    def saved_command_allows(cls, prof):
+        """Command allow rules in agy's saved settings: in a plan round agy would run such a command outside its
+        sandbox when the helper asks for that (session settings add to the saved rules)."""
+        dirs = cls.dir_args(prof.get('args') or [])
+        root = Path(dirs[1] if len(dirs) > 1 else dirs[0].split('=', 1)[1] if dirs else '~/.gemini').expanduser()
+        data = read_json(root / 'antigravity-cli' / 'settings.json', {}) or {}
+        perms = data.get('permissions') if isinstance(data, dict) else None
+        allow = perms.get('allow') if isinstance(perms, dict) else None
+        return [r for r in allow or [] if isinstance(r, str) and r.startswith('command(')], root
+
+    @classmethod
     def doctor(cls, prof):
-        """Returns [(passed, description)]. No model call: the sign-in is checked with agy usage, Auto mode with
-        /config (both answered without the model)."""
+        """Returns [(passed, description)]. No model call: the sign-in is checked with agy usage, the terminal
+        sandbox (which plan, edit and auto depend on) with /config."""
         binary = prof.get('command') or 'agy'
         path = shutil.which(binary)
         if not path:
@@ -1493,7 +1558,7 @@ class AgyAdapter:
             out.append((False, 'profile records version %s but the installed one is %s; re-check the arguments, then update the profile' % (prof['version'], ver)))
         rc, text, help_err = run_capture([binary, '--help'])
         text += help_err   # agy prints its usage to stderr
-        missing = [f for f in cls.NEED if f not in text]
+        missing = [f for f in cls.NEED if not re.search(r'(?m)^\s*%s\s' % re.escape(f), text)]
         out.append((not missing, 'agy options %s' % ('complete' if not missing else 'missing: %s' % ', '.join(missing))))
         dirs = cls.dir_args(prof.get('args') or [])
         rc, usage_out, usage_err = run_capture([binary, *dirs, 'usage', '--json'], timeout=30)
@@ -1503,36 +1568,45 @@ class AgyAdapter:
             why[-1][:200] if why else 'agy usage exit code %s' % rc,
             '' if dirs else ' (if agy is signed in under another home directory, add "--gemini_dir", "<that home>/.gemini" to args)')))
         if signed_in:
-            rc, _, cfg_err = run_capture([binary, *dirs, '--mode', 'auto', '--output-format', 'json', '-p', '/config'], timeout=30)
-            m = cls.AUTO_FALLBACK.search(cfg_err)
-            if rc == 0 and not m:
-                out.append((True, 'auto mode available'))
-            else:   # informational: such rounds still keep to request-review
-                out.append((True, 'auto mode unavailable here (%s): --mode auto rounds run in agy\'s default mode, where '
-                                  'edits in the working directory go through and a command that needs approval ends '
-                                  'the round' % (m.group(1)[:400] if m else 'agy exit code %s' % rc)))
+            ok, reason = cls.sandbox_available(prof)
+            if ok:
+                out.append((True, 'terminal sandbox available: plan and edit rounds run commands in it, auto rounds '
+                                  'use agy\'s Auto mode'))
+            elif reason.startswith('the probe failed'):
+                out.append((False, 'could not check the terminal sandbox: %s' % reason))
+            else:   # informational: rounds still keep to their mode, with fewer means
+                out.append((True, 'terminal sandbox unavailable here (%s): plan and edit rounds run no commands, and '
+                                  'auto rounds run in agy\'s default mode, where a command that needs approval ends '
+                                  'the round' % reason))
+        allows, root = cls.saved_command_allows(prof)
+        if allows:
+            out.append((False, 'agy\'s saved settings (%s) allow commands (%s): in a plan round agy would run them '
+                               'outside its sandbox when the helper asks for that, so plan is not read-only for them'
+                        % (root / 'antigravity-cli' / 'settings.json', ', '.join(allows[:5]))))
         return out
 
     @classmethod
     def command(cls, prof, meta, tdir):
         mode = meta.get('mode') or 'plan'
+        sandbox = bool((meta.get('executor_state') or {}).get('sandbox'))
         value, rest = cls.split_settings(prof.get('args') or [])
+        settings = cls.settings(mode, cls.load_settings(value), sandbox, meta.get('workdir') or '.')
         cmd = [prof.get('command') or 'agy', '--input-format', 'stream-json', '--output-format', 'stream-json']
         if prof.get('model'):
             cmd += ['--model', prof['model']]
-        # the profile's arguments first, the mode last, so the mode is always the one the round asked for
-        cmd += rest + cls.MODES[mode][0] + ['--settings', json.dumps(cls.settings(mode, cls.load_settings(value)))]
+        cmd += rest + cls.mode_config(mode, sandbox, meta.get('workdir') or '.')[0] + ['--settings', json.dumps(settings)]
         if meta.get('resume_session'):
             cmd += ['--conversation', meta['resume_session']]
         return cmd + ['-p', '']
 
     @classmethod
     def parse(cls, tdir, rc):
-        """stream-json, one event per line (a line that is not JSON as a whole is skipped). The reply is the
-        result event's response; the conversation id comes from the first event carrying one. Token use: the
-        result's usage is the conversation's running total (a resume continues it); each step_update that reports
-        usage is that step's own, so their sum is this call's. agy counts cache reads apart from input_tokens, and
-        its output_tokens include the thinking tokens."""
+        """stream-json, one event per line (a line that is not JSON as a whole, or not an object, is skipped). The
+        reply is the result event's response; the conversation id comes from the result or else the first event
+        carrying one. Token use: the result's usage is the conversation's running total (a resume continues it);
+        each step_update that reports usage is that step's own, so their sum is this call's. agy counts cache reads
+        apart from input_tokens, and its output_tokens include the thinking tokens. stderr is read at its start (the
+        Auto mode warning comes first) and its end (the notices and errors of the end of the run)."""
         sid, result, steps = None, None, {}
         with contextlib.suppress(OSError), open(tdir / 'stdout.txt', encoding='utf-8', errors='replace') as f:
             for line in f:
@@ -1550,16 +1624,19 @@ class AgyAdapter:
                 if ev.get('event') == 'result':
                     result = body
                 elif ev.get('event') == 'step_update' and isinstance(body.get('usage'), dict):
-                    steps[(body.get('conversation_id'), body.get('step_index'))] = body['usage']
-        log = ''
+                    steps[(str(body.get('conversation_id')), str(body.get('step_index')))] = body['usage']
+        head = tail = ''
         with contextlib.suppress(OSError), open(tdir / 'log.txt', 'rb') as f:
+            head = f.read(16000).decode('utf-8', 'replace')
             f.seek(max(0, f.seek(0, os.SEEK_END) - 16000))
-            log = f.read().decode('utf-8', 'replace')
-        lines = [ln.strip() for ln in log.splitlines() if ln.strip()]
-        m = cls.AUTO_FALLBACK.search(log)
-        warning = ('agy could not use Auto mode here (%s), so this round ran in its default mode: edits in the working '
-                   'directory went through, and a command that needed approval would have ended the round' % m.group(1)[:300]
-                   if m else None)
+            tail = f.read().decode('utf-8', 'replace')
+        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+        warnings = []
+        m = cls.AUTO_FALLBACK.search(head) or cls.AUTO_FALLBACK.search(tail)
+        if m:
+            warnings.append('agy could not use Auto mode here (%s), so this round ran in its default mode: edits in the '
+                            'working directory went through, and a command that needed approval would have ended the '
+                            'round' % m.group(1)[:300])
 
         def counts(u):
             n = [u.get(k) if isinstance(u.get(k), int) and not isinstance(u.get(k), bool) else 0
@@ -1570,26 +1647,37 @@ class AgyAdapter:
         for u in steps.values():
             own = token_usage(*counts(u), own)
         if result is None:
-            tail = '\n'.join(lines[-5:])[-1500:]
-            return {'reply': None, 'session_id': sid, 'warning': warning, 'usage_total': None, 'usage_own': own,
-                    'error': 'agy output has no result event (exit code %s)%s' % (rc, ': ' + tail if tail else '')}
+            tail_text = '\n'.join(lines[-5:])[-1500:]
+            return {'reply': None, 'session_id': sid, 'warning': '; '.join(warnings) or None, 'usage_total': None,
+                    'usage_own': own, 'error': 'agy output has no result event (exit code %s)%s'
+                                               % (rc, ': ' + tail_text if tail_text else '')}
+        if isinstance(result.get('conversation_id'), str) and result['conversation_id']:
+            sid = result['conversation_id']
         total = token_usage(*counts(result['usage'])) if isinstance(result.get('usage'), dict) else None
         reply = result.get('response') if isinstance(result.get('response'), str) else None
-        stopped = result.get('finished_reason')
+        stopped = result.get('finished_reason') if isinstance(result.get('finished_reason'), str) else None
         if rc != 0 or result.get('status') != 'SUCCESS' or stopped:
             error = (result.get('error') if isinstance(result.get('error'), str) else '').strip()[:2000]
-            error = error or 'agy exit code %s%s' % (rc, ' (%s)' % stopped if stopped else '')
+            if not error:
+                error = 'agy ended with status %s (exit code %s)' % (result.get('status'), rc)
+                if lines:
+                    error += ': ' + lines[-1][:500]
             if stopped and stopped != 'error':
                 error = '%s (agy finished_reason: %s)' % (error, stopped)
         elif not (reply and reply.strip()):
             denied = next((ln for ln in reversed(lines) if 'headless mode cannot prompt' in ln), None)
-            error = ('a tool call needed an approval that a headless agy run cannot get, so agy ended the round without '
-                     'a reply (changes made before that stay); in plan and edit mode this is a command outside the '
-                     'read-only commands alt-agent allows agy, or in edit mode a write outside the working directory: '
-                     '%s' % denied[:600]) if denied else 'the helper gave no reply'
+            if denied or result.get('denied_actions'):
+                error = ('a tool call needed an approval that a headless agy run cannot get, so agy ended the round '
+                         'without a reply (changes made before that stay); in plan and edit mode that is a request to '
+                         'run a command outside agy\'s sandbox, or in edit mode a file edit outside the working '
+                         'directory: %s' % (denied or json.dumps(result.get('denied_actions')))[:600])
+            else:
+                error = 'the helper gave no reply'
         else:
             error = None
-        return {'reply': reply, 'session_id': result.get('conversation_id') or sid, 'error': error, 'warning': warning,
+        if not error and not sid:
+            warnings.append('agy reported no conversation id, so this conversation cannot be resumed')
+        return {'reply': reply, 'session_id': sid, 'error': error, 'warning': '; '.join(warnings) or None,
                 'usage_total': total, 'usage_own': own}
 
 
@@ -1654,9 +1742,17 @@ def mode_note(mode, hint=''):
     return 'Permission mode for this round: %s (%s).%s' % (mode, MODES[mode], ' ' + hint if hint else '')
 
 
-def mode_hint(prof, mode):
+def executor_state(prof, mode):
+    """What the round depends on about this machine (e.g. whether agy's sandbox is available), worked out at
+    submission and outside any lock (it may run the executor), then recorded in the round's meta (executor_state)
+    so that the prompt and the command agree. None for executors that need nothing."""
+    fn = getattr(ADAPTERS[prof['executor']], 'round_state', None)
+    return fn(prof, mode) if fn else None
+
+
+def mode_hint(prof, mode, state=None):
     fn = getattr(ADAPTERS[prof['executor']], 'mode_hint', None)
-    return fn(mode) if fn else ''
+    return fn(mode, state) if fn else ''
 
 
 def context_parts(contexts, rnd):
@@ -1791,7 +1887,8 @@ def finish(tdir, me, rc, result):
         if result.get('warning'):
             meta['warning'] = result['warning']
         # token use, kept in meta.json so it survives record = lean (which deletes stdout.txt); the session's running
-        # total only from codex, the one executor whose total reliably continues the session (see round_usage)
+        # total only from codex, whose rounds report no use of their own (see round_usage: claude's total does not
+        # reliably continue the session, and agy reports each call's own use)
         if result.get('usage_total') and (meta.get('exec') or {}).get('executor') == 'codex':
             meta['usage_total'] = result['usage_total']
         if usage:
@@ -1859,8 +1956,8 @@ def rounds_text(meta, cfg):
 
 def activity_text(tdir):
     """What the running helper has written so far, as facts: size and age of its output files. Whether they grow
-    as it works depends on the executor (codex writes events to stdout.txt as it works; claude writes it when it
-    finishes; a command profile writes what its command prints)."""
+    as it works depends on the executor (codex and agy write events to stdout.txt as they work; claude writes it
+    when it finishes; a command profile writes what its command prints)."""
     parts, t = [], now()
     for name in ('stdout.txt', 'log.txt'):
         try:
@@ -1959,13 +2056,16 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None):
         prof = pick_profile(cfg, opts.get('--profile'))
         check_mode(prof, mode)
         check_encodable(str(ctx.workdir))
+        state = executor_state(prof, mode)
         # the first round states how the conversation can continue: a profile that cannot resume has only this round
         prompt = make_prompt(1, cfg['max_rounds'] if can_resume(prof) else 1, prepare(ctx.workdir) if prepare else None, mode,
-                             hint=mode_hint(prof, mode))
+                             hint=mode_hint(prof, mode, state))
         check_encodable(prompt)
         meta = {**base, 'profile': prof['name'], 'workdir': str(ctx.workdir),
                 'label': label, 'resume_of': None, 'resume_session': None, 'round': 1,
                 'preset_session': ADAPTERS[prof['executor']].preset_session(), 'exec': exec_snapshot(prof)}
+        if state is not None:
+            meta['executor_state'] = state
         with state_lock():   # the id is unique once the task is published
             tdir, log = publish_task(new_task_id(tier), tier, meta, prompt)
         dispatch(tdir, log)
@@ -1990,6 +2090,8 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None):
     ensure_conv(prev)
     prepared = prepare(workdir) if prepare else None   # slow work, outside the lock
     executor = prev['exec']['executor']
+    now_prof = cfg['profiles'].get(prev.get('profile'))   # checked again under the lock
+    state = executor_state(now_prof, base['mode']) if now_prof and now_prof['executor'] == executor else None
     key = conv_key(executor, sid)
     # Potentially slow death detection and reaping happen outside the state lock; inside it only a quick
     # re-check is done. If the last round changes meanwhile, release the lock and retry.
@@ -2005,15 +2107,17 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None):
             conv = read_json(conv_path(key))
             if conv and conv.get('last_task') and conv['last_task'] not in refreshed:
                 continue
-            tdir, log = _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, sid, executor, key, conv)
+            tdir, log = _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, sid, executor, key, conv,
+                                              state)
         dispatch(tdir, log)
         return tdir
     raise Refuse('this conversation\'s state keeps changing; try again later')
 
 
-def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, sid, executor, key, conv):
+def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, sid, executor, key, conv, state=None):
     """The caller holds the state lock, and the conversation's last round was refreshed outside the lock. The
-    final check, the round reservation and the publication happen under that one lock; returns (task dir, log)."""
+    final check, the round reservation and the publication happen under that one lock; returns (task dir, log).
+    state: executor_state, worked out before the lock."""
     if not conv:
         raise Refuse('this conversation\'s record is missing or past retention; start a new conversation')
     if not isinstance(conv.get('rounds'), int) or not TASK_ID_RE.match(str(conv.get('last_task') or '')):
@@ -2052,7 +2156,7 @@ def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, s
     if not Path(prev['workdir']).is_dir():   # checked again here: it may have gone while waiting for the lock
         raise Refuse('the working directory of this conversation (%s) no longer exists; start a new conversation' % prev['workdir'])
     prompt = make_prompt(rnd, cfg['max_rounds'], prepared, base['mode'], unreplied_note(unreplied_rounds(executor, sid, now() - cfg['days'] * 86400)),
-                         hint=mode_hint(prof, base['mode']))
+                         hint=mode_hint(prof, base['mode'], state))
     check_encodable(prompt)
     tid = new_task_id(tier)
     # reserve the round before publishing and starting: if the submitter is killed at any step, the round number is never reused
@@ -2061,6 +2165,8 @@ def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, s
     meta = {**base, 'profile': prof['name'], 'workdir': prev['workdir'],
             'label': label or prev.get('label'), 'resume_of': last_id, 'resume_session': sid, 'round': rnd,
             'exec': exec_snapshot(prof)}
+    if state is not None:
+        meta['executor_state'] = state
     tdir, log = publish_task(tid, tier, meta, prompt)
     fault('after-publish')
     return tdir, log
@@ -2522,8 +2628,8 @@ def live_check(cfg, wait, line):
 
 def cmd_doctor(argv):
     """Self-check for humans: config, data directory, host session detection, each profile's executor. Makes no
-    model call and alt-agent itself writes nothing; the executors run their own --version / --help probes,
-    which may involve their own caching or temporary files. With --live it also makes a real round (and a resume)
+    model call and alt-agent itself writes nothing; the executors run their own probes (--version, --help, and
+    for agy its usage and /config), which may involve their own caching or temporary files. With --live it also makes a real round (and a resume)
     with each selectable profile."""
     opts, rest = parse_args(argv, {'--live': 'flag', '--wait': 'value'})
     if rest or ('--wait' in opts and not opts.get('--live')):

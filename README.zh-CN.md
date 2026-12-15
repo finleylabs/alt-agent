@@ -109,19 +109,19 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
 
 ### Antigravity CLI（`agy`）协作 Agent
 
-alt-agent 每一轮都用仅对本次会话生效的设置（`--settings`，不会保存）设定 agy 的权限，叠加在 profile `args` 中给出的 `--settings` 之上，因此你保存的 agy 设置（如 `toolPermission` 或保存的 Agent Mode）不会放宽某一轮的权限：
+alt-agent 每一轮都用仅对本次会话生效的设置（`--settings`，不会保存）设定 agy 的权限，叠加在 profile `args` 中给出的 `--settings` 之上，因此你保存的 agy 设置（如 `toolPermission` 或保存的 Agent Mode）不会放宽某一轮的权限。agy 没有列目录或搜索文件的专用工具，因此 `plan` 与 `edit` 能做什么取决于 agy 的终端沙箱；alt-agent 在提交每一轮时检查它是否可用：
 
-| `--mode` | agy 的这一轮 |
-|---|---|
-| `plan` | 可读取任意位置的文件，并运行一组固定的只读命令（见下）；写文件被拒绝 |
-| `edit` | 另可修改工作目录（以及 agy 的临时位置，如 `/tmp`）中的文件；可用命令与 `plan` 相同 |
-| `auto` | agy 的 Auto 模式（工作区内编辑、命令在 agy 终端沙箱中运行，其余由 agy 审查） |
-| `danger` | `--dangerously-skip-permissions` |
+| `--mode` | 有 agy 终端沙箱 | 没有沙箱 |
+|---|---|---|
+| `plan` | 任意命令，在沙箱中运行：无网络，文件只读（临时目录除外）；agy 的文件工具不能写入 | 不能运行命令；只能用 agy 的文件工具读取文件 |
+| `edit` | 同 `plan`，但工作目录可写（命令与文件工具均可） | 不能运行命令；用 agy 的文件工具读写文件 |
+| `auto` | agy 的 Auto 模式（工作区内编辑、命令在沙箱中运行，其余由 agy 审查） | agy 的默认模式（alt-agent 会在该轮附上说明） |
+| `danger` | `--dangerously-skip-permissions` | 相同 |
 
-- agy 没有列目录或搜索文件的专用工具，因此 `plan` 与 `edit` 放行以下只读命令，每次只能是单条命令，不含管道、重定向、`;`、`&`、`$` 或反引号：`ls`、`cat`、`head`、`wc`、`grep`、`rg`、`find`、`stat`，以及 `git diff` / `log` / `show` / `status` / `ls-files` / `blame` / `grep` / `rev-parse`。其中会写文件或调用其他程序的选项（如 `find -delete` / `-exec`、`--output`）会被拒绝，协作 Agent 收到错误后会继续。提示中会告知协作 Agent 可用哪些命令。
-- 无头运行的 agy 无法请求批准：需要批准的工具调用（`plan` 与 `edit` 下的其他命令；`edit` 下写入工作目录之外）会让这一轮以错误结束，之前已做的修改会保留。需要运行测试或构建时，请使用 `--mode auto` 或 `danger`。
-- Auto 模式依赖 agy 的终端沙箱（Linux 上需要非特权 user namespace）；不可用时 agy 会以默认模式运行 `auto` 轮次，alt-agent 会在该轮附上说明。`alt-agent doctor` 会报告这一点以及 agy 是否已登录。
-- 如果 agy 登录在与 alt-agent 运行时不同的 home 目录下，请在 profile 的 `args` 中加入 `"--gemini_dir", "<那个 home>/.gemini"`。
+- 无头运行的 agy 无法请求批准：需要批准的工具调用会让这一轮以错误结束，之前已做的修改会保留。在 `plan` 与 `edit` 下，这指的是申请在沙箱外运行命令，或编辑工作目录之外的文件；提示中会告知协作 Agent。被拒绝的操作（`plan` 下的写入、没有沙箱时的命令）只会向协作 Agent 返回错误，它会继续工作。
+- 沙箱依赖非特权 user namespace。Ubuntu 23.10 及之后的 AppArmor 会限制它：建议用 profile 只为 agy 放开（如 `/etc/apparmor.d/agy`：`abi <abi/4.0>, include <tunables/global> profile agy /home/<你>/.local/bin/agy flags=(unconfined) { userns, }`，再执行 `sudo apparmor_parser -r /etc/apparmor.d/agy`），而不是对所有程序关闭这项限制。`alt-agent doctor` 会报告沙箱是否可用以及 agy 是否已登录。
+- agy 自身保存的设置中放行命令的 allow 规则，也会让 agy 在协作 Agent 申请时于沙箱外运行这些命令，因此对这些命令而言 `plan` 并非只读；`alt-agent doctor` 会指出它们（profile 的 `--settings` 中的此类规则在 `plan` 轮次会被去掉）。
+- 如果 agy 登录在与 alt-agent 运行时不同的 home 目录下，请在 profile 的 `args` 中加入 `"--gemini_dir", "<那个 home>/.gemini"`。`args` 中的 `--settings` 文件须使用绝对路径。
 
 ### 在沙箱中执行命令的主 Agent
 
@@ -165,7 +165,7 @@ note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding s
 python3 -m unittest discover -s tests -v
 ```
 
-测试通过 `command` profile 运行 `tests/fake-executor`，不会调用真实模型；`PATH` 最前方的守卫 `codex` 会拦截任何意外的真实调用。
+测试通过 `command` profile 运行 `tests/fake-executor`（并通过 agy profile 运行 `tests/fake-agy`），不会调用真实模型；`PATH` 最前方的守卫 `codex` 与 `agy` 会拦截任何意外的真实调用。
 
 ## 许可证
 

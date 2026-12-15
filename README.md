@@ -109,19 +109,19 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
 
 ### Antigravity CLI (`agy`) peers
 
-alt-agent sets every agy round's permissions with session-only settings (`--settings`, never saved), laid over a `--settings` given in the profile's `args`, so your saved agy settings (such as `toolPermission` or a saved Agent Mode) do not loosen a round:
+alt-agent sets every agy round's permissions with session-only settings (`--settings`, never saved), laid over a `--settings` given in the profile's `args`, so your saved agy settings (such as `toolPermission` or a saved Agent Mode) do not loosen a round. agy has no tool of its own to list directories or search files, so what `plan` and `edit` can do depends on agy's terminal sandbox, which alt-agent checks when it submits each round:
 
-| `--mode` | agy round |
-|---|---|
-| `plan` | reads files anywhere and runs a fixed list of read-only commands (below); file writes are denied |
-| `edit` | also edits files in the working directory (and agy's scratch locations such as `/tmp`); the same commands as `plan` |
-| `auto` | agy's Auto mode (edits in the workspace, commands in agy's terminal sandbox, others reviewed by agy) |
-| `danger` | `--dangerously-skip-permissions` |
+| `--mode` | with agy's terminal sandbox | without it |
+|---|---|---|
+| `plan` | any command, run in the sandbox: no network, files read-only (except temporary directories); agy's file tools cannot write | no commands; reads files with agy's file tools only |
+| `edit` | as `plan`, but the working directory is writable, for commands and file tools | no commands; reads and edits files with agy's file tools |
+| `auto` | agy's Auto mode (edits in the workspace, commands in the sandbox, others reviewed by agy) | agy's default mode (alt-agent notes it on the round) |
+| `danger` | `--dangerously-skip-permissions` | the same |
 
-- agy has no tool of its own to list directories or search files, so `plan` and `edit` allow these read-only commands, each as a single command without pipes, redirection, `;`, `&`, `$` or backticks: `ls`, `cat`, `head`, `wc`, `grep`, `rg`, `find`, `stat`, and `git diff` / `log` / `show` / `status` / `ls-files` / `blame` / `grep` / `rev-parse`. Their options that write files or run other programs (such as `find -delete` / `-exec` or `--output`) are denied, and the helper gets an error and goes on. The prompt tells the helper which commands it has.
-- A headless agy run cannot ask for approval: a tool call that would need one (in `plan` and `edit`, any other command; in `edit`, a write outside the working directory) ends the round with an error, keeping any changes made before it. For tests or builds, use `--mode auto` or `danger`.
-- Auto mode needs agy's terminal sandbox (on Linux, unprivileged user namespaces); where it is unavailable, agy runs `auto` rounds in its default mode and alt-agent notes it on the round. `alt-agent doctor` reports this, and whether agy is signed in.
-- If agy is signed in under another home directory than the one alt-agent runs with, add `"--gemini_dir", "<that home>/.gemini"` to the profile's `args`.
+- A headless agy run cannot ask for approval: a tool call that would need one ends the round with an error, keeping any changes made before it. In `plan` and `edit` that is a request to run a command outside the sandbox, or a file edit outside the working directory; the prompt tells the helper so. A refused action (a write in `plan`, a command without the sandbox) only returns an error to the helper, which goes on.
+- The sandbox needs unprivileged user namespaces. On Ubuntu 23.10 and later, AppArmor restricts them: grant them to agy with a profile such as `/etc/apparmor.d/agy` (`abi <abi/4.0>, include <tunables/global> profile agy /home/<you>/.local/bin/agy flags=(unconfined) { userns, }`, loaded with `sudo apparmor_parser -r /etc/apparmor.d/agy`) rather than turning the restriction off for every program. `alt-agent doctor` reports whether the sandbox is available and whether agy is signed in.
+- Command allow rules in agy's own saved settings also let agy run those commands outside the sandbox when the helper asks for it, so a `plan` round is not read-only for them; `alt-agent doctor` flags them (those in the profile's `--settings` are dropped for `plan` rounds).
+- If agy is signed in under another home directory than the one alt-agent runs with, add `"--gemini_dir", "<that home>/.gemini"` to the profile's `args`. A `--settings` file in `args` must be given by absolute path.
 
 ### Agents that sandbox shell commands
 
@@ -165,7 +165,7 @@ A read-only, full-screen task browser for the terminal (run it over SSH like any
 python3 -m unittest discover -s tests -v
 ```
 
-Tests run `tests/fake-executor` through a `command` profile and never call a real model; a guard `codex` first on `PATH` fails any accidental real call.
+Tests run `tests/fake-executor` through a `command` profile (and `tests/fake-agy` through an agy profile) and never call a real model; guards `codex` and `agy` first on `PATH` fail any accidental real call.
 
 ## License
 
