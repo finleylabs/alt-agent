@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""A stand-in for agy (Antigravity CLI) in tests, run as an agy profile's command: it answers --version, --help,
+`usage --json` and `-p /config` (what alt-agent doctor asks), and a print-mode round the way agy 1.5 does: one
+stream-json user message on stdin, stream-json events on stdout (init, step_update with this step's usage, result
+with the conversation's running total). It generates the conversation id itself and refuses an unknown
+--conversation. Directives in the prompt:
+
+  AGY_DENIED   end the round without a reply, with agy's stderr notice about an approval headless mode cannot get
+
+Environment: FAKE_STATE (where conversations, each round's arguments and settings, and the last /config probe are
+kept), FAKE_AGY_SIGNED_OUT=1 (usage fails as when not signed in), FAKE_AGY_NO_SANDBOX=1 (no terminal sandbox:
+--mode auto warns that it falls back to the default mode), FAKE_AGY_PROBE_FAIL=1 (/config fails),
+FAKE_AGY_PROBE_ODD=1 (/config exits 0 without a config report), FAKE_AGY_HELP (the --help text),
+FAKE_AGY_HELP_FAIL=1 (--help fails).
+"""
+import json
+import os
+import sys
+import uuid
+from pathlib import Path
+
+args = sys.argv[1:]
+state = Path(os.environ.get('FAKE_STATE', '/tmp/alt-agent-fake'))
+FALLBACK = ('warning: --mode auto is not available: no sandbox in this test; continuing in the default mode.\n')
+
+
+def flag(name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+if args == ['--version']:
+    print('9.1.0')
+    sys.exit(0)
+if args == ['--help']:
+    if os.environ.get('FAKE_AGY_HELP_FAIL'):
+        sys.exit(1)
+    # like agy: the usage on stderr, exit code 0
+    sys.stderr.write(os.environ.get('FAKE_AGY_HELP') or
+                     'Usage of agy:\n  --conversation\n  --dangerously-skip-permissions\n  --input-format\n'
+                     '  --mode                          Set the agent execution mode\n  --model\n  --output-format\n'
+                     '  --settings\n')
+    sys.exit(0)
+if args[-2:] == ['usage', '--json']:
+    if os.environ.get('FAKE_AGY_SIGNED_OUT'):
+        sys.stderr.write('Error: Please sign in to view account usage.\n')
+        sys.exit(1)
+    print(json.dumps({'status': 'SUCCESS', 'response': 'quota'}))
+    sys.exit(0)
+if args[-2:] == ['-p', '/config']:
+    state.mkdir(parents=True, exist_ok=True)
+    (state / 'agy-probe').write_text(json.dumps({'args': args, 'cwd': os.getcwd()}))
+    if os.environ.get('FAKE_AGY_PROBE_FAIL'):
+        sys.stderr.write('Error: unknown flag --mode\n')
+        sys.exit(2)
+    if flag('--mode') == 'auto' and os.environ.get('FAKE_AGY_NO_SANDBOX'):
+        sys.stderr.write(FALLBACK)
+    if os.environ.get('FAKE_AGY_PROBE_ODD'):
+        print(json.dumps({'conversation_id': 'x', 'status': 'SUCCESS', 'response': 'a model answer'}))
+        sys.exit(0)
+    print(json.dumps({'conversation_id': '', 'status': 'SUCCESS', 'response': 'agentMode\t\n',
+                      'command': {'name': 'config', 'data': {'config': {}}}}))
+    sys.exit(0)
+
+assert flag('--input-format') == 'stream-json' and flag('--output-format') == 'stream-json', args
+assert args[-2:] == ['-p', ''], args
+[line] = sys.stdin.read().splitlines()
+msg = json.loads(line)
+assert msg['event'] == 'user' and msg['message']['role'] == 'user', msg
+prompt = msg['message']['content']
+cid = flag('--conversation')
+if cid and not (state / ('agy-conv-' + cid)).exists():
+    sys.stderr.write('error: conversation "%s" not found\n' % cid)
+    print(json.dumps({'event': 'result', 'result': {
+        'conversation_id': cid, 'status': 'ERROR', 'response': '', 'error': 'conversation "%s" not found' % cid,
+        'usage': {'input_tokens': 0, 'output_tokens': 0, 'cache_read_tokens': 0}, 'finished_reason': 'error'}}))
+    sys.exit(1)
+cid = cid or str(uuid.uuid4())
+conv = state / ('agy-conv-' + cid)
+turns = json.loads(conv.read_text()) if conv.exists() else []
+turns.append(prompt)
+conv.write_text(json.dumps(turns))
+(state / ('agy-args-%s-%d' % (cid, len(turns)))).write_text(json.dumps(args))
+settings = flag('--settings')   # a file, which alt-agent removes when the round is finalized: keep what it said
+(state / ('agy-settings-%s-%d' % (cid, len(turns)))).write_text(Path(settings).read_text() if settings else 'null')
+if flag('--mode') == 'auto' and os.environ.get('FAKE_AGY_NO_SANDBOX'):
+    sys.stderr.write(FALLBACK)
+
+step = {'input_tokens': 100, 'output_tokens': 10, 'thinking_tokens': 8, 'cache_read_tokens': 900}
+total = {k: v * len(turns) for k, v in step.items()}   # the conversation's running total
+print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'cwd': os.getcwd()}}))
+print('a diagnostic line that is not JSON')
+print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 1, 'state': 'ACTIVE',
+                                                           'text_delta': 'partial'}}))
+print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 1, 'state': 'DONE',
+                                                           'usage': step}}))
+reply = '' if 'AGY_DENIED' in prompt else 'turn=%d conversation=%s cwd=%s\n---\n%s' % (len(turns), cid, os.getcwd(), prompt)
+if not reply:
+    sys.stderr.write('jetski: no output produced — a tool required the "write_file" permission that headless mode '
+                     'cannot prompt for, so it was auto-denied.\n')
+print(json.dumps({'event': 'result', 'result': {'conversation_id': cid, 'status': 'SUCCESS', 'response': reply,
+                                                'num_turns': len(turns), 'usage': total}}))

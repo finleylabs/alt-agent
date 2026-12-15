@@ -5,7 +5,7 @@ record     = "full"          # full | lean (lean drops the input, logs and outpu
 retention  = { days = 30, log_max = "1MB" }
 max_rounds = 5               # max rounds per conversation (first call + resumes)
 
-# Profiles: each profile sets an executor ("codex", "claude" or "command"). The AI sees each selectable profile's
+# Profiles: each profile sets an executor ("codex", "claude", "agy" or "command"). The AI sees each selectable profile's
 # note (with its modes and whether it can resume) in alt-agent status and when a call names no profile, so say
 # there what the helper is good at, when to use it and its limits.
 # The main session picks the permission mode per round (--mode plan / edit / auto / danger); the adapter maps
@@ -38,6 +38,17 @@ max_rounds = 5               # max rounds per conversation (first call + resumes
 # args     = []
 # note     = "Open-ended planning and writing. E.g. developing alternatives, comparing architecture trade-offs, turning rough notes into a reasoned brief, implementing multi-file changes. Speed: medium. Capability: high. Rule-following: highest. A different family from astra and sol."
 
+# Antigravity CLI (agy) with Gemini 4 Hydrogen at high effort; its note is not rated like the others yet. alt-agent
+# enforces each mode with agy session settings: plan runs commands in agy's terminal sandbox with files read-only
+# (or, where the sandbox is unavailable, runs none), edit also writes the working directory, and a tool call that
+# would need an approval ends the round (see the README for the sandbox and AppArmor). If agy is signed in under
+# another home directory than the one alt-agent runs with, add "--gemini_dir", "<that home>/.gemini" to args.
+# [profiles.hydrogen]
+# executor = "agy"
+# model    = "gemini-4-hydrogen"
+# args     = ["--effort", "high"]   # extra native arguments (output, session and permission options are set by the adapter)
+# note     = "Gemini, a different family from astra, sol and opus. Its commands run in a sandbox without network (none where the sandbox is unavailable); for installs or network access use --mode auto or danger."
+
 # Other CLIs run through bash command templates (executor = "command"), in the working directory. The prompt
 # arrives on stdin; stdout is the reply; a non-zero exit is a failure. command runs a first round, resume a
 # resumed one (without it the profile cannot resume). alt-agent replaces {session} with the helper session id
@@ -65,7 +76,7 @@ max_rounds = 5               # max rounds per conversation (first call + resumes
 # modes    = { plan = "" }
 # note     = "Remote, no tools: cannot see local files or run commands; send what it needs in the question or with --context. Open-ended planning and writing. E.g. developing alternatives, comparing architecture trade-offs, turning rough notes into a reasoned brief. Speed: medium. Capability: high. Rule-following: highest. A different family from astra and sol."
 
-# Any other CLI (agy, your own script, ...): adapt this template.
+# Any other CLI (your own script, ...): adapt this template.
 # [profiles.my-cli]
 # executor = "command"
 # command  = "my-agent --print {mode}"

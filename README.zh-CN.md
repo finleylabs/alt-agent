@@ -7,7 +7,7 @@
 无需切换客户端、引入编排框架或常驻服务：以自包含的 skill 与 CLI 形式直接运行在你常用的任意 Agent 中，调用任意 CLI 作为协作 Agent。
 
 - **咨询、评审与多轮追问** — 用 `ask` 提问、用 `review` 评审文件、方案或代码变更，按需用 `--context` 传入背景，并通过 `--resume` 复用原生会话延续对话。
-- **任意 CLI 接入** — 直接支持 Codex、Claude Code 与 pi，也支持通过自定义命令（command profile）接入其他本地或远端 CLI。
+- **任意 CLI 接入** — 直接支持 Codex、Claude Code、Antigravity CLI（`agy`）与 pi，也支持通过自定义命令（command profile）接入其他本地或远端 CLI。
 - **按轮授予权限** — 默认只读（`--mode plan`），也可按轮授予修改文件或执行命令的权限（`edit`、`auto`、`danger`）。
 - **后台异步执行** — 协作 Agent 在独立后台进程中运行，单次等待限时（默认 60 秒），未完成则返回任务 id；主 Agent 可继续工作，稍后用 `alt-agent wait <id>` 获取结果。
 
@@ -15,7 +15,7 @@
 
 - Python 3.11+
 - Linux 或 macOS（Windows 请使用 WSL）；command profile 需要 `bash`
-- 至少一个可作为协作 Agent 的 CLI：Codex、Claude Code，或以 command profile 接入的其他 CLI
+- 至少一个可作为协作 Agent 的 CLI：Codex、Claude Code、Antigravity CLI（`agy`），或以 command profile 接入的其他 CLI
 
 ## 快速开始
 
@@ -105,7 +105,23 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
 
 - 协作 Agent 直接修改当前工作区而非副本：建议从干净的工作区或独立提交开始，用 `git diff` 审查变更，不需要的修改可通过 git 回退。
 - 请勿在同一工作目录中并发执行多个写入任务。
-- 各执行器通过自身权限设置实施对应模式（Claude 协作 Agent 会加载完整的 Claude Code 配置，包括 `CLAUDE.md`、skills、MCP 与 hooks）；command profile 的权限控制取决于对应命令自身的能力，可能仅支持部分模式（详见 `alt-agent status`）。
+- 各执行器通过自身权限设置实施对应模式（Claude 协作 Agent 会加载完整的 Claude Code 配置，包括 `CLAUDE.md`、skills、MCP 与 hooks；agy 协作 Agent 使用仅对本次会话生效的 agy 设置，见下文）；command profile 的权限控制取决于对应命令自身的能力，可能仅支持部分模式（详见 `alt-agent status`）。
+
+### Antigravity CLI（`agy`）协作 Agent
+
+- **开启终端沙箱**：`plan` 与 `edit` 下 agy 的命令在它的终端沙箱中运行（无网络，`plan` 只读，`edit` 仅工作目录可写）；沙箱不可用时这两种模式不能运行命令。沙箱依赖非特权 user namespace，Ubuntu 24.04 默认限制它，可用 AppArmor profile 只为 agy 放开，例如 `/etc/apparmor.d/agy`：
+
+  ```
+  abi <abi/4.0>,
+  include <tunables/global>
+
+  profile agy /home/<你>/.local/bin/agy flags=(unconfined) {
+    userns,
+  }
+  ```
+
+  再执行 `sudo apparmor_parser -r /etc/apparmor.d/agy`。`alt-agent doctor` 会报告沙箱是否可用。
+- **沿用你的 agy 配置**：与 Claude 协作 Agent 一样，agy 会加载你保存的设置、权限授权、MCP 服务器和插件，其中的授权同样作用于每一轮（例如放行某条命令后，`plan` 下它可在沙箱外运行）。需要干净的配置时，为 profile 指定单独的 `--gemini_dir` 并单独登录一次。
 
 ### 在沙箱中执行命令的主 Agent
 
@@ -141,7 +157,7 @@ note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding s
 
 ### `alt-agent tasks`
 
-只读的全屏终端任务浏览器（和其他命令一样经 SSH 运行即可，不开放任何端口）。列出所有范围的对话，运行中与失败的置顶，下方预览选中的对话；打开对话可查看每一轮的回复、提示、日志与详细信息。按 `t` 查看按 profile 的统计：轮数、结果、耗时中位数与 p90，以及 token 用量和其中命中提示缓存的比例。Codex 与 Claude 协作 Agent 的 token 用量会记录在任务的 `meta.json` 中（因此 `record = "lean"` 下也会保留；Claude 的续聊轮只统计主 Agent 循环，不含其子 Agent）；command profile 不报告用量。浏览器只读：后台进程已不在的运行中任务、进程未确认退出的任务会列在 needs attention 中，由 `alt-agent status <id>` 或 `alt-agent cancel <id>` 处理。
+只读的全屏终端任务浏览器（和其他命令一样经 SSH 运行即可，不开放任何端口）。列出所有范围的对话，运行中与失败的置顶，下方预览选中的对话；打开对话可查看每一轮的回复、提示、日志与详细信息。按 `t` 查看按 profile 的统计：轮数、结果、耗时中位数与 p90，以及 token 用量和其中命中提示缓存的比例。Codex、Claude 与 agy 协作 Agent 的 token 用量会记录在任务的 `meta.json` 中（因此 `record = "lean"` 下也会保留；Claude 的续聊轮只统计主 Agent 循环，不含其子 Agent）；command profile 不报告用量。浏览器只读：后台进程已不在的运行中任务、进程未确认退出的任务会列在 needs attention 中，由 `alt-agent status <id>` 或 `alt-agent cancel <id>` 处理。
 
 ## 开发与测试
 
@@ -149,7 +165,7 @@ note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding s
 python3 -m unittest discover -s tests -v
 ```
 
-测试通过 `command` profile 运行 `tests/fake-executor`，不会调用真实模型；`PATH` 最前方的守卫 `codex` 会拦截任何意外的真实调用。
+测试通过 `command` profile 运行 `tests/fake-executor`（并通过 agy profile 运行 `tests/fake-agy`），不会调用真实模型；`PATH` 最前方的守卫 `codex` 与 `agy` 会拦截任何意外的真实调用。
 
 ## 许可证
 

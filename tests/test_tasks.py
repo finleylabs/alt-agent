@@ -147,6 +147,17 @@ class ModelTest(unittest.TestCase):
 
 
 class InfoTest(unittest.TestCase):
+    def test_empty_log_hint(self):
+        # codex and agy write their progress to stdout.txt, so an empty log says where it is
+        b = T.Browser(None, None)
+        b.tab = T.TABS.index('Log')
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / 'log.txt').write_text('')
+            for executor, hint in (('codex', True), ('agy', True), ('claude', False)):
+                m = meta('t-' + executor, exec={'executor': executor})
+                text = '\n'.join(b.content(Path(t), m, 100))
+                self.assertEqual('%s writes its progress as JSON events to stdout.txt' % executor in text, hint, text)
+
     def test_session_total_only_for_codex(self):
         b = T.Browser(None, None)
         total = {'input': 140, 'cached': 100, 'output': 9}
