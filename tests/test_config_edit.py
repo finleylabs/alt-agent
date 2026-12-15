@@ -175,7 +175,7 @@ class AgentsTest(unittest.TestCase):
   exit 0
 fi
 [ "$1 $2" = "--gemini_dir /g" ] || { echo "Error: Please sign in to view available models." >&2; exit 1; }
-printf 'Fetching available models...\\ngem-a-high\\tGem A (High)\\ngem-b\\tGem B\\n'
+printf 'Fetching available models...\\ngem-a-high\\tGem A (High)\\ngem-b \\t Gem B \\n'
 '''
         b = self.fake('agy', script)
         models, efforts, err = C.agy_catalog(b, ['--effort', 'high', '--gemini_dir', '/g'])
@@ -185,6 +185,10 @@ printf 'Fetching available models...\\ngem-a-high\\tGem A (High)\\ngem-b\\tGem B
         models, efforts, err = C.agy_catalog(b)   # where it is signed in matters: without --gemini_dir it is not
         self.assertEqual((models, efforts), ([], ['none', 'low', 'high']))
         self.assertIn('Please sign in', err)
+        # where agy is signed in: the last --gemini_dir (one dash or two), whatever else args holds
+        self.assertEqual(C.agy_dir_args(['--effort', 'high', '--gemini_dir=/a', '-gemini-dir', '/g']), ['-gemini-dir', '/g'])
+        self.assertEqual(C.agy_dir_args(['--gemini_dir', '/a', '--gemini_dir=/b']), ['--gemini_dir=/b'])
+        self.assertEqual(C.agy_dir_args(['--effort', 'high']), [])
         p = {'executor': 'agy', 'model': 'gem-b', 'args': ['--effort', 'low']}
         self.assertEqual((C.kind_of(p), C.binary_of(p, 'agy'), C.model_of(p, 'agy'), C.effort_of(p, 'agy')),
                          ('agy', 'agy', 'gem-b', 'low'))

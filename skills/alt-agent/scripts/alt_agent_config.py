@@ -435,23 +435,33 @@ def claude_catalog(binary):
     return [Model(a, 'alias for the latest %s model' % a) for a in dict.fromkeys(aliases)], efforts, None
 
 
+def agy_dir_args(args):
+    """The flag that says where agy keeps its sign-in (--gemini_dir, one dash or two), as given; the last one, as agy
+    keeps the last."""
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith('-') and a.lstrip('-').split('=', 1)[0] in ('gemini_dir', 'gemini-dir'):
+            if '=' in a:
+                out = [a]
+            elif i + 1 < len(args):
+                out, i = [a, args[i + 1]], i + 1
+        i += 1
+    return out
+
+
 def agy_catalog(binary, args=()):
     """agy models lists `id<TAB>label` lines (it needs agy's sign-in: args may say where it is, with --gemini_dir);
     the effort levels are those --help gives for --effort."""
-    dirs = []
-    for i, a in enumerate(args):
-        if a in ('--gemini_dir', '--gemini-dir') and i + 1 < len(args):
-            dirs += [a, args[i + 1]]
-        elif a.split('=', 1)[0] in ('--gemini_dir', '--gemini-dir') and '=' in a:
-            dirs.append(a)
+    dirs = agy_dir_args(list(args))
     help_out, _ = run_cmd([binary, '--help'], 20, stderr=True)   # agy prints its usage to stderr
     paren = re.search(r'\(([^)]*)\)', _help_option(help_out or '', '--effort'))
     efforts = [e.strip() for e in re.split(r'[|,]', paren.group(1)) if e.strip()] if paren else []
     out, err = run_cmd([binary, *dirs, 'models'], 60)
     if err:
         return [], efforts, err
-    models = [Model(*ln.split('\t', 1)) if '\t' in ln else Model(ln.strip())
-              for ln in out.splitlines() if ln.strip() and not ln.startswith('Fetching')]
+    models = [Model(*[x.strip() for x in ln.split('\t', 1)]) for ln in out.splitlines()
+              if ln.strip() and not ln.startswith('Fetching')]
     if not models:
         return [], efforts, 'no models listed by %s models' % binary
     return models, efforts, None
@@ -1063,7 +1073,7 @@ class UI:
 
     def catalog(self, kind, binary, p=None):
         """(models, efforts or None (per model), error, source)."""
-        args = tuple(str_args(p or {}) or ()) if kind == 'agy' else ()   # agy: where it is signed in
+        args = tuple(agy_dir_args(str_args(p or {}) or [])) if kind == 'agy' else ()   # agy: where it is signed in
         key = ('catalog', kind, binary, args)
         if key not in self.cache:
             self.flash('Asking %s for its models...' % binary)

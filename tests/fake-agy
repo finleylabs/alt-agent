@@ -7,9 +7,11 @@ with the conversation's running total). It generates the conversation id itself 
 
   AGY_DENIED   end the round without a reply, with agy's stderr notice about an approval headless mode cannot get
 
-Environment: FAKE_STATE (where conversations and each round's arguments are kept), FAKE_AGY_SIGNED_OUT=1 (usage
-fails as when not signed in), FAKE_AGY_NO_SANDBOX=1 (no terminal sandbox: --mode auto warns that it falls back to
-the default mode), FAKE_AGY_PROBE_FAIL=1 (/config fails), FAKE_AGY_HELP (the --help text).
+Environment: FAKE_STATE (where conversations, each round's arguments and settings, and the last /config probe are
+kept), FAKE_AGY_SIGNED_OUT=1 (usage fails as when not signed in), FAKE_AGY_NO_SANDBOX=1 (no terminal sandbox:
+--mode auto warns that it falls back to the default mode), FAKE_AGY_PROBE_FAIL=1 (/config fails),
+FAKE_AGY_PROBE_ODD=1 (/config exits 0 without a config report), FAKE_AGY_HELP (the --help text),
+FAKE_AGY_HELP_FAIL=1 (--help fails).
 """
 import json
 import os
@@ -30,6 +32,8 @@ if args == ['--version']:
     print('9.1.0')
     sys.exit(0)
 if args == ['--help']:
+    if os.environ.get('FAKE_AGY_HELP_FAIL'):
+        sys.exit(1)
     # like agy: the usage on stderr, exit code 0
     sys.stderr.write(os.environ.get('FAKE_AGY_HELP') or
                      'Usage of agy:\n  --conversation\n  --dangerously-skip-permissions\n  --input-format\n'
@@ -43,12 +47,18 @@ if args[-2:] == ['usage', '--json']:
     print(json.dumps({'status': 'SUCCESS', 'response': 'quota'}))
     sys.exit(0)
 if args[-2:] == ['-p', '/config']:
+    state.mkdir(parents=True, exist_ok=True)
+    (state / 'agy-probe').write_text(json.dumps({'args': args, 'cwd': os.getcwd()}))
     if os.environ.get('FAKE_AGY_PROBE_FAIL'):
         sys.stderr.write('Error: unknown flag --mode\n')
         sys.exit(2)
     if flag('--mode') == 'auto' and os.environ.get('FAKE_AGY_NO_SANDBOX'):
         sys.stderr.write(FALLBACK)
-    print(json.dumps({'conversation_id': '', 'status': 'SUCCESS', 'response': 'agentMode\t\n'}))
+    if os.environ.get('FAKE_AGY_PROBE_ODD'):
+        print(json.dumps({'conversation_id': 'x', 'status': 'SUCCESS', 'response': 'a model answer'}))
+        sys.exit(0)
+    print(json.dumps({'conversation_id': '', 'status': 'SUCCESS', 'response': 'agentMode\t\n',
+                      'command': {'name': 'config', 'data': {'config': {}}}}))
     sys.exit(0)
 
 assert flag('--input-format') == 'stream-json' and flag('--output-format') == 'stream-json', args
@@ -70,6 +80,8 @@ turns = json.loads(conv.read_text()) if conv.exists() else []
 turns.append(prompt)
 conv.write_text(json.dumps(turns))
 (state / ('agy-args-%s-%d' % (cid, len(turns)))).write_text(json.dumps(args))
+settings = flag('--settings')   # a file, which alt-agent removes when the round is finalized: keep what it said
+(state / ('agy-settings-%s-%d' % (cid, len(turns)))).write_text(Path(settings).read_text() if settings else 'null')
 if flag('--mode') == 'auto' and os.environ.get('FAKE_AGY_NO_SANDBOX'):
     sys.stderr.write(FALLBACK)
 

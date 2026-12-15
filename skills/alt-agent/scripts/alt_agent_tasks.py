@@ -702,8 +702,9 @@ class Browser:
         elif text is None:
             text = '(dropped: record = lean)' if lean else '(no %s)' % FILES[tab]
         elif tab == 'Log' and not text.strip():
-            codex = (m.get('exec') or {}).get('executor') == 'codex'
-            text = '(empty%s)' % ('; codex writes its progress as JSON events to stdout.txt' if codex else '')
+            executor = (m.get('exec') or {}).get('executor')
+            text = '(empty%s)' % ('; %s writes its progress as JSON events to stdout.txt' % executor
+                                  if executor in ('codex', 'agy') else '')
         if cut and tab == 'Log':
             text = '(… only the last %d KB is shown)\n\n' % (READ_MAX // 1024) + text
         elif cut:
