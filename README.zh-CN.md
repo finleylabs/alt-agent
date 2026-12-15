@@ -7,7 +7,7 @@
 无需切换客户端、引入编排框架或常驻服务：以自包含的 skill 与 CLI 形式直接运行在你常用的任意 Agent 中，调用任意 CLI 作为协作 Agent。
 
 - **咨询、评审与多轮追问** — 用 `ask` 提问、用 `review` 评审文件、方案或代码变更，按需用 `--context` 传入背景，并通过 `--resume` 复用原生会话延续对话。
-- **任意 CLI 接入** — 直接支持 Codex、Claude Code 与 pi，也支持通过自定义命令（command profile）接入其他本地或远端 CLI。
+- **任意 CLI 接入** — 直接支持 Codex、Claude Code、Antigravity CLI（`agy`）与 pi，也支持通过自定义命令（command profile）接入其他本地或远端 CLI。
 - **按轮授予权限** — 默认只读（`--mode plan`），也可按轮授予修改文件或执行命令的权限（`edit`、`auto`、`danger`）。
 - **后台异步执行** — 协作 Agent 在独立后台进程中运行，单次等待限时（默认 60 秒），未完成则返回任务 id；主 Agent 可继续工作，稍后用 `alt-agent wait <id>` 获取结果。
 
@@ -15,7 +15,7 @@
 
 - Python 3.11+
 - Linux 或 macOS（Windows 请使用 WSL）；command profile 需要 `bash`
-- 至少一个可作为协作 Agent 的 CLI：Codex、Claude Code，或以 command profile 接入的其他 CLI
+- 至少一个可作为协作 Agent 的 CLI：Codex、Claude Code、Antigravity CLI（`agy`），或以 command profile 接入的其他 CLI
 
 ## 快速开始
 
@@ -105,7 +105,23 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
 
 - 协作 Agent 直接修改当前工作区而非副本：建议从干净的工作区或独立提交开始，用 `git diff` 审查变更，不需要的修改可通过 git 回退。
 - 请勿在同一工作目录中并发执行多个写入任务。
-- 各执行器通过自身权限设置实施对应模式（Claude 协作 Agent 会加载完整的 Claude Code 配置，包括 `CLAUDE.md`、skills、MCP 与 hooks）；command profile 的权限控制取决于对应命令自身的能力，可能仅支持部分模式（详见 `alt-agent status`）。
+- 各执行器通过自身权限设置实施对应模式（Claude 协作 Agent 会加载完整的 Claude Code 配置，包括 `CLAUDE.md`、skills、MCP 与 hooks；agy 协作 Agent 使用仅对本次会话生效的 agy 设置，见下文）；command profile 的权限控制取决于对应命令自身的能力，可能仅支持部分模式（详见 `alt-agent status`）。
+
+### Antigravity CLI（`agy`）协作 Agent
+
+alt-agent 每一轮都用仅对本次会话生效的设置（`--settings`，不会保存）设定 agy 的权限，叠加在 profile `args` 中给出的 `--settings` 之上，因此你保存的 agy 设置（如 `toolPermission` 或保存的 Agent Mode）不会放宽某一轮的权限：
+
+| `--mode` | agy 的这一轮 |
+|---|---|
+| `plan` | 可读取任意位置的文件，并运行一组固定的只读命令（见下）；写文件被拒绝 |
+| `edit` | 另可修改工作目录（以及 agy 的临时位置，如 `/tmp`）中的文件；可用命令与 `plan` 相同 |
+| `auto` | agy 的 Auto 模式（工作区内编辑、命令在 agy 终端沙箱中运行，其余由 agy 审查） |
+| `danger` | `--dangerously-skip-permissions` |
+
+- agy 没有列目录或搜索文件的专用工具，因此 `plan` 与 `edit` 放行以下只读命令，每次只能是单条命令，不含管道、重定向、`;`、`&`、`$` 或反引号：`ls`、`cat`、`head`、`wc`、`grep`、`rg`、`find`、`stat`，以及 `git diff` / `log` / `show` / `status` / `ls-files` / `blame` / `grep` / `rev-parse`。其中会写文件或调用其他程序的选项（如 `find -delete` / `-exec`、`--output`）会被拒绝，协作 Agent 收到错误后会继续。提示中会告知协作 Agent 可用哪些命令。
+- 无头运行的 agy 无法请求批准：需要批准的工具调用（`plan` 与 `edit` 下的其他命令；`edit` 下写入工作目录之外）会让这一轮以错误结束，之前已做的修改会保留。需要运行测试或构建时，请使用 `--mode auto` 或 `danger`。
+- Auto 模式依赖 agy 的终端沙箱（Linux 上需要非特权 user namespace）；不可用时 agy 会以默认模式运行 `auto` 轮次，alt-agent 会在该轮附上说明。`alt-agent doctor` 会报告这一点以及 agy 是否已登录。
+- 如果 agy 登录在与 alt-agent 运行时不同的 home 目录下，请在 profile 的 `args` 中加入 `"--gemini_dir", "<那个 home>/.gemini"`。
 
 ### 在沙箱中执行命令的主 Agent
 
@@ -141,7 +157,7 @@ note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding s
 
 ### `alt-agent tasks`
 
-只读的全屏终端任务浏览器（和其他命令一样经 SSH 运行即可，不开放任何端口）。列出所有范围的对话，运行中与失败的置顶，下方预览选中的对话；打开对话可查看每一轮的回复、提示、日志与详细信息。按 `t` 查看按 profile 的统计：轮数、结果、耗时中位数与 p90，以及 token 用量和其中命中提示缓存的比例。Codex 与 Claude 协作 Agent 的 token 用量会记录在任务的 `meta.json` 中（因此 `record = "lean"` 下也会保留；Claude 的续聊轮只统计主 Agent 循环，不含其子 Agent）；command profile 不报告用量。浏览器只读：后台进程已不在的运行中任务、进程未确认退出的任务会列在 needs attention 中，由 `alt-agent status <id>` 或 `alt-agent cancel <id>` 处理。
+只读的全屏终端任务浏览器（和其他命令一样经 SSH 运行即可，不开放任何端口）。列出所有范围的对话，运行中与失败的置顶，下方预览选中的对话；打开对话可查看每一轮的回复、提示、日志与详细信息。按 `t` 查看按 profile 的统计：轮数、结果、耗时中位数与 p90，以及 token 用量和其中命中提示缓存的比例。Codex、Claude 与 agy 协作 Agent 的 token 用量会记录在任务的 `meta.json` 中（因此 `record = "lean"` 下也会保留；Claude 的续聊轮只统计主 Agent 循环，不含其子 Agent）；command profile 不报告用量。浏览器只读：后台进程已不在的运行中任务、进程未确认退出的任务会列在 needs attention 中，由 `alt-agent status <id>` 或 `alt-agent cancel <id>` 处理。
 
 ## 开发与测试
 

@@ -2,8 +2,8 @@
 name: alt-agent
 description: >-
   Consult, get an independent review from, or hand off work to a separately
-  configured peer agent or model (e.g. Codex, Claude Code, pi, or a remote
-  CLI) via alt-agent. Use when the user wants a second opinion, another
+  configured peer agent or model (e.g. Codex, Claude Code, Antigravity, pi, or a
+  remote CLI) via alt-agent. Use when the user wants a second opinion, another
   model's view, a cross-check, or delegation—on questions, writing, research,
   analysis, plans, documents, decisions, or code (PRs/MRs, diffs)—or when an
   independent check is warranted for high-stakes or irreversible work,
@@ -36,12 +36,12 @@ alt-agent cancel <id|label|last>                          # stop a running task 
 - **`--profile`:** required for every new conversation (no default; omitting it exits 2). `alt-agent status` and that refusal list selectable profiles with their supported modes, resume support, and notes.
 - **`--context <file>`** (repeatable, for `ask` and `review`): reads each file's UTF-8 text from the local filesystem and includes its path and content in that round's prompt (stored in task records under `record = "full"`). Earlier rounds' context remains in conversation history on resume.
 - **`--mode`:** sets permissions for that round only (a resume does not inherit the previous mode; modes unsupported by a profile exit 2):
-  - `plan` (default): requests read-only access (Codex `read-only` sandbox; Claude `plan` permission mode; `command` profiles depend on their template).
-  - `edit`: allows modifying files in the conversation's working directory (Codex also allows sandbox-permitted commands).
+  - `plan` (default): requests read-only access (Codex `read-only` sandbox; Claude `plan` permission mode; agy reads files and runs only a fixed list of read-only commands, `git diff` / `log` / `show` among them; `command` profiles depend on their template).
+  - `edit`: allows modifying files in the conversation's working directory (Codex also allows sandbox-permitted commands; agy only the same read-only commands as in `plan`).
   - `auto`: allows modifying files and running commands, with higher-risk actions subject to automatic approval.
-  - `danger`: disables the peer executor's own protections (Codex bypasses its sandbox and approvals; Claude passes `bypassPermissions`; `command` profiles depend on their template; any outer sandbox on locally spawned processes still applies).
+  - `danger`: disables the peer executor's own protections (Codex bypasses its sandbox and approvals; Claude passes `bypassPermissions`; agy passes `--dangerously-skip-permissions`; `command` profiles depend on their template; any outer sandbox on locally spawned processes still applies).
 
-  Each executor enforces modes via its own settings: a Claude peer loads the user's full Claude Code setup (`CLAUDE.md`, skills, MCP, hooks), and a `command` profile enforces a mode only as far as its command does. `alt-agent` does not isolate or lock the working directory: write-enabled peers edit files in place (no copy; in git, no branch or worktree), nothing coordinates concurrent writes across peers or with the main agent, and the CLI output does not list modified files.
+  Each executor enforces modes via its own settings: a Claude peer loads the user's full Claude Code setup (`CLAUDE.md`, skills, MCP, hooks), an agy peer cannot ask for approval, so a tool call that would need one (in `plan` and `edit`, a command outside its read-only list) ends its round with an error (rerun with a higher `--mode` if the task needs it), and a `command` profile enforces a mode only as far as its command does. `alt-agent` does not isolate or lock the working directory: write-enabled peers edit files in place (no copy; in git, no branch or worktree), nothing coordinates concurrent writes across peers or with the main agent, and the CLI output does not list modified files.
 - **`review`** (`--goal` is required on a new conversation; optional on `--resume`):
   - **Content review (no git required):** passing one or more `<path>` arguments (without `--base`) sends the absolute paths and types (`file`/`directory`) of those files or directories (drafts, reports, notes, code, folders).
   - **Git change review (inside a git repository):**
@@ -54,7 +54,7 @@ alt-agent cancel <id|label|last>                          # stop a running task 
 
 - **Timing and concurrency:** rounds can take several minutes. Without `--wait`, a call waits 60s (configurable) and exits **3** if still running while the background process continues. `--wait <sec>` overrides that duration for one call (`0` checks once without waiting, exiting **3** if still running or returning the final result if already done). Multiple tasks can run concurrently via separate `--wait 0` calls.
 - **Exit codes:** `0` done (`status` also exits `0` for running tasks; `cancel` exits `0` once terminated or if already final with nothing to reap); `1` failed or cancelled (`wait` on a failed/cancelled task exits `1`; `cancel` exits `1` if processes remain alive); `2` refused (reason on stderr); `3` still running.
-- **Progress while running:** `wait` (when still running) and `status <id>` print `output so far (<task directory>): ...` with the sizes and last-write times (or `empty`) of `stdout.txt` and `log.txt`. Codex streams JSON-lines progress to `stdout.txt`; Claude Code writes `stdout.txt` on completion by default (unless configured for streaming); `command` profiles write stdout to `stdout.txt` and stderr to `log.txt`.
+- **Progress while running:** `wait` (when still running) and `status <id>` print `output so far (<task directory>): ...` with the sizes and last-write times (or `empty`) of `stdout.txt` and `log.txt`. Codex and agy stream JSON-lines progress to `stdout.txt`; Claude Code writes `stdout.txt` on completion by default (unless configured for streaming); `command` profiles write stdout to `stdout.txt` and stderr to `log.txt`.
 - **Mid-round isolation:** there is no channel to send additional input to an active round (the first-round prompt informs the peer of this). A failed or cancelled first round creates no resumable conversation.
 
 ## Follow-ups (`--resume`)

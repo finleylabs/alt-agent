@@ -24,6 +24,7 @@ SKILL = ROOT / 'skills' / 'alt-agent'
 TOOL = SKILL / 'scripts' / 'alt-agent'
 FAKE = ROOT / 'tests' / 'fake-executor'
 FAKE_CMD = shlex.quote(str(FAKE))   # command profiles run through bash: quote the path (it may contain spaces)
+FAKE_AGY = ROOT / 'tests' / 'fake-agy'
 
 
 def load_module():
@@ -106,11 +107,12 @@ class AltAgentTest(unittest.TestCase):
             d.mkdir()
         self.write_config(config())
         self.env = {k: v for k, v in os.environ.items() if k not in TEST_CLEAR}
-        # guard: any unexpected real codex call during tests fails immediately, without network access
+        # guard: any unexpected real codex or agy call during tests fails immediately, without network access
         guard = self.tmp / 'bin'
         guard.mkdir()
-        (guard / 'codex').write_text('#!/bin/sh\necho "test guard: real codex must not run" >&2\nexit 97\n')
-        (guard / 'codex').chmod(0o755)
+        for agent in ('codex', 'agy'):
+            (guard / agent).write_text('#!/bin/sh\necho "test guard: real %s must not run" >&2\nexit 97\n' % agent)
+            (guard / agent).chmod(0o755)
         self.env.update(ALT_AGENT_HOME=str(self.home), FAKE_STATE=str(self.state),
                         CLAUDECODE='1', CLAUDE_CODE_SESSION_ID=SESSION,
                         PATH='%s:%s' % (guard, os.environ.get('PATH', '')))
@@ -677,6 +679,86 @@ class AltAgentTest(unittest.TestCase):
             m = self.meta(self.task_id(r.stdout))
             self.assertEqual(m['usage_total'], {'input': 2000, 'cached': 1800, 'output': 100})
             self.assertEqual(m['usage'], one)   # this round's own use: its total minus the first round's
+
+    def agy_profile(self, args='[]'):
+        self.write_config(config(extra='\n[profiles.gem]\nexecutor = "agy"\ncommand = "%s"\nmodel = "gemini-x"\nargs = %s\n'
+                                 % (FAKE_AGY, args)).replace('selectable = ["fake", "fake-review"]', 'selectable = ["fake", "gem"]'))
+
+    def agy_args(self, tid):
+        m = self.meta(tid)
+        return json.loads((self.state / ('agy-args-%s-%d' % (m['session_id'], m['round']))).read_text())
+
+    def test_agy_round_trip(self):
+        # the prompt goes in as one stream-json message; agy's own conversation id is recorded and resumed
+        self.agy_profile('["--effort", "high", "--settings", "{\\"verbosity\\": \\"low\\", \\"permissions\\": '
+                         '{\\"deny\\": [\\"read_file(/secret)\\"]}}"]')
+        r = self.run_tool('ask', 'first question\nwith "quotes" and ünïcode', '--mode', 'edit', profile='gem')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        tid = self.task_id(r.stdout)
+        m = self.meta(tid)
+        self.assertRegex(m['session_id'], r'^[0-9a-f-]{36}$')
+        self.assertIn('turn=1 conversation=%s cwd=%s' % (m['session_id'], self.proj), r.stdout)
+        self.assertIn('first question\nwith "quotes" and ünïcode', r.stdout)
+        self.assertEqual(m['usage'], {'input': 1000, 'cached': 900, 'output': 10})
+        self.assertNotIn('note:', r.stdout)
+        self.assertFalse((self.home / 'tasks' / tid / 'input.jsonl').exists())   # a copy of input.md, removed
+        a = self.agy_args(tid)
+        self.assertEqual(a[a.index('--model') + 1], 'gemini-x')
+        self.assertIn('--effort', a)
+        self.assertEqual(a.count('--settings'), 1)   # the profile's settings merged into the round's
+        settings = json.loads(a[a.index('--settings') + 1])
+        self.assertEqual(settings['verbosity'], 'low')
+        A = load_module().AgyAdapter
+        self.assertEqual(settings['permissions']['deny'], ['read_file(/secret)'] + A.WRITE_OPTIONS)
+        self.assertEqual(settings['permissions']['allow'], A.READ_COMMANDS)
+        self.assertEqual((settings['toolPermission'], settings['agentMode']), ('request-review', ''))
+        self.assertNotIn('--conversation', a)
+        r = self.run_tool('ask', 'second', '--resume', tid)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        t2 = self.task_id(r.stdout)
+        self.assertIn('turn=2 conversation=%s' % m['session_id'], r.stdout)
+        self.assertEqual(self.meta(t2)['usage'], {'input': 1000, 'cached': 900, 'output': 10})   # this call's steps
+        a = self.agy_args(t2)
+        self.assertEqual(a[a.index('--conversation') + 1], m['session_id'])
+        self.assertEqual(json.loads(a[a.index('--settings') + 1])['permissions']['deny'],
+                         ['read_file(/secret)'] + A.WRITE_OPTIONS + ['write_file(/)', 'edit_file(/)'])   # plan: the default
+        # the helper is told which commands it has
+        prompt = (self.home / 'tasks' / t2 / 'input.md').read_text()
+        self.assertIn('Permission mode for this round: plan (', prompt)
+        self.assertIn('Under this helper the commands you can run are: ls, cat', prompt)
+        self.assertIn('Any other command ends this round', prompt)
+        r = self.run_tool('ask', 'q')   # other executors get no such hint
+        self.assertNotIn('Under this helper', r.stdout)
+
+    def test_agy_failures_and_auto_fallback(self):
+        self.agy_profile()
+        r = self.run_tool('ask', 'AGY_DENIED please', '--mode', 'edit', profile='gem')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('needed an approval that a headless agy run cannot get', r.stdout)
+        self.assertIn('"write_file" permission', r.stdout)
+        r = self.run_tool('ask', 'q', '--mode', 'auto', profile='gem', env={'FAKE_AGY_NO_SANDBOX': '1'})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('note: agy could not use Auto mode here (no sandbox in this test)', r.stdout)
+        a = self.agy_args(self.task_id(r.stdout))
+        self.assertEqual(a[a.index('--mode') + 1], 'auto')
+        self.agy_profile('["--settings", "{not json"]')
+        r = self.run_tool('status')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('profiles.gem: args: --settings is not valid JSON', r.stderr)
+
+    def test_agy_doctor(self):
+        self.agy_profile('["--gemini_dir", "/somewhere/.gemini"]')
+        r = self.run_tool('doctor', env={'FAKE_AGY_NO_SANDBOX': '1'})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for line in ('version 9.1.0', 'agy options complete', 'signed in',
+                     'auto mode unavailable here (no sandbox in this test)'):
+            self.assertIn(line, r.stdout)
+        self.assertEqual(self.run_tool('doctor').returncode, 0)
+        self.assertIn('auto mode available', self.run_tool('doctor').stdout)
+        r = self.run_tool('doctor', env={'FAKE_AGY_SIGNED_OUT': '1'})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('not signed in: Error: Please sign in', r.stdout)
+        self.assertNotIn('auto mode', r.stdout)
 
     def test_tasks_needs_a_terminal(self):
         r = self.run_tool('tasks')
@@ -1888,6 +1970,131 @@ class ClaudeAdapterTest(unittest.TestCase):
             self.assertEqual(res[res.index('--permission-mode') + 1], native)
             self.assertEqual(res[-2:], ['-r', 'S'])
         self.assertTrue(A.preset_session())
+
+
+class AgyAdapterTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+
+    def parse(self, events, rc=0, log=''):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            (t / 'stdout.txt').write_text('\n'.join(e if isinstance(e, str) else json.dumps(e) for e in events) + '\n')
+            (t / 'log.txt').write_text(log)
+            return self.mod.AgyAdapter.parse(t, rc)
+
+    INIT = {'event': 'init', 'conversation_id': 'C', 'init': {'cwd': '/w'}}
+    STEP = {'event': 'step_update', 'step_update': {'conversation_id': 'C', 'step_index': 1, 'state': 'DONE',
+                                                     'usage': {'input_tokens': 20, 'cache_read_tokens': 80, 'output_tokens': 5}}}
+
+    def result(self, **kw):
+        r = {'conversation_id': 'C', 'status': 'SUCCESS', 'response': 'the answer', 'num_turns': 2,
+             'usage': {'input_tokens': 120, 'cache_read_tokens': 380, 'output_tokens': 15, 'thinking_tokens': 9}}
+        r.update(kw)
+        return {'event': 'result', 'result': r}
+
+    def test_parse(self):
+        step2 = json.loads(json.dumps(self.STEP))
+        step2['step_update']['step_index'] = 3
+        r = self.parse([self.INIT, 'not json', self.STEP, step2, self.STEP, self.result()])
+        self.assertEqual(r, {'reply': 'the answer', 'session_id': 'C', 'error': None, 'warning': None,
+                             'usage_total': {'input': 500, 'cached': 380, 'output': 15},     # cache reads added to input
+                             'usage_own': {'input': 200, 'cached': 160, 'output': 10}})      # each step once
+        r = self.parse([self.INIT, self.result(status='ERROR', response='', error='boom', finished_reason='error')], rc=1)
+        self.assertEqual((r['error'], r['session_id']), ('boom', 'C'))
+        r = self.parse([self.INIT, self.result(response='part', finished_reason='print_timeout')], rc=3)
+        self.assertIn('print_timeout', r['error'])
+        self.assertEqual(self.parse([self.INIT, self.result()], rc=1)['error'], 'agy exit code 1')
+        r = self.parse([self.INIT, self.STEP], rc=143, log='Error: authentication required\n')
+        self.assertEqual((r['reply'], r['session_id']), (None, 'C'))
+        self.assertIn('no result event (exit code 143): Error: authentication required', r['error'])
+        self.assertEqual(self.parse([self.result(response='  ')])['error'], 'the helper gave no reply')
+        r = self.parse([self.result(response='')], log='jetski: no output produced — a tool required the "command" '
+                                                        'permission that headless mode cannot prompt for\n')
+        self.assertIn('ended the round without a reply', r['error'])
+        self.assertIn('outside the read-only commands', r['error'])
+        self.assertIn('"command" permission', r['error'])
+        r = self.parse([self.result()], log='warning: --mode auto is not available: AppArmor says no; continuing in '
+                                            'the default mode.\n')
+        self.assertEqual(r['error'], None)
+        self.assertIn('could not use Auto mode here (AppArmor says no)', r['warning'])
+
+    def test_command(self):
+        A = self.mod.AgyAdapter
+        prof = {'command': None, 'model': 'gemini-x', 'args': ['--effort', 'high', '--settings', '{"permissions": {"deny": ["command(*)"], "allow": ["x"]}, "toolPermission": "strict"}']}
+        W, R = A.WRITE_OPTIONS, A.READ_COMMANDS
+        expect = {'plan': ([], ['command(*)'] + W + ['write_file(/)', 'edit_file(/)'], ['x'] + R),
+                  'edit': ([], ['command(*)'] + W, ['x'] + R),
+                  'auto': (['--mode', 'auto'], ['command(*)'], ['x']),
+                  'danger': (['--dangerously-skip-permissions'], ['command(*)'], ['x'])}
+        for meta in ({}, {'resume_session': 'S'}):
+            for mode in ('plan', 'edit', 'auto', 'danger', None):
+                cmd = A.command(prof, dict(meta, mode=mode), Path('/t'))
+                flags, deny, allow = expect[mode or 'plan']
+                self.assertEqual(cmd[:7], ['agy', '--input-format', 'stream-json', '--output-format', 'stream-json',
+                                           '--model', 'gemini-x'])
+                self.assertEqual(cmd[7:9], ['--effort', 'high'])   # the profile's arguments, then the mode's
+                i = cmd.index('--settings')
+                self.assertEqual(cmd[9:i], flags)
+                s = json.loads(cmd[i + 1])
+                self.assertEqual(s['permissions'], {'deny': deny, 'allow': allow})   # added to, without duplicates
+                self.assertEqual(s['toolPermission'], 'always-proceed' if mode == 'danger' else 'request-review')
+                self.assertEqual(s['allowNonWorkspaceAccess'], True)
+                self.assertEqual('agentMode' in s, mode != 'auto')
+                self.assertEqual(cmd[-2:], ['-p', ''])
+                self.assertEqual(cmd[-4:-2] == ['--conversation', 'S'], bool(meta))
+        self.assertIsNone(A.preset_session())
+        self.assertEqual(A.split_settings(['--a', '--settings={"x": 1}', '--settings', 'f.json', '--b']),
+                         ('f.json', ['--a', '--b']))   # agy keeps the last one
+
+    def test_read_command_rules(self):
+        # agy anchors a regex rule to the whole command line (^(?:...)$, RE2): checked here with Python's re
+        A = self.mod.AgyAdapter
+
+        def rule(r):
+            return re.compile('^(?:%s)$' % r[len('command(regex:'):-1])
+        allowed = [rule(r) for r in A.READ_COMMANDS]
+        [denied] = [rule(r) for r in A.WRITE_OPTIONS]
+        ok = ['ls', 'ls -la', 'git diff', 'git diff HEAD~1 -- a.py', 'git log --oneline -5', 'grep -rn "x y" .',
+              'find . -name "*.py"', 'cat calc.py', 'git status --short']
+        for c in ok:
+            self.assertTrue(any(a.match(c) for a in allowed) and not denied.match(c), c)
+        for c in ['ls > x', 'cat a | sh', 'ls; rm x', 'ls && rm x', 'cat $(echo x)', 'cat `x`', 'tail -f log',
+                  'git commit -m x', 'git branch new', 'python3 x.py', 'sed -i s/a/b/ x', 'ls\nrm x']:
+            self.assertFalse(any(a.match(c) for a in allowed), c)        # not allowed: agy asks, ending the round
+        for c in ['find . -delete', 'find . -name x -exec rm {} ;', 'git diff --output=x', 'git diff --output x',
+                  'rg --pre sh x', 'git grep -Oless x', 'git log --ext-diff', 'find . -fprint x']:
+            self.assertTrue(denied.match(c), c)                           # denied: the model gets an error
+
+    def test_mode_hint(self):
+        A = self.mod.AgyAdapter
+        self.assertIn('File writes are refused', A.mode_hint('plan'))
+        self.assertIn('edit files in the working directory', A.mode_hint('edit'))
+        self.assertIn('would need approval', A.mode_hint('auto'))
+        self.assertEqual(A.mode_hint('danger'), '')
+        self.assertEqual(self.mod.mode_note('plan', 'Extra.'), 'Permission mode for this round: plan (%s). Extra.'
+                         % self.mod.MODES['plan'])
+
+    def test_settings_file_and_validation(self):
+        A = self.mod.AgyAdapter
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / 's.json'
+            f.write_text('\ufeff{"permissions": {"deny": ["read_file(/k)"]}}')   # agy accepts a byte order mark
+            self.assertIsNone(A.validate({'args': ['--settings', str(f)]}))
+            cmd = A.command({'command': '/opt/agy', 'args': ['--settings=%s' % f]}, {'mode': 'edit'}, Path(t))
+            self.assertEqual(cmd[0], '/opt/agy')
+            self.assertEqual(json.loads(cmd[cmd.index('--settings') + 1])['permissions']['deny'], ['read_file(/k)'] + A.WRITE_OPTIONS)
+            self.assertIn('cannot read the --settings file', A.validate({'args': ['--settings', str(f) + '.missing']}))
+            self.assertIn('must be a JSON object', A.validate({'args': ['--settings', '{"permissions": []}']}))
+            self.assertIn('must be a JSON object', A.validate({'args': ['--settings', '[1]']}))
+            self.assertIsNone(A.validate({'args': ['--gemini_dir', '/x']}))
+            self.assertEqual(A.dir_args(['--effort', 'high', '--gemini_dir', '/x', '--gemini-dir=/y']),
+                             ['--gemini_dir', '/x', '--gemini-dir=/y'])
+            (Path(t) / 'input.md').write_text('line one\nline "two" ü\n')
+            path = A.stdin(Path(t))
+            [line] = path.read_text().splitlines()
+            self.assertEqual(json.loads(line), {'event': 'user', 'message': {'role': 'user', 'content': 'line one\nline "two" ü\n'}})
 
 
 class RoundUsageTest(unittest.TestCase):

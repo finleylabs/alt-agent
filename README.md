@@ -7,7 +7,7 @@ Let an agent collaborate with other agents.
 No new client, orchestration framework, or daemon required: ships as a self-contained skill and CLI that runs inside whichever agent you already use, calling any CLI as a peer agent.
 
 - **Consult, review, and follow up** — `ask` questions or `review` files, plans, and code changes with optional `--context` files, and continue via `--resume` using the peer's native session.
-- **Any CLI as a peer agent** — Codex, Claude Code, and pi are directly supported; any other local or remote CLI can be added via a custom command profile.
+- **Any CLI as a peer agent** — Codex, Claude Code, Antigravity CLI (`agy`), and pi are directly supported; any other local or remote CLI can be added via a custom command profile.
 - **Permission per round** — read-only by default (`--mode plan`), or grant file edits and command execution per round (`edit`, `auto`, `danger`).
 - **Asynchronous execution** — the peer runs in a detached background process with bounded waits (60 s by default), returning a task id if still running so the main agent can keep working and collect the reply later with `alt-agent wait <id>`.
 
@@ -15,7 +15,7 @@ No new client, orchestration framework, or daemon required: ships as a self-cont
 
 - Python 3.11+
 - Linux or macOS (on Windows, use WSL); `bash` for command profiles
-- At least one peer agent CLI: Codex, Claude Code, or any other CLI set up as a command profile
+- At least one peer agent CLI: Codex, Claude Code, Antigravity CLI (`agy`), or any other CLI set up as a command profile
 
 ## Quick start
 
@@ -105,7 +105,23 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
 
 - The peer edits your working tree directly rather than a copy: start from a clean tree or a commit, review the result with `git diff`, and discard unwanted changes.
 - Do not run two write-enabled tasks in the same directory concurrently.
-- Each executor enforces the mode through its own permission settings (a Claude peer loads your full Claude Code setup, including `CLAUDE.md`, skills, MCP, and hooks); a command profile enforces modes only to the extent its underlying command supports them (`alt-agent status` lists supported modes).
+- Each executor enforces the mode through its own permission settings (a Claude peer loads your full Claude Code setup, including `CLAUDE.md`, skills, MCP, and hooks; an agy peer gets session-only agy settings, see below); a command profile enforces modes only to the extent its underlying command supports them (`alt-agent status` lists supported modes).
+
+### Antigravity CLI (`agy`) peers
+
+alt-agent sets every agy round's permissions with session-only settings (`--settings`, never saved), laid over a `--settings` given in the profile's `args`, so your saved agy settings (such as `toolPermission` or a saved Agent Mode) do not loosen a round:
+
+| `--mode` | agy round |
+|---|---|
+| `plan` | reads files anywhere and runs a fixed list of read-only commands (below); file writes are denied |
+| `edit` | also edits files in the working directory (and agy's scratch locations such as `/tmp`); the same commands as `plan` |
+| `auto` | agy's Auto mode (edits in the workspace, commands in agy's terminal sandbox, others reviewed by agy) |
+| `danger` | `--dangerously-skip-permissions` |
+
+- agy has no tool of its own to list directories or search files, so `plan` and `edit` allow these read-only commands, each as a single command without pipes, redirection, `;`, `&`, `$` or backticks: `ls`, `cat`, `head`, `wc`, `grep`, `rg`, `find`, `stat`, and `git diff` / `log` / `show` / `status` / `ls-files` / `blame` / `grep` / `rev-parse`. Their options that write files or run other programs (such as `find -delete` / `-exec` or `--output`) are denied, and the helper gets an error and goes on. The prompt tells the helper which commands it has.
+- A headless agy run cannot ask for approval: a tool call that would need one (in `plan` and `edit`, any other command; in `edit`, a write outside the working directory) ends the round with an error, keeping any changes made before it. For tests or builds, use `--mode auto` or `danger`.
+- Auto mode needs agy's terminal sandbox (on Linux, unprivileged user namespaces); where it is unavailable, agy runs `auto` rounds in its default mode and alt-agent notes it on the round. `alt-agent doctor` reports this, and whether agy is signed in.
+- If agy is signed in under another home directory than the one alt-agent runs with, add `"--gemini_dir", "<that home>/.gemini"` to the profile's `args`.
 
 ### Agents that sandbox shell commands
 
@@ -141,7 +157,7 @@ An inline terminal config editor rendered directly below your prompt for managin
 
 ### `alt-agent tasks`
 
-A read-only, full-screen task browser for the terminal (run it over SSH like any other command; no port is opened). It lists conversations across all scopes, with running and failed ones pinned to the top and a preview of the selected one; opening a conversation shows each round's reply, prompt, log, and details. Press `t` for per-profile statistics: rounds, outcomes, median and p90 duration, and token use with the share served from the prompt cache. Token use is recorded in each task's `meta.json` (so it survives `record = "lean"`) for Codex and Claude peers (for a Claude follow-up round, only the main agent loop: its subagents are not counted); command profiles report none. The browser only reads: a running task whose background process is gone, or a task whose processes have not been confirmed to exit, is listed under needs attention, and `alt-agent status <id>` or `alt-agent cancel <id>` settles it.
+A read-only, full-screen task browser for the terminal (run it over SSH like any other command; no port is opened). It lists conversations across all scopes, with running and failed ones pinned to the top and a preview of the selected one; opening a conversation shows each round's reply, prompt, log, and details. Press `t` for per-profile statistics: rounds, outcomes, median and p90 duration, and token use with the share served from the prompt cache. Token use is recorded in each task's `meta.json` (so it survives `record = "lean"`) for Codex, Claude, and agy peers (for a Claude follow-up round, only the main agent loop: its subagents are not counted); command profiles report none. The browser only reads: a running task whose background process is gone, or a task whose processes have not been confirmed to exit, is listed under needs attention, and `alt-agent status <id>` or `alt-agent cancel <id>` settles it.
 
 ## Development
 

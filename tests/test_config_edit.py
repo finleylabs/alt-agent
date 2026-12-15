@@ -169,6 +169,26 @@ class AgentsTest(unittest.TestCase):
         self.assertEqual([m.value for m in models], ['fable', 'opus', 'sonnet'])
         self.assertEqual(efforts, ['low', 'medium', 'high'])
 
+    def test_agy_catalog(self):
+        script = '''if [ "$1" = "--help" ]; then
+  printf 'Usage of agy:\\n  --effort      Reasoning effort for the current CLI session (none|low|high)\\n  --model    Model\\n' >&2
+  exit 0
+fi
+[ "$1 $2" = "--gemini_dir /g" ] || { echo "Error: Please sign in to view available models." >&2; exit 1; }
+printf 'Fetching available models...\\ngem-a-high\\tGem A (High)\\ngem-b\\tGem B\\n'
+'''
+        b = self.fake('agy', script)
+        models, efforts, err = C.agy_catalog(b, ['--effort', 'high', '--gemini_dir', '/g'])
+        self.assertIsNone(err)
+        self.assertEqual([(m.value, m.label) for m in models], [('gem-a-high', 'Gem A (High)'), ('gem-b', 'Gem B')])
+        self.assertEqual(efforts, ['none', 'low', 'high'])
+        models, efforts, err = C.agy_catalog(b)   # where it is signed in matters: without --gemini_dir it is not
+        self.assertEqual((models, efforts), ([], ['none', 'low', 'high']))
+        self.assertIn('Please sign in', err)
+        p = {'executor': 'agy', 'model': 'gem-b', 'args': ['--effort', 'low']}
+        self.assertEqual((C.kind_of(p), C.binary_of(p, 'agy'), C.model_of(p, 'agy'), C.effort_of(p, 'agy')),
+                         ('agy', 'agy', 'gem-b', 'low'))
+
     def test_pi_catalog(self):
         script = '''case "$1" in
 --list-models) printf 'provider  model     context\\nprov-a    m-one     1M\\nprov-b    m-two     2M\\n' ;;
@@ -293,7 +313,7 @@ class ReviewFixesTest(unittest.TestCase):
         self.assertIn('can no longer be resumed', ui.msg)
 
     def pick(self, ui, models, index):
-        ui.catalog = lambda kind, binary: (models, None, None, 'test')
+        ui.catalog = lambda kind, binary, p=None: (models, None, None, 'test')
         ui.choose = lambda *a, **k: ('enter', index)
         ui.pick_model('codex', ui.ed.data()['profiles']['codex'], 'codex', 'codex')
 
@@ -360,7 +380,7 @@ class ReviewFixesRound2Test(unittest.TestCase):
 
     def test_effort_levels_follow_a_model_set_in_args(self):
         ui = make_ui(DEFAULT.replace('args     = []', 'args     = ["--model", "m-55"]'))
-        ui.catalog = lambda kind, binary: ([C.Model('m-55', efforts=['low', 'xhigh']), C.Model('m-6', efforts=['ultra'])],
+        ui.catalog = lambda kind, binary, p=None: ([C.Model('m-55', efforts=['low', 'xhigh']), C.Model('m-6', efforts=['ultra'])],
                                            None, None, 'test')
         offered = []
         ui.choose = lambda title, rows, *a, **k: (offered.extend(r[0] for r in rows), ('back', 0))[1]
@@ -371,7 +391,7 @@ class ReviewFixesRound2Test(unittest.TestCase):
         text = PI.replace('pi -p --session-id', 'pi --provider company --model old -p --session-id') \
                  .replace('pi -p --session {', 'pi --provider company --model old -p --session {')
         ui = make_ui(text)
-        ui.catalog = lambda kind, binary: ([], [], None, 'test')
+        ui.catalog = lambda kind, binary, p=None: ([], [], None, 'test')
         answers = iter([('enter', 1)])   # rows: (unset), custom...
         ui.choose = lambda *a, **k: next(answers)
         ui.ask = lambda *a, **k: 'my-deployment'
@@ -417,7 +437,7 @@ class ReviewFixesRound3Test(unittest.TestCase):
         text = PI.replace('"pi -p --session-id {session} {mode}"', toml_str(command + ' -p --session-id {session} {mode}')) \
                  .replace('"pi -p --session {session} {mode}"', toml_str(command + ' -p --session {session} {mode}'))
         ui = make_ui(text)
-        ui.catalog = lambda kind, binary: ([C.Model('anthropic/claude-x')], [], None, 'test')
+        ui.catalog = lambda kind, binary, p=None: ([C.Model('anthropic/claude-x')], [], None, 'test')
         return ui, text
 
     def test_api_key_blocks_model_changes(self):
@@ -442,7 +462,7 @@ class ReviewFixesRound3Test(unittest.TestCase):
 
     def test_effort_levels_when_codex_chooses_the_model(self):
         ui = make_ui(DEFAULT)   # no model: codex's own configuration decides it
-        ui.catalog = lambda kind, binary: ([C.Model('a', efforts=['low', 'high', 'ultra']), C.Model('b', efforts=['low', 'high'])],
+        ui.catalog = lambda kind, binary, p=None: ([C.Model('a', efforts=['low', 'high', 'ultra']), C.Model('b', efforts=['low', 'high'])],
                                            None, None, 'test')
         offered = []
         ui.choose = lambda title, rows, *a, **k: (offered.extend(r[0] for r in rows), ('back', 0))[1]
@@ -466,7 +486,7 @@ class ReviewFixesRound3Test(unittest.TestCase):
         self.assertEqual(ui.ed.data()['profiles']['codex']['args'], [])
         ui = make_ui(DEFAULT.replace('args     = []', 'args     = ["-c", "model_reasoning_effort=\\"ultra\\""]'))
         ui.choose, ui.ask = (lambda *a, **k: ('enter', 1)), (lambda *a, **k: 'm-x')
-        ui.catalog = lambda kind, binary: ([], None, 'timed out', 'test')
+        ui.catalog = lambda kind, binary, p=None: ([], None, 'timed out', 'test')
         ui.pick_model('codex', ui.ed.data()['profiles']['codex'], 'codex', 'codex')   # a typed model: kept as set
         self.assertEqual(ui.ed.data()['profiles']['codex']['args'], ['-c', 'model_reasoning_effort="ultra"'])
         self.assertEqual(C.effort_levels(models, 'a'), ['low', 'ultra'])
@@ -503,7 +523,7 @@ class LookTest(unittest.TestCase):
 
     def test_every_commented_example_is_a_valid_profile(self):
         names = re.findall(r'^# \[profiles\.([\w-]+)\]', BUILTIN, re.M)
-        self.assertEqual(names, ['astra', 'sol', 'opus', 'deepseek', 'remote-opus', 'my-cli'])
+        self.assertEqual(names, ['astra', 'sol', 'opus', 'hydrogen', 'deepseek', 'remote-opus', 'my-cli'])
         self.assertEqual(set(C.AGENTS.values()) - set(names), set())   # add profile starts from these examples
         for name in names:
             with self.subTest(name=name):

@@ -9,9 +9,10 @@ parsing the edited text and comparing it with the intended result; a layout the 
 spanning several lines, dotted keys, ...) is refused, to be edited by hand. Before saving, the whole config is
 validated; the previous file is kept as config.toml.bak and the new one is written atomically.
 
-The agents' model lists come from the agents themselves: `codex debug models`, `claude --help` (its aliases) and
-`pi --list-models`. Model and effort are written to existing fields: codex / claude use model and args
-(-c model_reasoning_effort=... / --effort), pi's --model and --thinking go into its command and resume templates.
+The agents' model lists come from the agents themselves: `codex debug models`, `claude --help` (its aliases),
+`agy models` and `pi --list-models`. Model and effort are written to existing fields: codex / claude / agy use model
+and args (-c model_reasoning_effort=... / --effort), pi's --model and --thinking go into its command and resume
+templates.
 """
 import codecs
 import contextlib
@@ -37,7 +38,8 @@ KEYLINE = re.compile(r'^(\s*)([A-Za-z0-9_-]+)(\s*=\s*)(.*)$')
 TABLE = re.compile(r'^\s*\[')
 COMMENT = re.compile(r'^(\s*)#\s?')
 # agent -> the example profile in the default config it starts from
-AGENTS = {'codex': 'astra', 'claude': 'opus', 'pi': 'deepseek', 'other': 'my-cli'}
+AGENTS = {'codex': 'astra', 'claude': 'opus', 'agy': 'hydrogen', 'pi': 'deepseek', 'other': 'my-cli'}
+NATIVE = ('codex', 'claude', 'agy')   # agents with their own executor (model and args fields)
 CANNOT = 'this part of the file has a layout the editor cannot change safely; edit the file by hand'
 
 
@@ -306,8 +308,8 @@ def example_block(text, name):
 # --------------------------------------------------------------------------- agents: kind, models, efforts
 
 def kind_of(p):
-    """codex / claude / pi / other."""
-    if p.get('executor') in ('codex', 'claude'):
+    """codex / claude / agy / pi / other."""
+    if p.get('executor') in NATIVE:
         return p['executor']
     return 'pi' if _pi_word(p.get('command') or '') else 'other'
 
@@ -342,15 +344,15 @@ def _pi_word(t):
 
 
 def binary_of(p, kind):
-    if kind in ('codex', 'claude'):
+    if kind in NATIVE:
         return os.path.expanduser(p.get('command') or kind)
     t = p.get('command') or ''
     w = _pi_word(t) if kind == 'pi' else None
     return t[w[0]:w[1]] if w else None
 
 
-def run_cmd(cmd, timeout):
-    """(stdout, None) or (None, reason)."""
+def run_cmd(cmd, timeout, stderr=False):
+    """(stdout, None) or (None, reason); stderr=True: stdout and stderr together."""
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
                            errors='replace')
@@ -363,7 +365,7 @@ def run_cmd(cmd, timeout):
     if r.returncode != 0:
         lines = (r.stderr or r.stdout).strip().splitlines()
         return None, '%s exited with %d%s' % (' '.join(cmd), r.returncode, ': ' + lines[-1] if lines else '')
-    return r.stdout, None
+    return (r.stdout + r.stderr if stderr else r.stdout), None
 
 
 def version_of(binary):
@@ -431,6 +433,28 @@ def claude_catalog(binary):
     paren = re.search(r'\(([^)]*)\)', _help_option(out, '--effort'))
     efforts = [e.strip() for e in paren.group(1).split(',') if e.strip()] if paren else []
     return [Model(a, 'alias for the latest %s model' % a) for a in dict.fromkeys(aliases)], efforts, None
+
+
+def agy_catalog(binary, args=()):
+    """agy models lists `id<TAB>label` lines (it needs agy's sign-in: args may say where it is, with --gemini_dir);
+    the effort levels are those --help gives for --effort."""
+    dirs = []
+    for i, a in enumerate(args):
+        if a in ('--gemini_dir', '--gemini-dir') and i + 1 < len(args):
+            dirs += [a, args[i + 1]]
+        elif a.split('=', 1)[0] in ('--gemini_dir', '--gemini-dir') and '=' in a:
+            dirs.append(a)
+    help_out, _ = run_cmd([binary, '--help'], 20, stderr=True)   # agy prints its usage to stderr
+    paren = re.search(r'\(([^)]*)\)', _help_option(help_out or '', '--effort'))
+    efforts = [e.strip() for e in re.split(r'[|,]', paren.group(1)) if e.strip()] if paren else []
+    out, err = run_cmd([binary, *dirs, 'models'], 60)
+    if err:
+        return [], efforts, err
+    models = [Model(*ln.split('\t', 1)) if '\t' in ln else Model(ln.strip())
+              for ln in out.splitlines() if ln.strip() and not ln.startswith('Fetching')]
+    if not models:
+        return [], efforts, 'no models listed by %s models' % binary
+    return models, efforts, None
 
 
 def pi_catalog(binary):
@@ -599,7 +623,7 @@ def model_of(p, kind):
 def effort_of(p, kind):
     if kind == 'codex':
         return codex_effort(str_args(p) or [])
-    if kind == 'claude':
+    if kind in ('claude', 'agy'):
         return flag_value(str_args(p) or [], '--effort')
     return template_value(p.get('command'), '--thinking') if kind == 'pi' else None
 
@@ -1037,9 +1061,10 @@ class UI:
             self.cache[binary] = version_of(binary)
         return self.cache[binary]
 
-    def catalog(self, kind, binary):
+    def catalog(self, kind, binary, p=None):
         """(models, efforts or None (per model), error, source)."""
-        key = ('catalog', kind, binary)
+        args = tuple(str_args(p or {}) or ()) if kind == 'agy' else ()   # agy: where it is signed in
+        key = ('catalog', kind, binary, args)
         if key not in self.cache:
             self.flash('Asking %s for its models...' % binary)
             if kind == 'codex':
@@ -1048,6 +1073,9 @@ class UI:
             elif kind == 'claude':
                 models, efforts, err = claude_catalog(binary)
                 self.cache[key] = (models, efforts, err, 'the aliases in %s --help' % binary)
+            elif kind == 'agy':
+                models, efforts, err = agy_catalog(binary, args)
+                self.cache[key] = (models, efforts, err, '%s models' % binary)
             else:
                 models, efforts, err = pi_catalog(binary)
                 self.cache[key] = (models, efforts, err, '%s --list-models' % binary)
@@ -1147,7 +1175,7 @@ class UI:
                 items += [('model', model_of(p, kind) or '(%s\'s own default)' % kind, 'model'),
                           ('effort', effort_of(p, kind) or '(default)', 'effort')]
             items.append(('note', str(p.get('note', '')), 'note'))
-            if p.get('executor') in ('codex', 'claude'):
+            if p.get('executor') in NATIVE:
                 items += [('args', toml_value(p.get('args', [])), 'args'),
                           ('binary', p.get('command') or '(%s on PATH)' % kind, 'binary')]
             else:
@@ -1231,7 +1259,7 @@ class UI:
             self.msg = 'note: conversations started with the old command can no longer be resumed'
 
     def pick_model(self, name, p, kind, binary):
-        models, _, err, source = self.catalog(kind, binary)
+        models, _, err, source = self.catalog(kind, binary, p)
         current = model_of(p, kind)
         hidden, custom = False, False
         while True:
@@ -1294,7 +1322,7 @@ class UI:
         self.set(name, 'model', value)
 
     def pick_effort(self, name, p, kind, binary):
-        models, efforts, err, source = self.catalog(kind, binary)
+        models, efforts, err, source = self.catalog(kind, binary, p)
         default = None
         if efforts is None:   # codex: the levels of the chosen model, else every level any model offers
             m = next((m for m in models if m.value == model_of(p, kind)), None)
@@ -1312,11 +1340,11 @@ class UI:
         if k != 'enter':
             return
         level = efforts[i - 1] if i else None
-        if kind in ('codex', 'claude') and str_args(p) is None:
+        if kind in NATIVE and str_args(p) is None:
             self.msg = 'args must be an array of strings before an effort can be set'
         elif kind == 'codex':
             self.set(name, 'args', codex_with_effort(str_args(p), level))
-        elif kind == 'claude':
+        elif kind in ('claude', 'agy'):
             self.set(name, 'args', with_flag(str_args(p), '--effort', level))
         else:
             self.do('profiles.%s command: --thinking %s' % (name, level or '(removed)'), self.set_templates, name, p, '--thinking', level)
@@ -1324,7 +1352,7 @@ class UI:
     def add_profile(self, names):
         rows = []
         self.flash('Looking for installed agents...')
-        for agent in ('codex', 'claude', 'pi'):
+        for agent in ('codex', 'claude', 'agy', 'pi'):
             ok, ver = self.version(agent)
             rows.append((agent, ver if ok else 'not found here (%s)' % ver, True))
         rows.append(('other', 'a bash command template (any CLI, ssh, your own script)', True))
@@ -1345,7 +1373,7 @@ class UI:
             body, replace = here[2], ((here[0], here[1]) if name == example else None)
         else:
             src = example_block(self.default_text, example)
-            body, replace = (src[2] if src else ['executor = "%s"\n' % (agent if agent in ('codex', 'claude') else 'command')]), None
+            body, replace = (src[2] if src else ['executor = "%s"\n' % (agent if agent in NATIVE else 'command')]), None
         if self.do('added profile %s' % name, self.ed.add_profile, name, body, replace):
             self.msg = 'add it to selectable to let the AI pick it'
             self.profile(name)
