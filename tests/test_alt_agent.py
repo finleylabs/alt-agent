@@ -2193,6 +2193,12 @@ class AgyAdapterTest(unittest.TestCase):
         self.assertEqual(self.mod.mode_note('plan', 'Extra.'), 'Permission mode for this round: plan (%s). Extra.'
                          % self.mod.MODES['plan'])
 
+    def test_probes_have_no_terminal(self):
+        # agy queries the terminal through /dev/tty even with its output captured; the answers would land in the
+        # caller's input, so probes run in a session of their own, where /dev/tty cannot be opened
+        rc, out, _ = self.mod.run_capture(['sh', '-c', '(: < /dev/tty) 2>/dev/null && echo tty || echo none'])
+        self.assertEqual((rc, out.strip()), (0, 'none'))
+
     def test_validate(self):
         A = self.mod.AgyAdapter
         with tempfile.TemporaryDirectory() as t:

@@ -342,10 +342,12 @@ def parse_size(v, what):
 
 
 def run_capture(cmd, timeout=20, cwd=None):
-    """Run a command and return (exit code, stdout, stderr); the exit code is None if it could not run."""
+    """Run a command and return (exit code, stdout, stderr); the exit code is None if it could not run. It runs in a
+    session of its own, without the caller's terminal: some executors (agy) query the terminal through /dev/tty
+    even then, and the terminal's answers would land in the caller's input."""
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd,
-                           env=helper_env(), stdin=subprocess.DEVNULL)
+                           env=helper_env(), stdin=subprocess.DEVNULL, start_new_session=True)
     except (OSError, subprocess.SubprocessError) as e:
         return None, '', str(e)
     return r.returncode, r.stdout or '', r.stderr or ''

@@ -352,10 +352,12 @@ def binary_of(p, kind):
 
 
 def run_cmd(cmd, timeout, stderr=False):
-    """(stdout, None) or (None, reason); stderr=True: stdout and stderr together."""
+    """(stdout, None) or (None, reason); stderr=True: stdout and stderr together. The command runs without the
+    editor's terminal (a session of its own): agy queries the terminal through /dev/tty, whose answers would land
+    in the editor's input."""
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                           errors='replace')
+                           errors='replace', start_new_session=True)
     except FileNotFoundError:
         return None, '%s not found' % cmd[0]
     except subprocess.TimeoutExpired:

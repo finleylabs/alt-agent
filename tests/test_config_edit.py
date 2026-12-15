@@ -231,6 +231,10 @@ esac
         self.assertEqual([(m.value, m.label) for m in models], [('prov-a/m-one', 'context 1M'), ('prov-b/m-two', 'context 2M')])
         self.assertEqual(efforts, ['off', 'low', 'high'])
 
+    def test_agents_run_without_the_terminal(self):
+        out, err = C.run_cmd(['sh', '-c', '(: < /dev/tty) 2>/dev/null && echo tty || echo none'], 10)
+        self.assertEqual((out.strip(), err), ('none', None))
+
     def test_version_and_missing_agent(self):
         self.assertEqual(C.version_of(self.fake('x', 'echo; echo "x 1.2"\n')), (True, 'x 1.2'))
         ok, why = C.version_of(str(self.tmp / 'missing'))
