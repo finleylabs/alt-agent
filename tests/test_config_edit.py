@@ -189,6 +189,12 @@ printf 'Fetching available models...\\ngem-a-high\\tGem A (High)\\ngem-b \\t Gem
         self.assertEqual(C.agy_dir_args(['--effort', 'high', '--gemini_dir=/a', '-gemini-dir', '/g']), ['-gemini-dir', '/g'])
         self.assertEqual(C.agy_dir_args(['--gemini_dir', '/a', '--gemini_dir=/b']), ['--gemini_dir=/b'])
         self.assertEqual(C.agy_dir_args(['--effort', 'high']), [])
+        # agy takes -effort and -model with one dash too, and keeps the last; an edit removes every spelling
+        args = ['-effort', 'low', '--effort=high', '-model', 'gem-a']
+        self.assertEqual(C.flag_value(args, '--effort', 'agy'), 'high')
+        self.assertEqual(C.with_flag(args, '--effort', 'max', 'agy'), ['-model', 'gem-a', '--effort', 'max'])
+        self.assertEqual(C.args_model(args, 'agy'), ('-model gem-a', 'gem-a'))
+        self.assertEqual(C.flag_value(['-effort', 'low'], '--effort', 'claude'), None)   # claude: two dashes only
         p = {'executor': 'agy', 'model': 'gem-b', 'args': ['--effort', 'low']}
         self.assertEqual((C.kind_of(p), C.binary_of(p, 'agy'), C.model_of(p, 'agy'), C.effort_of(p, 'agy')),
                          ('agy', 'agy', 'gem-b', 'low'))

@@ -520,22 +520,31 @@ def codex_with_effort(args, level):
     return out + (['-c', 'model_reasoning_effort="%s"' % level] if level else [])
 
 
-def flag_value(args, flag):
+def spellings(flag, kind):
+    """How a --flag may be written: agy (Go flags) also takes it with one dash."""
+    return (flag, flag[1:]) if kind == 'agy' else (flag,)
+
+
+def flag_value(args, flag, kind=None):
+    """The value the flag has in args: the last one given, as the agents keep the last."""
+    value = None
     for i, a in enumerate(args):
-        if a == flag and i + 1 < len(args):
-            return args[i + 1]
-        if a.startswith(flag + '='):
-            return a[len(flag) + 1:]
-    return None
+        for f in spellings(flag, kind):
+            if a == f and i + 1 < len(args):
+                value = args[i + 1]
+            elif a.startswith(f + '='):
+                value = a[len(f) + 1:]
+    return value
 
 
-def with_flag(args, flag, value):
+def with_flag(args, flag, value, kind=None):
+    names = spellings(flag, kind)
     out, i = [], 0
     while i < len(args):
-        if args[i] == flag:
+        if args[i] in names:
             i += 2
             continue
-        if not args[i].startswith(flag + '='):
+        if not any(args[i].startswith(f + '=') for f in names):
             out.append(args[i])
         i += 1
     return out + ([flag, value] if value else [])
@@ -605,16 +614,17 @@ def template_with(t, flag, value):
 
 def args_model(args, kind):
     """(the argument as written, the model) when args set the model natively, else None."""
-    flags = ('--model', '-m') if kind == 'codex' else ('--model',)
+    flags = ('--model', '-m') if kind == 'codex' else spellings('--model', kind)
+    found = None   # the last one given, as the agents keep the last
     for i, a in enumerate(args or []):
         for f in flags:
             if a == f and i + 1 < len(args):
-                return '%s %s' % (f, args[i + 1]), args[i + 1]
-            if a.startswith(f + '='):
-                return a, a[len(f) + 1:]
-        if kind == 'codex' and a.startswith('-m') and len(a) > 2:
-            return a, a[2:]
-    return None
+                found = '%s %s' % (f, args[i + 1]), args[i + 1]
+            elif a.startswith(f + '='):
+                found = a, a[len(f) + 1:]
+        if kind == 'codex' and a.startswith('-m') and len(a) > 2 and not a.startswith('-m='):
+            found = a, a[2:]
+    return found
 
 
 def str_args(p):
@@ -634,7 +644,7 @@ def effort_of(p, kind):
     if kind == 'codex':
         return codex_effort(str_args(p) or [])
     if kind in ('claude', 'agy'):
-        return flag_value(str_args(p) or [], '--effort')
+        return flag_value(str_args(p) or [], '--effort', kind)
     return template_value(p.get('command'), '--thinking') if kind == 'pi' else None
 
 
@@ -1355,7 +1365,7 @@ class UI:
         elif kind == 'codex':
             self.set(name, 'args', codex_with_effort(str_args(p), level))
         elif kind in ('claude', 'agy'):
-            self.set(name, 'args', with_flag(str_args(p), '--effort', level))
+            self.set(name, 'args', with_flag(str_args(p), '--effort', level, kind))
         else:
             self.do('profiles.%s command: --thinking %s' % (name, level or '(removed)'), self.set_templates, name, p, '--thinking', level)
 
