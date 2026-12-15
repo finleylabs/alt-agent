@@ -376,8 +376,8 @@ def version_of(binary):
 
 
 def effort_levels(models, value):
-    """The effort levels open to a codex model: its own when the catalog lists it; when the model is not set (codex's
-    own configuration chooses it) or unknown, only the levels every catalog model offers."""
+    """The effort levels open to a codex or agy model: its own when the catalog lists it; when the model is not set
+    (the agent's own configuration chooses it) or unknown, only the levels every catalog model offers."""
     m = next((m for m in models if m.value == value), None)
     if m:
         return m.efforts
@@ -450,21 +450,43 @@ def agy_dir_args(args):
     return out
 
 
+AGY_LEVELS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+
+
+def agy_effort_suffix(model):
+    """The effort a model id names itself (gemini-4-neon-high: high), else None. agy refuses such an id with
+    --effort: the effort goes either in the id or in --effort, with the base id."""
+    m = re.search(r'-(%s)$' % '|'.join(AGY_LEVELS), model or '')
+    return m.group(1) if m else None
+
+
 def agy_catalog(binary, args=()):
-    """agy models lists `id<TAB>label` lines (it needs agy's sign-in: args may say where it is, with --gemini_dir);
-    the effort levels are those --help gives for --effort."""
-    dirs = agy_dir_args(list(args))
-    help_out, _ = run_cmd([binary, '--help'], 20, stderr=True)   # agy prints its usage to stderr
-    paren = re.search(r'\(([^)]*)\)', _help_option(help_out or '', '--effort'))
-    efforts = [e.strip() for e in re.split(r'[|,]', paren.group(1)) if e.strip()] if paren else []
-    out, err = run_cmd([binary, *dirs, 'models'], 60)
+    """agy models lists `id<TAB>label` lines, one per model and effort (gemini-4-neon-high, Gemini 4 Neon (High)); it
+    needs agy's sign-in, which args may locate with --gemini_dir. They are grouped into the base model with its
+    efforts (gemini-4-neon: low ... xhigh), the way --model and --effort take them; ids without an effort stay as
+    they are. Efforts are per model (None for the catalog as a whole), as for codex."""
+    out, err = run_cmd([binary, *agy_dir_args(list(args)), 'models'], 60)
     if err:
-        return [], efforts, err
-    models = [Model(*[x.strip() for x in ln.split('\t', 1)]) for ln in out.splitlines()
-              if ln.strip() and not ln.startswith('Fetching')]
+        return [], None, err
+    models, by_base = [], {}
+    for ln in out.splitlines():
+        if not ln.strip() or ln.startswith('Fetching'):
+            continue
+        value, label = ([x.strip() for x in ln.split('\t', 1)] + [''])[:2]
+        level = agy_effort_suffix(value)
+        if level and label.lower().endswith('(%s)' % level):
+            base = value[:-len(level) - 1]
+            if base not in by_base:
+                by_base[base] = Model(base, label[:-len(level) - 2].strip())
+                models.append(by_base[base])
+            by_base[base].efforts.append(level)
+        else:
+            models.append(Model(value, label))
+    for m in by_base.values():
+        m.efforts.sort(key=AGY_LEVELS.index)
     if not models:
-        return [], efforts, 'no models listed by %s models' % binary
-    return models, efforts, None
+        return [], None, 'no models listed by %s models' % binary
+    return models, None, None
 
 
 def pi_catalog(binary):
@@ -1322,9 +1344,10 @@ class UI:
         if native:
             self.msg = 'args already sets the model (%s); remove it from args first' % native[0]
             return
-        effort = codex_effort(args or []) if kind == 'codex' else None
-        allowed = effort_levels(models, value) if kind == 'codex' else []
-        if effort and (allowed or not value) and effort not in allowed:
+        effort = codex_effort(args or []) if kind == 'codex' else flag_value(args or [], '--effort', kind) if kind == 'agy' else None
+        allowed = effort_levels(models, value) if kind in ('codex', 'agy') else []
+        # agy refuses --effort with a model that takes none or names its own (typed in): cleared then too
+        if effort and (allowed or not value or kind == 'agy') and effort not in allowed:
             # the override would be rejected with this model (or, with no model and no catalog, cannot be checked):
             # clear it in the same edit, and say so
             def both():
@@ -1333,18 +1356,21 @@ class UI:
                     staged.set(name, 'model', value)
                 else:
                     staged.unset(name, 'model')
-                staged.set(name, 'args', codex_with_effort(args, None))
+                staged.set(name, 'args', codex_with_effort(args, None) if kind == 'codex' else with_flag(args, '--effort', None, kind))
                 self.ed.lines = staged.lines
             if self.do('profiles.%s.model = %s, effort %s cleared' % (name, toml_value(value) if value else '(unset)', effort), both):
                 self.msg = 'effort %s is not offered by %s, so it was cleared; pick another under effort' % (
-                    effort, value or 'every model codex may choose')
+                    effort, value or 'every model %s may choose' % kind)
             return
         self.set(name, 'model', value)
 
     def pick_effort(self, name, p, kind, binary):
+        if kind == 'agy' and agy_effort_suffix(model_of(p, kind)):
+            self.msg = ('the model %s names its own effort; pick its base model to set one' % model_of(p, kind))
+            return
         models, efforts, err, source = self.catalog(kind, binary, p)
         default = None
-        if efforts is None:   # codex: the levels of the chosen model, else every level any model offers
+        if efforts is None:   # codex, agy: the levels of the chosen model, else every level any model offers
             m = next((m for m in models if m.value == model_of(p, kind)), None)
             efforts, default = effort_levels(models, model_of(p, kind)), m.default_effort if m else None
             if not m:

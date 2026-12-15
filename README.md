@@ -132,6 +132,7 @@ alt-agent sets every agy round's mode with session-only settings (`--settings`, 
   ```
 
   then load it with `sudo apparmor_parser -r /etc/apparmor.d/agy`. `alt-agent doctor` reports whether the sandbox is available and whether agy is signed in.
+- agy's model ids name their effort (`gemini-4-neon-high`), or take it from `--effort` with the base id (`model = "gemini-4-neon"`, `args = ["--effort", "high"]`), not both; `alt-agent config edit` lists the base models with their efforts.
 - If agy is signed in under another home directory than the one alt-agent runs with, add `"--gemini_dir", "<that home>/.gemini"` to the profile's `args`. A `--settings` file in `args` must be given by absolute path. Arguments that set what alt-agent sets for each round, or widen the workspace (`--mode`, `--conversation`, `--add-dir`, `--project`, ...), are refused.
 
 ### Agents that sandbox shell commands

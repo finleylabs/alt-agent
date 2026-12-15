@@ -2214,9 +2214,16 @@ class AgyAdapterTest(unittest.TestCase):
                               (['--mode', 'plan', '--dangerously-skip-permissions'],
                                '--dangerously-skip-permissions, --mode are set by the adapter'),
                               (['--add-dir', '/shared', '-project=p'], '--add-dir, --project are set by the adapter'),
-                              (['--effort', 'high', '--'], 'a bare -- would make')):
+                              (['--effort', 'high', '--'], 'a bare -- would make'),
+                              (['-model=gemini-4-neon-xhigh', '-effort', 'low'], 'model gemini-4-neon-xhigh already names its '
+                                                                                 'effort, which agy refuses together with --effort')):
                 self.assertIn(why, A.validate({'args': args}) or '', args)
             self.assertIsNone(A.validate({'args': ['--gemini_dir', '/x', '--effort', 'high', '--sandbox']}))
+            self.assertIn('use the base model gemini-4-neon with --effort',
+                          A.validate({'model': 'gemini-4-neon-high', 'args': ['--effort', 'low']}))
+            for ok in ({'model': 'gemini-4-neon', 'args': ['--effort', 'low']}, {'model': 'gemini-4-neon-high', 'args': []},
+                       {'model': 'gemini-pro-orchestrator-neon', 'args': ['--effort', 'low']}):
+                self.assertIsNone(A.validate(ok), ok)
             for args, want in ((['--effort', 'high', '--gemini_dir', '/x', '--gemini-dir=/y'], ['--gemini-dir=/y']),
                                (['--gemini_dir=/a', '--gemini-dir=/b'], ['--gemini-dir=/b']),
                                (['--gemini_dir=/a', '--gemini_dir', '/b'], ['--gemini_dir', '/b']),

@@ -1351,6 +1351,7 @@ class AgyAdapter:
     DIR_FLAGS = ('gemini_dir', 'gemini-dir')   # where agy keeps its sign-in and data (probes pass them on)
     NEED = ('--input-format', '--output-format', '--conversation', '--settings', '--mode', '--dangerously-skip-permissions')
     AUTO_FALLBACK = re.compile(r'^warning: --mode auto is not available: (.*?);? continuing in the default mode', re.M)
+    EFFORT_SUFFIX = re.compile(r'-(none|minimal|low|medium|high|xhigh|max)$')   # gemini-4-neon-high names its effort
 
     @staticmethod
     def flag_name(arg):
@@ -1486,6 +1487,14 @@ class AgyAdapter:
             return ('args: %s %s set by the adapter for each round (output, session, permission and workspace '
                     'options); remove %s' % (', '.join(owned), 'is' if len(owned) == 1 else 'are',
                                              'it' if len(owned) == 1 else 'them'))
+        names = [cls.flag_name(a) for a in rest]
+        model = prof.get('model')
+        for i, n in enumerate(names):   # a model in args comes after the model field, so it wins
+            if n == 'model' and ('=' in rest[i] or i + 1 < len(rest)):
+                model = rest[i].split('=', 1)[1] if '=' in rest[i] else rest[i + 1]
+        if 'effort' in names and model and cls.EFFORT_SUFFIX.search(model):
+            return ('model %s already names its effort, which agy refuses together with --effort: use the base model %s '
+                    'with --effort, or drop --effort' % (model, cls.EFFORT_SUFFIX.sub('', model)))
         try:
             cls.load_settings(value)
         except ValueError as e:

@@ -132,6 +132,7 @@ alt-agent 每一轮都用仅对本次会话生效的设置（`--settings`，不�
   ```
 
   再执行 `sudo apparmor_parser -r /etc/apparmor.d/agy` 载入。`alt-agent doctor` 会报告沙箱是否可用以及 agy 是否已登录。
+- agy 的模型 id 要么自带档位（`gemini-4-neon-high`），要么用基础 id 配合 `--effort`（`model = "gemini-4-neon"`、`args = ["--effort", "high"]`），二者不能同时使用；`alt-agent config edit` 会按基础模型列出各自支持的档位。
 - 如果 agy 登录在与 alt-agent 运行时不同的 home 目录下，请在 profile 的 `args` 中加入 `"--gemini_dir", "<那个 home>/.gemini"`。`args` 中的 `--settings` 文件须使用绝对路径。设置 alt-agent 每轮所设内容或扩大工作区的参数（`--mode`、`--conversation`、`--add-dir`、`--project` 等）会被拒绝。
 
 ### 在沙箱中执行命令的主 Agent

@@ -170,21 +170,22 @@ class AgentsTest(unittest.TestCase):
         self.assertEqual(efforts, ['low', 'medium', 'high'])
 
     def test_agy_catalog(self):
-        script = '''if [ "$1" = "--help" ]; then
-  printf 'Usage of agy:\\n  --effort      Reasoning effort for the current CLI session (none|low|high)\\n  --model    Model\\n' >&2
-  exit 0
-fi
-[ "$1 $2" = "--gemini_dir /g" ] || { echo "Error: Please sign in to view available models." >&2; exit 1; }
-printf 'Fetching available models...\\ngem-a-high\\tGem A (High)\\ngem-b \\t Gem B \\n'
+        # one line per model and effort, grouped into the base model with its efforts (as --model and --effort
+        # take them); ids without an effort, or whose label does not name it, stay as they are
+        script = '''[ "$1 $2" = "--gemini_dir /g" ] || { echo "Error: Please sign in to view available models." >&2; exit 1; }
+printf 'Fetching available models...\\ngem-a-high\\tGem A (High)\\ngem-b \\t Gem B \\ngem-a-low\\tGem A (Low)\\n'
+printf 'orch-neon\\tOrchestrator (Neon)\\nodd-max\\tOdd model\\n'
 '''
         b = self.fake('agy', script)
         models, efforts, err = C.agy_catalog(b, ['--effort', 'high', '--gemini_dir', '/g'])
-        self.assertIsNone(err)
-        self.assertEqual([(m.value, m.label) for m in models], [('gem-a-high', 'Gem A (High)'), ('gem-b', 'Gem B')])
-        self.assertEqual(efforts, ['none', 'low', 'high'])
+        self.assertEqual((efforts, err), (None, None))   # efforts per model
+        self.assertEqual([(m.value, m.label, m.efforts) for m in models],
+                         [('gem-a', 'Gem A', ['low', 'high']), ('gem-b', 'Gem B', []),
+                          ('orch-neon', 'Orchestrator (Neon)', []), ('odd-max', 'Odd model', [])])
         models, efforts, err = C.agy_catalog(b)   # where it is signed in matters: without --gemini_dir it is not
-        self.assertEqual((models, efforts), ([], ['none', 'low', 'high']))
+        self.assertEqual((models, efforts), ([], None))
         self.assertIn('Please sign in', err)
+        self.assertEqual((C.agy_effort_suffix('gemini-4-neon-xhigh'), C.agy_effort_suffix('orch-neon')), ('xhigh', None))
         # where agy is signed in: the last --gemini_dir (one dash or two), whatever else args holds
         self.assertEqual(C.agy_dir_args(['--effort', 'high', '--gemini_dir=/a', '-gemini-dir', '/g']), ['-gemini-dir', '/g'])
         self.assertEqual(C.agy_dir_args(['--gemini_dir', '/a', '--gemini_dir=/b']), ['--gemini_dir=/b'])
@@ -198,6 +199,26 @@ printf 'Fetching available models...\\ngem-a-high\\tGem A (High)\\ngem-b \\t Gem
         p = {'executor': 'agy', 'model': 'gem-b', 'args': ['--effort', 'low']}
         self.assertEqual((C.kind_of(p), C.binary_of(p, 'agy'), C.model_of(p, 'agy'), C.effort_of(p, 'agy')),
                          ('agy', 'agy', 'gem-b', 'low'))
+
+    def test_agy_effort_follows_the_model(self):
+        text = DEFAULT + '\n[profiles.gem]\nexecutor = "agy"\nmodel    = "gem-a"\nargs     = ["--effort", "high"]\n'
+        models = [C.Model('gem-a', efforts=['low', 'high']), C.Model('gem-b', efforts=['low']), C.Model('orch')]
+        for index in (2, 3):   # gem-b, orch: high is not one of their efforts, so it goes with the switch
+            ui = make_ui(text)
+            ui.catalog = lambda kind, binary, p=None: (models, None, None, 'test')
+            ui.choose = lambda *a, **k: ('enter', index)
+            ui.pick_model('gem', ui.ed.data()['profiles']['gem'], 'agy', 'agy')
+            self.assertEqual(ui.ed.data()['profiles']['gem']['args'], [])
+            self.assertIn('effort high is not offered by', ui.msg)
+        ui = make_ui(text)
+        offered = []
+        ui.catalog = lambda kind, binary, p=None: (models, None, None, 'test')
+        ui.choose = lambda title, rows, *a, **k: (offered.extend(r[0] for r in rows), ('back', 0))[1]
+        ui.pick_effort('gem', ui.ed.data()['profiles']['gem'], 'agy', 'agy')
+        self.assertEqual(offered, ['(unset)', 'low', 'high *'])   # the model's own levels
+        ui = make_ui(text.replace('"gem-a"', '"gem-a-high"').replace('["--effort", "high"]', '[]'))
+        ui.pick_effort('gem', ui.ed.data()['profiles']['gem'], 'agy', 'agy')   # the id names its effort already
+        self.assertIn('the model gem-a-high names its own effort; pick its base model', ui.msg)
 
     def test_pi_catalog(self):
         script = '''case "$1" in
