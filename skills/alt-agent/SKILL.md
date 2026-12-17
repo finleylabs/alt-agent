@@ -48,7 +48,11 @@ alt-agent cancel <id|label|last>                          # stop a running task 
     - without paths: uncommitted changes against `HEAD` (staged, unstaged, and untracked; or all files if no commits yet);
     - with `--base <ref>`: all changes since the merge base of `HEAD` and `<ref>`, including uncommitted and untracked files (paths given alongside `--base` must lie in the repository and limit the scope).
 
-  Git reviews send the repository path, scope, and (with `--base`) merge-base commit without inlining diffs. In all `review` modes, the peer reads the live files on disk at execution time (no snapshot); peers without access to that filesystem (e.g. a remote peer without a shared mount) cannot read local paths. External URLs (e.g. PRs/MRs) can be passed in text, subject to the peer's network access and credentials.
+  Git reviews send the repository path, scope, and (with `--base`) merge-base commit without inlining diffs. In all `review` modes, the peer reads the live files on disk at execution time (no snapshot). External URLs (e.g. PRs/MRs) can be passed in text, subject to the peer's network access and credentials.
+- **Peers that cannot access this filesystem** (a remote peer without a shared mount, or one without tools; the profile note says so) would get from `review` only paths they cannot open, so review with them through `ask`:
+  - attach only what is needed with `--context` (e.g. a diff without lockfiles or generated files, not whole source trees; one repository per conversation for large reviews): a peer without tools must work through all of it in one reply;
+  - include an overview of the whole scope (for code, `git diff --stat` and the files not attached), so it knows what it has not seen and can name what it needs in its reply for a later round;
+  - do not point it at local paths, even conditionally, and say how to treat what is missing (e.g. mark findings that depend on unseen code as unverified and continue).
 
 ## Execution, waiting, and exit codes
 
