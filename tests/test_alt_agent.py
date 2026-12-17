@@ -1378,10 +1378,11 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('ask', 'q1', '--profile', 'far', '--label', 'f')
         self.assertEqual(r.returncode, 0, r.stderr)
         prompt = r.stdout.split('---', 1)[1]
-        self.assertIn('You cannot access its files: paths it mentions, including those of attached files, refer to '
-                      'files you cannot open', prompt)
+        self.assertIn('You cannot access its files, including those whose paths are shown with attached material', prompt)
         self.assertNotIn('You run in its working directory', prompt)
-        self.assertNotIn('work only from', prompt)             # its own environment stays available, as the mode allows
+        # only the caller's files: its own environment (e.g. paths on its own machine) stays available, as the mode allows
+        self.assertNotIn('work only from', prompt)
+        self.assertNotIn('paths it mentions', prompt)
         self.assertIn("you cannot access the main session's files", prompt)   # with the mode
         self.assertEqual(self.meta(self.task_id(r.stdout))['files'], 'none')
         r = self.run_tool('ask', 'q2', '--resume', 'f')
