@@ -7,7 +7,7 @@ Let an agent collaborate with other agents.
 No new client, orchestration framework, or daemon required: ships as a self-contained skill and CLI that runs inside whichever agent you already use, calling any CLI as a peer agent.
 
 - **Consult, review, and follow up** — `ask` questions or `review` files, plans, and code changes with optional `--context` files, and continue via `--resume` using the peer's native session.
-- **Any CLI as a peer agent** — Codex, Claude Code, Antigravity CLI (`agy`), and pi are directly supported; any other local or remote CLI can be added via a custom command profile.
+- **Any CLI as a peer agent** — Codex, Claude Code, Antigravity CLI (`agy`), and pi are directly supported; any other local or remote CLI can be added via a custom command profile (mark one that cannot see local files with `files = "none"`).
 - **Permission per round** — read-only by default (`--mode plan`), or grant file edits and command execution per round (`edit`, `auto`, `danger`).
 - **Asynchronous execution** — the peer runs in a detached background process with bounded waits (60 s by default), returning a task id if still running so the main agent can keep working and collect the reply later with `alt-agent wait <id>`.
 
@@ -136,11 +136,12 @@ mkdir -p ~/.alt-agent && alt-agent config --default > ~/.alt-agent/config.toml  
 ```
 
 ```toml
-selectable = ["astra"]       # profiles the main agent may pick with --profile; every new conversation names one
-wait       = "60s"           # longest single wait; keep it below the main agent's shell timeout
-record     = "full"          # full | lean (lean drops the input, logs, and raw executor output of finished tasks)
-retention  = { days = 30, log_max = "1MB" }
-max_rounds = 5               # max rounds per conversation (first call + resumes)
+selectable   = ["astra"]     # profiles the main agent may pick with --profile; every new conversation names one
+wait         = "60s"         # longest single wait; keep it below the main agent's shell timeout
+record       = "full"        # full | lean (lean drops the input, logs, and raw executor output of finished tasks)
+retention    = { days = 30, log_max = "1MB" }
+max_rounds   = 5             # max rounds per conversation (first call + resumes)
+context_warn = "100KB"       # for profiles with files = "none": a note when one round's --context attachments exceed this
 
 [profiles.astra]             # the astra example, uncommented
 executor = "codex"

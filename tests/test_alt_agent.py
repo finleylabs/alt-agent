@@ -1359,6 +1359,114 @@ class AltAgentTest(unittest.TestCase):
         self.assertIn('only this one round', r.stdout)
         self.assertIn('cannot send you anything while you work', r.stdout)
 
+    # ------------------------------------------------------------------ helpers that cannot see local files
+
+    def files_none_config(self, **over):
+        """config() plus a selectable profile far with files = "none" (otherwise like fake)."""
+        far = ('\n[profiles.far]\nexecutor = "command"\ncommand  = "%(f)s --mode {mode} --session {session}"\n'
+               'resume   = "%(f)s --mode {mode} --resume {session}"\nmodes    = { plan = "plan" }\nfiles    = "none"\n'
+               'note     = "remote, no tools"\n' % {'f': FAKE_CMD})
+        return config(extra=far, **over).replace('selectable = ["fake", "fake-review"]',
+                                                  'selectable = ["fake", "fake-review", "far"]')
+
+    def test_files_none_prompt_and_status(self):
+        self.write_config(self.files_none_config())
+        r = self.run_tool('status')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('far  modes: plan; resume; cannot see local files  remote, no tools', r.stdout)
+        self.assertNotIn('fake  modes: plan, edit, auto, danger; resume; cannot see', r.stdout)
+        r = self.run_tool('ask', 'q1', '--profile', 'far', '--label', 'f')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt = r.stdout.split('---', 1)[1]
+        self.assertIn('You cannot access its files, including those whose paths are shown with attached material', prompt)
+        self.assertNotIn('You run in its working directory', prompt)
+        # only the caller's files: its own environment (e.g. paths on its own machine) stays available, as the mode allows
+        self.assertNotIn('work only from', prompt)
+        self.assertNotIn('paths it mentions', prompt)
+        self.assertIn("you cannot access the main session's files", prompt)   # with the mode
+        self.assertEqual(self.meta(self.task_id(r.stdout))['files'], 'none')
+        r = self.run_tool('ask', 'q2', '--resume', 'f')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt = r.stdout.split('---', 1)[1]
+        self.assertIn('round 2/3', prompt)
+        self.assertIn("you cannot access the main session's files", prompt)   # every round: the preamble is not repeated
+        r = self.run_tool('ask', 'local')                                       # other profiles are unchanged
+        prompt = r.stdout.split('---', 1)[1]
+        self.assertIn('You run in its working directory', prompt)
+        self.assertNotIn('cannot access', prompt)
+        self.assertNotIn('files', self.meta(self.task_id(r.stdout)))
+
+    def test_files_none_refuses_review(self):
+        self.write_config(self.files_none_config())
+        r = self.run_tool('review', '--goal', 'g', '.', '--profile', 'far')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('cannot see local files', r.stderr)
+        self.assertIn('alt-agent ask', r.stderr)
+        self.assertEqual(self.task_dirs(), [])
+        # a review conversation whose profile is later marked files = "none" cannot be resumed as a review
+        r = self.run_tool('review', '--goal', 'g', '.', '--label', 'rv')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        convs = list(self.home.glob('conversations/*.json'))
+        before = convs[0].read_text()
+        self.write_config(self.files_none_config().replace('note     = "fake executor"',
+                                                           'files    = "none"\nnote     = "fake executor"'))
+        r = self.run_tool('review', '--resume', 'rv', '.')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("profile 'fake' cannot see local files", r.stderr)
+        self.assertEqual(convs[0].read_text(), before)          # no round reserved
+        self.assertEqual(len(self.task_dirs()), 1)
+
+    def test_context_size_note(self):
+        small, big = self.tmp / 'small.md', self.tmp / 'big.md'
+        small.write_text('x' * 10)
+        big.write_text('y' * 3000)
+        self.write_config(self.files_none_config(context_warn='"2KB"'))
+        r = self.run_tool('ask', 'q', '--context', str(small), '--context', str(big))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('\nnote: --context attached 2 files (2.9KB) to this round\nrounds: 1/3', r.stdout)
+        self.assertNotIn('context_warn', r.stdout)                # a helper that can see local files: size only
+        r = self.run_tool('ask', 'q', '--context', str(small), '--profile', 'far')
+        self.assertIn('\nnote: --context attached 1 file (10B) to this round\n', r.stdout)
+        self.assertNotIn('context_warn', r.stdout)                # below the threshold
+        r = self.run_tool('ask', 'q', '--context', str(big), '--profile', 'far', '--label', 'big')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('note: --context attached 1 file (2.9KB) to this round, more than context_warn (2.0KB) for a '
+                      'helper that cannot see local files', r.stdout)
+        tid = self.task_id(r.stdout)
+        self.assertEqual(self.meta(tid)['context'], {'files': 1, 'bytes': 3000})
+        r = self.run_tool('status', tid)
+        self.assertIn('note: --context attached 1 file (2.9KB) to this round, more than context_warn', r.stdout)
+        r = self.run_tool('ask', 'q2', '--resume', 'big')          # nothing attached this round: no note
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('note: --context attached', r.stdout)
+        self.assertNotIn('context', self.meta(self.task_id(r.stdout)))
+        r = self.run_tool('ask', 'q', 'FAKE_SLEEP=3', '--context', str(small), '--wait', '0')   # also while running
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn('note: --context attached 1 file (10B) to this round', r.stdout)
+        self.run_tool('wait', self.task_id(r.stdout))
+        r = self.run_tool('ask', 'FAKE_FAIL', '--context', str(small))                       # and after a failure
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('\nnote: --context attached 1 file (10B) to this round\n', r.stdout)
+        tdir = self.home / 'tasks' / self.task_id(r.stdout)
+        meta = json.loads((tdir / 'meta.json').read_text())
+        meta['context'] = {'files': 'two', 'bytes': 'x'}       # a damaged record is skipped, not a crash
+        (tdir / 'meta.json').write_text(json.dumps(meta))
+        r = self.run_tool('status', meta['id'])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('--context attached', r.stdout)
+
+    def test_files_and_context_warn_config_checks(self):
+        self.write_config(config().replace('note     = "fake executor"', 'files    = "remote"\nnote     = "fake executor"'))
+        r = self.run_tool('status')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('profiles.fake.files must be "local"', r.stderr)
+        self.write_config(config(context_warn='"lots"'))
+        r = self.run_tool('status')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('context_warn is not a valid size', r.stderr)
+        self.write_config(config().replace('note     = "fake executor"', 'files    = "local"\nnote     = "fake executor"'))
+        self.assertEqual(self.run_tool('status').returncode, 0)
+
     def test_submitter_killed_after_reserve(self):
         self.run_tool('ask', 'base', '--label', 'k')
         r = self.run_tool('ask', 'lost', '--resume', 'k', env={'ALT_AGENT_FAULT': 'after-reserve'})

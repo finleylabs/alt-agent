@@ -1135,6 +1135,7 @@ class UI:
             ret = d.get('retention', {}) if isinstance(d.get('retention'), dict) else {}
             top = [('selectable', ', '.join(map(str, d.get('selectable', []))) or '(none)'),
                    ('wait', str(d.get('wait', '60s'))), ('max_rounds', str(d.get('max_rounds', 5))),
+                   ('context_warn', str(d.get('context_warn', '100KB'))),
                    ('record', str(d.get('record', 'full'))),
                    ('retention', '%s days, log %s' % (ret.get('days', 30), ret.get('log_max', '1MB')))]
             if 'default' in d:   # from an older version: there is no default any more, every call names a profile
@@ -1180,6 +1181,11 @@ class UI:
                     self.set(None, 'max_rounds', int(v))
                 else:
                     self.msg = 'max_rounds must be a whole number'
+        elif key == 'context_warn':
+            v = self.ask('context_warn: for profiles with files = "none", the --context size of one round above which '
+                         'alt-agent adds a note (e.g. 100KB, 1MB)', str(d.get('context_warn', '100KB')))
+            if v is not None and v.strip():
+                self.set(None, 'context_warn', v.strip())
         elif key == 'retention':
             self.edit_retention(d)
 
@@ -1219,6 +1225,7 @@ class UI:
                 items += [('model', model_of(p, kind) or '(%s\'s own default)' % kind, 'model'),
                           ('effort', effort_of(p, kind) or '(default)', 'effort')]
             items.append(('note', str(p.get('note', '')), 'note'))
+            items.append(('files', 'none (cannot see local files)' if p.get('files') == 'none' else 'local', 'files'))
             if p.get('executor') in NATIVE:
                 items += [('args', toml_value(p.get('args', [])), 'args'),
                           ('binary', p.get('command') or '(%s on PATH)' % kind, 'binary')]
@@ -1254,6 +1261,13 @@ class UI:
             v = self.ask('note: what the helper is good at, when to use it, its limits (shown to the AI)', str(p.get('note', '')))
             if v is not None:
                 self.set(name, 'note', v if v.strip() else None)
+        elif field == 'files':
+            opts = [('local', 'the helper can see the files of the main session (the default)'),
+                    ('none', 'it cannot (another machine without a shared mount, or no tools): alt-agent tells it so, '
+                             'refuses review for it and notes large --context attachments')]
+            k, i = self.choose('files', [(a, b, True) for a, b in opts], 1 if p.get('files') == 'none' else 0)
+            if k == 'enter':
+                self.set(name, 'files', None if i == 0 else 'none')
         elif field == 'binary':
             v = self.ask('binary: the executable to run (empty: %s on PATH)' % p['executor'], p.get('command') or '')
             if v is not None:

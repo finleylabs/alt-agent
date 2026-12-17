@@ -1,15 +1,19 @@
 # alt-agent config (maintained by humans; AI agents should not edit it)
-selectable = []              # profiles the AI may pick with --profile; uncomment a profile below and list it here
-wait       = "60s"           # longest single wait for ask / review / wait; keep it below the host's shell timeout; --wait overrides
-record     = "full"          # full | lean (lean drops the input, logs and output of finished tasks; meta.json and reply.md stay)
-retention  = { days = 30, log_max = "1MB" }
-max_rounds = 5               # max rounds per conversation (first call + resumes)
+selectable   = []            # profiles the AI may pick with --profile; uncomment a profile below and list it here
+wait         = "60s"         # longest single wait for ask / review / wait; keep it below the host's shell timeout; --wait overrides
+record       = "full"        # full | lean (lean drops the input, logs and output of finished tasks; meta.json and reply.md stay)
+retention    = { days = 30, log_max = "1MB" }
+max_rounds   = 5             # max rounds per conversation (first call + resumes)
+context_warn = "100KB"       # for profiles with files = "none": a note when one round's --context attachments exceed this
 
 # Profiles: each profile sets an executor ("codex", "claude", "agy" or "command"). The AI sees each selectable profile's
-# note (with its modes and whether it can resume) in alt-agent status and when a call names no profile, so say
-# there what the helper is good at, when to use it and its limits.
+# note (with its modes, whether it can resume and whether it can see local files) in alt-agent status and when a call
+# names no profile, so say there what the helper is good at, when to use it and its limits.
 # The main session picks the permission mode per round (--mode plan / edit / auto / danger); the adapter maps
 # it to the executor's own options.
+# files = "none" marks a helper that cannot see the caller's files (one on another machine without a shared mount,
+# or one run without tools): alt-agent tells the helper so, refuses review for it (review only says where the work
+# is), and notes large --context attachments. The default is files = "local".
 # The examples below are commented out: uncomment the ones you use (or run alt-agent config edit) and list them in
 # selectable. Their notes rate speed, capability and rule-following relative to one another, at the reasoning
 # efforts set here (speed: Artificial Analysis time per task; capability: its Intelligence Index; rule-following:
@@ -65,7 +69,7 @@ max_rounds = 5               # max rounds per conversation (first call + resumes
 # note     = "Small testable tasks and extraction. E.g. fixing an isolated bug, a quick prototype, pulling figures from Chinese or English documents, tables and images. Speed: slow. Capability: low. Rule-following: lowest. A different family from the others."
 
 # A helper on another machine over ssh: Claude Code there with Claude Opus 5.5, with no tools, so it only answers
-# (plan) and cannot see local files; say so in note, and the main session sends what is needed. my-server is a
+# (plan) and cannot see local files (files = "none"); the main session sends what is needed. my-server is a
 # host from your ssh config. BatchMode fails at once instead of asking for a password; ServerAliveInterval keeps
 # the connection open while it thinks; a non-login shell may not have claude on PATH, so give its full path. A
 # dropped connection fails the round.
@@ -74,6 +78,7 @@ max_rounds = 5               # max rounds per conversation (first call + resumes
 # command  = "ssh -o BatchMode=yes -o ServerAliveInterval=30 my-server \"~/.local/bin/claude -p --model claude-opus-5-5 --effort high --tools '' --strict-mcp-config --session-id {session}\""
 # resume   = "ssh -o BatchMode=yes -o ServerAliveInterval=30 my-server \"~/.local/bin/claude -p --model claude-opus-5-5 --effort high --tools '' --strict-mcp-config --resume {session}\""
 # modes    = { plan = "" }
+# files    = "none"
 # note     = "Remote, no tools: cannot see local files or run commands; send what it needs in the question or with --context. Open-ended planning and writing. E.g. developing alternatives, comparing architecture trade-offs, turning rough notes into a reasoned brief. Speed: medium. Capability: high. Rule-following: highest. A different family from astra and sol."
 
 # Any other CLI (your own script, ...): adapt this template.
