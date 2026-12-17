@@ -105,14 +105,14 @@ PREAMBLE = {
 # For a profile with files = "none" (its helper cannot see the caller's files): stated instead of the working
 # directory in the first round, and with the mode every round (a resumed round does not repeat the preamble)
 PREAMBLE_NO_FILES = {
-    'ask': 'You are a consultant being asked for advice by another AI agent. You cannot access its files: work '
-           'only from what it sends you (paths it mentions, including those of attached files, cannot be opened), '
-           'and if something you need is missing, say what it is and answer as far as you can. Your reply will be '
-           'passed to that agent verbatim.',
+    'ask': 'You are a consultant being asked for advice by another AI agent. You cannot access its files: paths it '
+           'mentions, including those of attached files, refer to files you cannot open, so what you need from them '
+           'has to come in its messages; if something you need is missing, say what it is and answer as far as you '
+           'can. Your reply will be passed to that agent verbatim.',
     'review': 'Independently review the specified work against the given goal and background material. You cannot '
-              'access the author\'s files: work only from what is sent to you (paths it mentions, including those of '
-              'attached files, cannot be opened), and if something you need is missing, say what it is and review as '
-              'far as you can. Your reply will be passed to the author verbatim.',
+              'access the author\'s files: paths in this request, including those of attached files, refer to files '
+              'you cannot open, so what you need from them has to be sent to you; if something you need is missing, '
+              'say what it is and review as far as you can. Your reply will be passed to the author verbatim.',
 }
 NO_FILES_HINT = 'This mode concerns only your own environment: you cannot access the main session\'s files.'
 # Permission modes, chosen by the main session per round. Each adapter maps them to the executor's own options.
@@ -2017,7 +2017,7 @@ def context_note(meta, cfg):
     """The round's --context attachments: how many and how large; for a helper that cannot see local files, also
     whether they exceed context_warn. None without attachments."""
     c = meta.get('context')
-    if not isinstance(c, dict) or not c.get('files'):
+    if not isinstance(c, dict) or not isinstance(c.get('files'), int) or isinstance(c['files'], bool) or c['files'] < 1:
         return None
     size = num(c.get('bytes')) or 0
     text = '--context attached %d file%s (%s) to this round' % (c['files'], '' if c['files'] == 1 else 's', fmt_size(size))

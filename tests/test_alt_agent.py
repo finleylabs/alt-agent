@@ -1378,8 +1378,10 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('ask', 'q1', '--profile', 'far', '--label', 'f')
         self.assertEqual(r.returncode, 0, r.stderr)
         prompt = r.stdout.split('---', 1)[1]
-        self.assertIn('You cannot access its files: work only from what it sends you', prompt)
+        self.assertIn('You cannot access its files: paths it mentions, including those of attached files, refer to '
+                      'files you cannot open', prompt)
         self.assertNotIn('You run in its working directory', prompt)
+        self.assertNotIn('work only from', prompt)             # its own environment stays available, as the mode allows
         self.assertIn("you cannot access the main session's files", prompt)   # with the mode
         self.assertEqual(self.meta(self.task_id(r.stdout))['files'], 'none')
         r = self.run_tool('ask', 'q2', '--resume', 'f')
@@ -1441,6 +1443,16 @@ class AltAgentTest(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn('note: --context attached 1 file (10B) to this round', r.stdout)
         self.run_tool('wait', self.task_id(r.stdout))
+        r = self.run_tool('ask', 'FAKE_FAIL', '--context', str(small))                       # and after a failure
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('\nnote: --context attached 1 file (10B) to this round\n', r.stdout)
+        tdir = self.home / 'tasks' / self.task_id(r.stdout)
+        meta = json.loads((tdir / 'meta.json').read_text())
+        meta['context'] = {'files': 'two', 'bytes': 'x'}       # a damaged record is skipped, not a crash
+        (tdir / 'meta.json').write_text(json.dumps(meta))
+        r = self.run_tool('status', meta['id'])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('--context attached', r.stdout)
 
     def test_files_and_context_warn_config_checks(self):
         self.write_config(config().replace('note     = "fake executor"', 'files    = "remote"\nnote     = "fake executor"'))
