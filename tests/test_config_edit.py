@@ -608,6 +608,23 @@ class LookTest(unittest.TestCase):
         self.assertTrue(ui.done.startswith('changed:'))
         self.assertIn('can no longer be resumed', ui.msg)
 
+    def test_files_and_context_warn(self):
+        ui = make_ui(PI)
+        ui.choose = lambda *a, **k: ('enter', 1)
+        ui.edit_field('pi', ui.ed.data()['profiles']['pi'], 'files')
+        self.assertEqual(ui.ed.data()['profiles']['pi']['files'], 'none')
+        self.assertIsNone(ui.problem)
+        ui.choose = lambda *a, **k: ('enter', 0)               # local is the default: the field is removed
+        ui.edit_field('pi', ui.ed.data()['profiles']['pi'], 'files')
+        self.assertEqual(ui.ed.text(), PI)
+        ui.ask = lambda *a, **k: '200KB'
+        ui.edit_top('context_warn', ui.ed.data(), ['pi'])
+        self.assertEqual(ui.ed.data()['context_warn'], '200KB')
+        self.assertIsNone(ui.problem)
+        ui.ask = lambda *a, **k: 'lots'
+        ui.edit_top('context_warn', ui.ed.data(), ['pi'])
+        self.assertIn('context_warn', ui.problem)              # saving is refused until it is fixed
+
 
 class TerminalTest(unittest.TestCase):
     KEYS = {'DOWN': '\x1b[B', 'UP': '\x1b[A', 'RIGHT': '\x1b[C', 'DOWN-APP': '\x1bOB', 'END': '\x1b[F', 'ENTER': '\r', 'ESC': '\x1b',

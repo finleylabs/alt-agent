@@ -13,7 +13,7 @@ description: >-
 
 # alt-agent
 
-`alt-agent` sends a question, task, or review request to a separately configured peer agent. It does not forward your conversation with the user: the peer receives only what is sent in each round and whatever it accesses through its own tools and environment. On success, stdout holds a header line (`[<task id>] done ...`), the peer's reply verbatim, optional `note:` line(s) (warnings or unconfirmed process exit), and `rounds: k/N`.
+`alt-agent` sends a question, task, or review request to a separately configured peer agent. It does not forward your conversation with the user: the peer receives only what is sent in each round and whatever it accesses through its own tools and environment. On success, stdout holds a header line (`[<task id>] done ...`), the peer's reply verbatim, optional `note:` line(s) (e.g. the size of `--context` attachments, warnings, or unconfirmed process exit), and `rounds: k/N`.
 
 ## Invocation and environment
 
@@ -33,8 +33,8 @@ alt-agent cancel <id|label|last>                          # stop a running task 
 ```
 
 - **`ask`:** sends any question, writing/analysis prompt, or task to a peer. `-f q.md` reads prompt text from a file (inline text, if any, comes first, and may be omitted when `-f` is given).
-- **`--profile`:** required for every new conversation (no default; omitting it exits 2). `alt-agent status` and that refusal list selectable profiles with their supported modes, resume support, and notes.
-- **`--context <file>`** (repeatable, for `ask` and `review`): reads each file's UTF-8 text from the local filesystem and includes its path and content in that round's prompt (stored in task records under `record = "full"`). Earlier rounds' context remains in conversation history on resume.
+- **`--profile`:** required for every new conversation (no default; omitting it exits 2). `alt-agent status` and that refusal list selectable profiles with their supported modes, resume support, whether they cannot see local files, and notes.
+- **`--context <file>`** (repeatable, for `ask` and `review`): reads each file's UTF-8 text from the local filesystem and includes its path and content in that round's prompt (stored in task records under `record = "full"`). Earlier rounds' context remains in conversation history on resume. The output notes how many files were attached and their total size; for a profile that cannot see local files, it also notes when they exceed the configured threshold (`context_warn`, 100KB by default).
 - **`--mode`:** sets permissions for that round only (a resume does not inherit the previous mode; modes unsupported by a profile exit 2):
   - `plan` (default): requests read-only access (Codex `read-only` sandbox; Claude `plan` permission mode; agy runs commands in its terminal sandbox with files read-only and no network, or, where that sandbox is unavailable, runs no commands and only reads files; `command` profiles depend on their template).
   - `edit`: allows modifying files in the conversation's working directory (Codex also allows sandbox-permitted commands; agy too when its sandbox is available).
@@ -49,10 +49,10 @@ alt-agent cancel <id|label|last>                          # stop a running task 
     - with `--base <ref>`: all changes since the merge base of `HEAD` and `<ref>`, including uncommitted and untracked files (paths given alongside `--base` must lie in the repository and limit the scope).
 
   Git reviews send the repository path, scope, and (with `--base`) merge-base commit without inlining diffs. In all `review` modes, the peer reads the live files on disk at execution time (no snapshot). External URLs (e.g. PRs/MRs) can be passed in text, subject to the peer's network access and credentials.
-- **Peers without access to this filesystem** (e.g. a remote peer without a shared mount, or one without tools; check the profile note): `review` expects the peer to inspect local files, so review with them through `ask`:
+- **Peers without access to this filesystem** (e.g. a remote peer without a shared mount, or one without tools): a profile with `files = "none"` is listed as one that cannot see local files; `alt-agent` refuses `review` for it (exit 2), since `review` expects the peer to inspect local files, and tells its peer every round that it cannot open your files and should say what is missing. If such a peer's profile is not marked, check its note and tell the peer yourself that it cannot open local paths (attached files still show theirs). Review with these peers through `ask`:
   - send only what is needed (with `--context` or in the question; e.g. relevant sections, or a diff without lockfiles or generated files rather than whole trees), and split large reviews by coherent scope across conversations, since a peer without tools must work through each round's material in a single reply;
   - summarize the whole scope and what was left out (for code, e.g. `git diff --stat <base>`), so the peer knows what it has not seen and can ask for specifics in its reply;
-  - tell it that it cannot open local paths (attached files still show theirs), to review only the supplied material, and to mark conclusions that depend on missing material as unverified and continue rather than stop to ask; do not suggest local paths, even conditionally.
+  - tell it to review only the supplied material and to mark conclusions that depend on missing material as unverified and continue rather than stop to ask; do not suggest local paths, even conditionally.
 
 ## Execution, waiting, and exit codes
 

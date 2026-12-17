@@ -102,6 +102,19 @@ PREAMBLE = {
     'review': 'Independently review the specified work against the given goal and background material. '
               'You run in the working directory. Your reply will be passed to the author verbatim.',
 }
+# For a profile with files = "none" (its helper cannot see the caller's files): stated instead of the working
+# directory in the first round, and with the mode every round (a resumed round does not repeat the preamble)
+PREAMBLE_NO_FILES = {
+    'ask': 'You are a consultant being asked for advice by another AI agent. You cannot access its files: work '
+           'only from what it sends you (paths it mentions, including those of attached files, cannot be opened), '
+           'and if something you need is missing, say what it is and answer as far as you can. Your reply will be '
+           'passed to that agent verbatim.',
+    'review': 'Independently review the specified work against the given goal and background material. You cannot '
+              'access the author\'s files: work only from what is sent to you (paths it mentions, including those of '
+              'attached files, cannot be opened), and if something you need is missing, say what it is and review as '
+              'far as you can. Your reply will be passed to the author verbatim.',
+}
+NO_FILES_HINT = 'This mode concerns only your own environment: you cannot access the main session\'s files.'
 # Permission modes, chosen by the main session per round. Each adapter maps them to the executor's own options.
 MODES = {
     'plan': 'read-only: you may read files and run commands that change nothing; do not modify anything',
@@ -112,17 +125,21 @@ MODES = {
 
 DEFAULT_CONFIG = '''\
 # alt-agent config (maintained by humans; AI agents should not edit it)
-selectable = []              # profiles the AI may pick with --profile; uncomment a profile below and list it here
-wait       = "60s"           # longest single wait for ask / review / wait; keep it below the host's shell timeout; --wait overrides
-record     = "full"          # full | lean (lean drops the input, logs and output of finished tasks; meta.json and reply.md stay)
-retention  = { days = 30, log_max = "1MB" }
-max_rounds = 5               # max rounds per conversation (first call + resumes)
+selectable   = []            # profiles the AI may pick with --profile; uncomment a profile below and list it here
+wait         = "60s"         # longest single wait for ask / review / wait; keep it below the host's shell timeout; --wait overrides
+record       = "full"        # full | lean (lean drops the input, logs and output of finished tasks; meta.json and reply.md stay)
+retention    = { days = 30, log_max = "1MB" }
+max_rounds   = 5             # max rounds per conversation (first call + resumes)
+context_warn = "100KB"       # for profiles with files = "none": a note when one round's --context attachments exceed this
 
 # Profiles: each profile sets an executor ("codex", "claude", "agy" or "command"). The AI sees each selectable profile's
-# note (with its modes and whether it can resume) in alt-agent status and when a call names no profile, so say
-# there what the helper is good at, when to use it and its limits.
+# note (with its modes, whether it can resume and whether it can see local files) in alt-agent status and when a call
+# names no profile, so say there what the helper is good at, when to use it and its limits.
 # The main session picks the permission mode per round (--mode plan / edit / auto / danger); the adapter maps
 # it to the executor's own options.
+# files = "none" marks a helper that cannot see the caller's files (one on another machine without a shared mount,
+# or one run without tools): alt-agent tells the helper so, refuses review for it (review only says where the work
+# is), and notes large --context attachments. The default is files = "local".
 # The examples below are commented out: uncomment the ones you use (or run alt-agent config edit) and list them in
 # selectable. Their notes rate speed, capability and rule-following relative to one another, at the reasoning
 # efforts set here (speed: Artificial Analysis time per task; capability: its Intelligence Index; rule-following:
@@ -178,7 +195,7 @@ max_rounds = 5               # max rounds per conversation (first call + resumes
 # note     = "Small testable tasks and extraction. E.g. fixing an isolated bug, a quick prototype, pulling figures from Chinese or English documents, tables and images. Speed: slow. Capability: low. Rule-following: lowest. A different family from the others."
 
 # A helper on another machine over ssh: Claude Code there with Claude Opus 5.5, with no tools, so it only answers
-# (plan) and cannot see local files; say so in note, and the main session sends what is needed. my-server is a
+# (plan) and cannot see local files (files = "none"); the main session sends what is needed. my-server is a
 # host from your ssh config. BatchMode fails at once instead of asking for a password; ServerAliveInterval keeps
 # the connection open while it thinks; a non-login shell may not have claude on PATH, so give its full path. A
 # dropped connection fails the round.
@@ -187,6 +204,7 @@ max_rounds = 5               # max rounds per conversation (first call + resumes
 # command  = "ssh -o BatchMode=yes -o ServerAliveInterval=30 my-server \\"~/.local/bin/claude -p --model claude-opus-5-5 --effort high --tools '' --strict-mcp-config --session-id {session}\\""
 # resume   = "ssh -o BatchMode=yes -o ServerAliveInterval=30 my-server \\"~/.local/bin/claude -p --model claude-opus-5-5 --effort high --tools '' --strict-mcp-config --resume {session}\\""
 # modes    = { plan = "" }
+# files    = "none"
 # note     = "Remote, no tools: cannot see local files or run commands; send what it needs in the question or with --context. Open-ended planning and writing. E.g. developing alternatives, comparing architecture trade-offs, turning rough notes into a reasoned brief. Speed: medium. Capability: high. Rule-following: highest. A different family from astra and sol."
 
 # Any other CLI (your own script, ...): adapt this template.
@@ -610,7 +628,7 @@ def validate_config(raw, source):
     def is_str_list(v):
         return isinstance(v, list) and all(isinstance(x, str) for x in v)
 
-    known = {'selectable', 'wait', 'record', 'retention', 'max_rounds', 'profiles'}
+    known = {'selectable', 'wait', 'record', 'retention', 'max_rounds', 'context_warn', 'profiles'}
     for k in raw:
         if k in ('roles', 'projects', 'default'):
             bad('%s is no longer used: list the profiles the AI may pick in selectable; every new conversation '
@@ -632,8 +650,10 @@ def validate_config(raw, source):
                     'unless it is a command profile without a resume template; remove the field' % name)
             if k == 'family':
                 bad('profiles.%s.family is no longer used: describe the helper in note; remove the field' % name)
-            if k not in ('executor', 'command', 'resume', 'modes', 'model', 'args', 'version', 'network', 'note'):
+            if k not in ('executor', 'command', 'resume', 'modes', 'model', 'args', 'version', 'network', 'files', 'note'):
                 bad('profiles.%s has unknown field %r' % (name, k))
+        if p.get('files', 'local') not in ('local', 'none'):
+            bad('profiles.%s.files must be "local" (the helper can see the caller\'s files, the default) or "none"' % name)
         if not isinstance(p.get('executor'), str) or p['executor'] not in ADAPTERS:
             bad('profiles.%s.executor must be one of %s' % (name, '/'.join(ADAPTERS)))
         for k in ('command', 'resume', 'model', 'version', 'note'):
@@ -676,7 +696,7 @@ def validate_config(raw, source):
         if not is_str_list(args):
             bad('profiles.%s.args must be an array of strings' % name)
         prof = {'name': name, 'executor': p['executor'], 'command': cmd, 'resume': p.get('resume'), 'modes': p.get('modes'),
-                'model': p.get('model'), 'args': args,
+                'model': p.get('model'), 'args': args, 'files': p.get('files', 'local'),
                 'version': p.get('version', ''), 'note': p.get('note', '')}
         err = ADAPTERS[p['executor']].validate(prof)
         if err:
@@ -710,15 +730,25 @@ def validate_config(raw, source):
         bad('max_rounds must be an integer of at least 1')
     return {'source': source, 'selectable': selectable, 'wait': parse_duration(raw.get('wait', '60s'), 'wait'),
             'record': record, 'days': float(days), 'log_max': parse_size(ret.get('log_max', '1MB'), 'retention.log_max'),
-            'max_rounds': max_rounds, 'profiles': profiles}
+            'max_rounds': max_rounds, 'context_warn': parse_size(raw.get('context_warn', '100KB'), 'context_warn'),
+            'profiles': profiles}
 
 
 def profile_lines(cfg):
-    """One line per selectable profile: name, modes, whether it can resume, and its note."""
-    return ['  %s  modes: %s; %s  %s' % (name, ', '.join(cfg['profiles'][name]['modes'] or MODES),
-                                       'resume' if can_resume(cfg['profiles'][name]) else 'no resume',
-                                       cfg['profiles'][name]['note'])
+    """One line per selectable profile: name, modes, whether it can resume, whether it can see local files, and its note."""
+    return ['  %s  modes: %s; %s%s  %s' % (name, ', '.join(cfg['profiles'][name]['modes'] or MODES),
+                                         'resume' if can_resume(cfg['profiles'][name]) else 'no resume',
+                                         '; cannot see local files' if cfg['profiles'][name]['files'] == 'none' else '',
+                                         cfg['profiles'][name]['note'])
             for name in cfg['selectable']]
+
+
+def check_files(prof, tier):
+    """review only says where the work is, so it is refused for a helper that cannot see the caller's files."""
+    if tier == 'review' and prof.get('files') == 'none':
+        raise Refuse('profile %r cannot see local files (files = "none"), and review only tells the helper where the work '
+                     'is: use alt-agent ask instead, and send it what it needs (with --context or in the question)'
+                     % prof['name'])
 
 
 def pick_profile(cfg, requested):
@@ -1742,8 +1772,13 @@ def executor_state(prof, mode, workdir):
 
 
 def mode_hint(prof, mode, state=None):
+    """What the helper should know with the mode, every round: how its executor enforces it and, for a profile with
+    files = "none", that it cannot see the main session's files."""
     fn = getattr(ADAPTERS[prof['executor']], 'mode_hint', None)
-    return fn(mode, state) if fn else ''
+    hint = fn(mode, state) if fn else ''
+    if prof.get('files') == 'none':
+        hint = (hint + ' ' if hint else '') + NO_FILES_HINT
+    return hint
 
 
 def context_parts(contexts, rnd):
@@ -1755,16 +1790,21 @@ def context_parts(contexts, rnd):
     return [('## Background material\n\n' if rnd == 1 else '## Background material added this round\n\n') + body]
 
 
-def build_prompt(question, contexts, rnd, max_rounds, mode, previous='', hint=''):
+def preamble(tier, files='local'):
+    return (PREAMBLE_NO_FILES if files == 'none' else PREAMBLE)[tier]
+
+
+def build_prompt(question, contexts, rnd, max_rounds, mode, previous='', hint='', files='local'):
     """Prompt for ask: the question and the background attached explicitly this round."""
-    lead = PREAMBLE['ask'] + rounds_lead(max_rounds) if rnd == 1 else round_note(rnd, max_rounds, previous)
+    lead = preamble('ask', files) + rounds_lead(max_rounds) if rnd == 1 else round_note(rnd, max_rounds, previous)
     parts = [lead, mode_note(mode, hint)] + context_parts(contexts, rnd) + ['## Question\n\n' + question.strip()]
     return '\n\n'.join(parts) + '\n'
 
 
-def build_review_prompt(goal, target, contexts, rnd, max_rounds, mode, previous='', hint=''):
-    """Prompt for review: goal + material under review + background attached explicitly this round."""
-    lead = PREAMBLE['review'] + rounds_lead(max_rounds) if rnd == 1 else round_note(rnd, max_rounds, previous)
+def build_review_prompt(goal, target, contexts, rnd, max_rounds, mode, previous='', hint='', files='local'):
+    """Prompt for review: goal + material under review + background attached explicitly this round. (A profile
+    with files = "none" is refused review before this is built; files is passed for symmetry with ask.)"""
+    lead = preamble('review', files) + rounds_lead(max_rounds) if rnd == 1 else round_note(rnd, max_rounds, previous)
     parts = [lead, mode_note(mode, hint), '## Review goal\n\n' + (goal.strip() if goal else '(same as the previous round)'),
              ('## Under review\n\n' if rnd == 1 else '## Under review (this round)\n\n') + target]
     return '\n\n'.join(parts + context_parts(contexts, rnd)) + '\n'
@@ -1973,6 +2013,20 @@ def delivery_note(meta):
             % ('' if mode == 'plan' else ' (in %s mode it may have changed files)' % mode))
 
 
+def context_note(meta, cfg):
+    """The round's --context attachments: how many and how large; for a helper that cannot see local files, also
+    whether they exceed context_warn. None without attachments."""
+    c = meta.get('context')
+    if not isinstance(c, dict) or not c.get('files'):
+        return None
+    size = num(c.get('bytes')) or 0
+    text = '--context attached %d file%s (%s) to this round' % (c['files'], '' if c['files'] == 1 else 's', fmt_size(size))
+    if meta.get('files') == 'none' and size > cfg['context_warn']:
+        text += (', more than context_warn (%s) for a helper that cannot see local files: it gets all of it inline in '
+                 'one prompt; send only what is needed, or split the work across conversations' % fmt_size(cfg['context_warn']))
+    return text
+
+
 def report(tdir, meta, cfg):
     """Print the task result to stdout and return the exit code."""
     if not meta.get('id'):
@@ -1980,10 +2034,13 @@ def report(tdir, meta, cfg):
     status = meta.get('status')
     start = num(meta.get('started_at')) or num(meta.get('submitted_at')) or now()
     elapsed = (num(meta.get('ended_at')) or now()) - start
+    attached = context_note(meta, cfg)
     if status == 'running':
         print('[%s] running  %s' % (meta['id'], fmt_dur(elapsed)))
         print('Not finished within the wait time; the task keeps running in the background. Continue waiting: alt-agent wait %s' % meta['id'])
         print(activity_text(tdir))
+        if attached:
+            print('note: %s' % attached)
         return EXIT_RUNNING
     head = '[%s] %s  %s  profile: %s  mode: %s' % (meta['id'], status, fmt_dur(elapsed), meta.get('profile'), meta.get('mode') or 'plan')
     if meta.get('label'):
@@ -1996,6 +2053,8 @@ def report(tdir, meta, cfg):
             print('error: the task record is damaged: it is done but its reply cannot be read (%s)' % e)
             return EXIT_FAIL
         sys.stdout.write(reply if reply.endswith('\n') else reply + '\n')
+        if attached:
+            print('note: %s' % attached)
         if meta.get('warning'):
             print('note: %s' % meta['warning'])
         if meta.get('reap_error'):
@@ -2003,6 +2062,8 @@ def report(tdir, meta, cfg):
         print('rounds: %s' % rounds_text(meta, cfg))
         return EXIT_OK
     print('error: %s' % (meta.get('error') or 'unknown error'))
+    if attached:
+        print('note: %s' % attached)
     if meta.get('warning'):
         print('note: %s' % meta['warning'])
     if meta.get('reap_error'):
@@ -2032,12 +2093,13 @@ def check_encodable(text):
         raise Refuse('the request contains text that is not valid UTF-8 (for example a file name with invalid bytes)')
 
 
-def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None):
+def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, contexts=()):
     """Submit a new conversation or a resume; returns the task directory.
     prepare(helper workdir) -> anything make_prompt needs that may be slow (e.g. git); it runs before the state lock.
-    make_prompt(round, limit, prepared, mode, previous='', hint='') -> prompt; it must be quick. hint: what the
-    profile's executor tells the helper about the mode (mode_hint). previous (resumes only)
-    tells the helper how the rounds since its last reply ended.
+    make_prompt(round, limit, prepared, mode, previous='', hint='', files='local') -> prompt; it must be quick. hint:
+    what the profile's executor tells the helper about the mode (mode_hint). previous (resumes only)
+    tells the helper how the rounds since its last reply ended. files: the profile's files setting.
+    contexts: this round's --context attachments, whose count and size are recorded for the report.
     The new round belongs to the caller's scope; a resume runs in its conversation's working directory. A resume
     finds the current round by conversation (the executor's native session); the referenced task is only used to
     find the conversation. Only one round per conversation may be active: if the previous round is still
@@ -2046,19 +2108,24 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None):
     check_encodable(head)
     base = {'session_id': None, 'question_head': head[:80], 'mode': mode, 'scope': ctx.scope,
             'record': cfg['record'], 'log_max': cfg['log_max'], 'max_rounds': cfg['max_rounds']}
+    if contexts:
+        base['context'] = {'files': len(contexts), 'bytes': sum(len(text.encode('utf-8')) for _, text in contexts)}
     if not opts.get('--resume'):
         prof = pick_profile(cfg, opts.get('--profile'))
         check_mode(prof, mode)
+        check_files(prof, tier)
         check_encodable(str(ctx.workdir))
         prepared = prepare(ctx.workdir) if prepare else None   # it may refuse: before the slower executor probe
         state = executor_state(prof, mode, ctx.workdir)
         # the first round states how the conversation can continue: a profile that cannot resume has only this round
         prompt = make_prompt(1, cfg['max_rounds'] if can_resume(prof) else 1, prepared, mode,
-                             hint=mode_hint(prof, mode, state))
+                             hint=mode_hint(prof, mode, state), files=prof['files'])
         check_encodable(prompt)
         meta = {**base, 'profile': prof['name'], 'workdir': str(ctx.workdir),
                 'label': label, 'resume_of': None, 'resume_session': None, 'round': 1,
                 'preset_session': ADAPTERS[prof['executor']].preset_session(), 'exec': exec_snapshot(prof)}
+        if prof['files'] == 'none':
+            meta['files'] = 'none'
         if state is not None:
             meta['executor_state'] = state
         with state_lock():   # the id is unique once the task is published
@@ -2074,6 +2141,8 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None):
     if prev.get('tier') != tier:
         raise Refuse('task %s is a %s; a resume must keep the original tier (alt-agent %s --resume)'
                      % (prev.get('id'), prev.get('tier'), prev.get('tier')))
+    if cfg['profiles'].get(prev.get('profile')):   # early, before the slow review target (checked again under the lock)
+        check_files(cfg['profiles'][prev['profile']], tier)
     sid = prev.get('resume_session') or prev.get('session_id')
     if not sid:
         if prev.get('status') == 'running':
@@ -2143,6 +2212,7 @@ def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, s
         raise Refuse('the commands of profile %r have changed since this conversation started, so its session cannot be '
                      'resumed; start a new conversation' % prof['name'])
     check_mode(prof, base['mode'])
+    check_files(prof, tier)
     rnd = int(conv.get('rounds') or 1) + 1
     if rnd > cfg['max_rounds']:
         raise Refuse('this conversation has reached its round limit of %d (max_rounds). You can start a new '
@@ -2151,7 +2221,7 @@ def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, s
     if not Path(prev['workdir']).is_dir():   # checked again here: it may have gone while waiting for the lock
         raise Refuse('the working directory of this conversation (%s) no longer exists; start a new conversation' % prev['workdir'])
     prompt = make_prompt(rnd, cfg['max_rounds'], prepared, base['mode'], unreplied_note(unreplied_rounds(executor, sid, now() - cfg['days'] * 86400)),
-                         hint=mode_hint(prof, base['mode'], state))
+                         hint=mode_hint(prof, base['mode'], state), files=prof['files'])
     check_encodable(prompt)
     tid = new_task_id(tier)
     # reserve the round before publishing and starting: if the submitter is killed at any step, the round number is never reused
@@ -2160,6 +2230,8 @@ def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, s
     meta = {**base, 'profile': prof['name'], 'workdir': prev['workdir'],
             'label': label or prev.get('label'), 'resume_of': last_id, 'resume_session': sid, 'round': rnd,
             'exec': exec_snapshot(prof)}
+    if prof['files'] == 'none':
+        meta['files'] = 'none'
     if state is not None:
         meta['executor_state'] = state
     tdir, log = publish_task(tid, tier, meta, prompt)
@@ -2200,11 +2272,11 @@ def cmd_ask(argv):
     with contextlib.suppress(Exception):
         maybe_cleanup(cfg)
 
-    def make_prompt(rnd, max_rounds, prepared, mode, previous='', hint=''):
-        return build_prompt(question, contexts, rnd, max_rounds, mode, previous, hint)
+    def make_prompt(rnd, max_rounds, prepared, mode, previous='', hint='', files='local'):
+        return build_prompt(question, contexts, rnd, max_rounds, mode, previous, hint, files)
 
     head = next((ln.strip() for ln in question.splitlines() if ln.strip()), '')
-    tdir = submit_task(ctx, cfg, 'ask', opts, opts.get('--label'), head, make_prompt)
+    tdir = submit_task(ctx, cfg, 'ask', opts, opts.get('--label'), head, make_prompt, contexts=contexts)
     return report(tdir, wait_for(tdir, wait_s), cfg)
 
 
@@ -2304,12 +2376,12 @@ def cmd_review(argv):
     with contextlib.suppress(Exception):
         maybe_cleanup(cfg)
 
-    def make_prompt(rnd, max_rounds, target, mode, previous='', hint=''):
-        return build_review_prompt(goal, target, contexts, rnd, max_rounds, mode, previous, hint)
+    def make_prompt(rnd, max_rounds, target, mode, previous='', hint='', files='local'):
+        return build_review_prompt(goal, target, contexts, rnd, max_rounds, mode, previous, hint, files)
 
     head = goal.splitlines()[0] if goal else '(re-review, same goal as before)'
     tdir = submit_task(ctx, cfg, 'review', opts, opts.get('--label'), head, make_prompt,
-                       prepare=lambda workdir: review_target(rest, opts.get('--base'), workdir))
+                       prepare=lambda workdir: review_target(rest, opts.get('--base'), workdir), contexts=contexts)
     return report(tdir, wait_for(tdir, wait_s), cfg)
 
 
@@ -2397,6 +2469,8 @@ def cmd_status(argv):
                 print('      %s' % activity_text(d))
             if m.get('error') and m.get('status') != 'done':
                 print('      error: %s' % m['error'])
+            if context_note(m, cfg):
+                print('      note: %s' % context_note(m, cfg))
             if m.get('warning'):
                 print('      note: %s' % m['warning'])
             if m.get('reap_error'):

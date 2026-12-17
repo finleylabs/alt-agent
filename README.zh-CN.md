@@ -7,7 +7,7 @@
 无需切换客户端、引入编排框架或常驻服务：以自包含的 skill 与 CLI 形式直接运行在你常用的任意 Agent 中，调用任意 CLI 作为协作 Agent。
 
 - **咨询、评审与多轮追问** — 用 `ask` 提问、用 `review` 评审文件、方案或代码变更，按需用 `--context` 传入背景，并通过 `--resume` 复用原生会话延续对话。
-- **任意 CLI 接入** — 直接支持 Codex、Claude Code、Antigravity CLI（`agy`）与 pi，也支持通过自定义命令（command profile）接入其他本地或远端 CLI。
+- **任意 CLI 接入** — 直接支持 Codex、Claude Code、Antigravity CLI（`agy`）与 pi，也支持通过自定义命令（command profile）接入其他本地或远端 CLI（看不到本机文件的用 `files = "none"` 标明）。
 - **按轮授予权限** — 默认只读（`--mode plan`），也可按轮授予修改文件或执行命令的权限（`edit`、`auto`、`danger`）。
 - **后台异步执行** — 协作 Agent 在独立后台进程中运行，单次等待限时（默认 60 秒），未完成则返回任务 id；主 Agent 可继续工作，稍后用 `alt-agent wait <id>` 获取结果。
 
@@ -136,11 +136,12 @@ mkdir -p ~/.alt-agent && alt-agent config --default > ~/.alt-agent/config.toml  
 ```
 
 ```toml
-selectable = ["astra"]       # 主 Agent 可通过 --profile 选择的 profile；每个新对话均须指定一个
-wait       = "60s"           # 单次最长等待；需低于主 Agent 的 shell 超时
-record     = "full"          # full | lean（lean 删除已结束任务的输入、日志与执行器输出）
-retention  = { days = 30, log_max = "1MB" }
-max_rounds = 5               # 每段对话最大轮次（首轮 + 追问）
+selectable   = ["astra"]     # 主 Agent 可通过 --profile 选择的 profile；每个新对话均须指定一个
+wait         = "60s"         # 单次最长等待；需低于主 Agent 的 shell 超时
+record       = "full"        # full | lean（lean 删除已结束任务的输入、日志与执行器输出）
+retention    = { days = 30, log_max = "1MB" }
+max_rounds   = 5             # 每段对话最大轮次（首轮 + 追问）
+context_warn = "100KB"       # 对 files = "none" 的 profile：单轮 --context 附件超过此大小时给出提示
 
 [profiles.astra]             # 取消注释后的 astra 示例
 executor = "codex"
