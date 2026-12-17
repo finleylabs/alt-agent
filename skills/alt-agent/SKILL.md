@@ -49,10 +49,10 @@ alt-agent cancel <id|label|last>                          # stop a running task 
     - with `--base <ref>`: all changes since the merge base of `HEAD` and `<ref>`, including uncommitted and untracked files (paths given alongside `--base` must lie in the repository and limit the scope).
 
   Git reviews send the repository path, scope, and (with `--base`) merge-base commit without inlining diffs. In all `review` modes, the peer reads the live files on disk at execution time (no snapshot). External URLs (e.g. PRs/MRs) can be passed in text, subject to the peer's network access and credentials.
-- **Peers that cannot access this filesystem** (a remote peer without a shared mount, or one without tools; the profile note says so) would get from `review` only paths they cannot open, so review with them through `ask`:
-  - attach only what is needed with `--context` (e.g. a diff without lockfiles or generated files, not whole source trees; one repository per conversation for large reviews): a peer without tools must work through all of it in one reply;
-  - include an overview of the whole scope (for code, `git diff --stat` and the files not attached), so it knows what it has not seen and can name what it needs in its reply for a later round;
-  - do not point it at local paths, even conditionally, and say how to treat what is missing (e.g. mark findings that depend on unseen code as unverified and continue).
+- **Peers without access to this filesystem** (e.g. a remote peer without a shared mount, or one without tools; check the profile note): `review` expects the peer to inspect local files, so review with them through `ask`:
+  - send only what is needed (with `--context` or in the question; e.g. relevant sections, or a diff without lockfiles or generated files rather than whole trees), and split large reviews by coherent scope across conversations, since a peer without tools must cover everything in one reply;
+  - summarize the whole scope and what was left out (for code, e.g. `git diff --stat <base>`), so the peer knows what it has not seen and can ask for specifics in its reply;
+  - tell it that it cannot open local paths (attached files still show theirs), to review only the supplied material, and to mark conclusions that depend on missing material as unverified and continue rather than stop to ask; do not suggest local paths, even conditionally.
 
 ## Execution, waiting, and exit codes
 
