@@ -10,7 +10,10 @@ context_warn = "100KB"       # for profiles with files = "none": a note when one
 # note (with its modes, whether it can resume and whether it can see local files) in alt-agent status and when a call
 # names no profile, so say there what the helper is good at, when to use it and its limits.
 # The main session picks the permission mode per round (--mode plan / edit / auto / danger); the adapter maps
-# it to the executor's own options.
+# it to the executor's own options. modes = ["plan"] (or ["plan", "edit"], ...) limits the modes the AI may choose
+# for a codex, claude or agy profile (without it, all four); a command profile lists its modes in a table (below).
+# Changing a profile's command, model or args (reasoning effort included) ends its open conversations: alt-agent no
+# longer resumes them, so a changed profile, which could reach another machine, account or provider, never gets them.
 # files = "none" marks a helper that cannot see the caller's files (one on another machine without a shared mount,
 # or one run without tools): alt-agent tells the helper so, refuses review for it (review only says where the work
 # is), and notes large --context attachments. The default is files = "local".

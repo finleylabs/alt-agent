@@ -88,6 +88,7 @@ alt-agent config           # prints the effective config (--default: built-in de
 alt-agent config edit      # interactive terminal config editor
 alt-agent doctor           # checks config and executors; makes no model call
 alt-agent doctor --live    # also runs a real call (and resume test when supported) for each profile in selectable
+alt-agent doctor --live --profile astra   # only that profile (--profile is repeatable, also without --live)
 ```
 
 `ask`, `review`, and `wait` accept `--wait <seconds>`; `ask` and `review` accept `--mode plan|edit|auto|danger` (default `plan`, set per round) and `--context <file>` (repeatable). `ask -f q.md` reads the question from a file.
@@ -106,6 +107,7 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
 - The peer edits your working tree directly rather than a copy: start from a clean tree or a commit, review the result with `git diff`, and discard unwanted changes.
 - Do not run two write-enabled tasks in the same directory concurrently.
 - Each executor enforces the mode through its own permission settings (a Claude peer loads your full Claude Code setup, including `CLAUDE.md`, skills, MCP, and hooks; an agy peer gets session-only agy settings, see below); a command profile enforces modes only to the extent its underlying command supports them (`alt-agent status` lists supported modes).
+- To cap what the main agent may choose for a profile, list the allowed modes: `modes = ["plan"]` (or `["plan", "edit"]`, ...) on a codex, claude, or agy profile; a command profile lists its modes in its `modes` table. Other modes are refused (exit 2) on every round, resumes included.
 
 ### Antigravity CLI (`agy`) peers
 
@@ -147,8 +149,11 @@ context_warn = "100KB"       # for profiles with files = "none": a note when one
 executor = "codex"
 model    = "gpt-6.2-astra"
 args     = ["-c", "model_reasoning_effort=\"xhigh\""]   # extra native args
+# modes  = ["plan"]          # optional: the modes the main agent may choose (default: all four)
 note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding subtle bugs in a patch, checking a technical argument, finding where a design could fail. Speed: slow. Capability: highest. Rule-following: high."
 ```
+
+Changing a profile's binary or command templates, model, or args (reasoning effort included) ends its open conversations: `alt-agent` refuses to resume them, so a changed profile, which could reach another machine, account, or provider, never receives a conversation it did not have. Taking a profile out of `selectable` ends its conversations too. `config edit` notes this when you make such a change.
 
 ### `alt-agent config edit`
 
