@@ -88,6 +88,7 @@ alt-agent config           # 输出当前生效的配置（--default：内置默
 alt-agent config edit      # 在终端中交互式编辑配置
 alt-agent doctor           # 检查配置和执行器，不调用模型
 alt-agent doctor --live    # 额外对 selectable 中的每个 profile 发起真实调用（支持时含恢复对话测试）
+alt-agent doctor --live --profile astra   # 只检查该 profile（--profile 可重复，不带 --live 时同样适用）
 ```
 
 `ask`、`review`、`wait` 支持 `--wait <seconds>`；`ask`、`review` 支持 `--mode plan|edit|auto|danger`（默认 `plan`，按轮指定）与 `--context <file>`（可重复）；`ask -f q.md` 从文件读取问题。
@@ -106,6 +107,7 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
 - 协作 Agent 直接修改当前工作区而非副本：建议从干净的工作区或独立提交开始，用 `git diff` 审查变更，不需要的修改可通过 git 回退。
 - 请勿在同一工作目录中并发执行多个写入任务。
 - 各执行器通过自身权限设置实施对应模式（Claude 协作 Agent 会加载完整的 Claude Code 配置，包括 `CLAUDE.md`、skills、MCP 与 hooks；agy 协作 Agent 使用仅对本次会话生效的 agy 设置，见下文）；command profile 的权限控制取决于对应命令自身的能力，可能仅支持部分模式（详见 `alt-agent status`）。
+- 如需限制主 Agent 可为某个 profile 选择的模式，列出允许的模式即可：codex、claude、agy profile 写 `modes = ["plan"]`（或 `["plan", "edit"]` 等）；command profile 在其 `modes` 表中列出。其他模式在每一轮（含恢复对话）都会被拒绝（退出码 2）。
 
 ### Antigravity CLI（`agy`）协作 Agent
 
@@ -147,8 +149,11 @@ context_warn = "100KB"       # 对 files = "none" 的 profile：单轮 --context
 executor = "codex"
 model    = "gpt-6.2-astra"
 args     = ["-c", "model_reasoning_effort=\"xhigh\""]   # 额外原生参数
+# modes  = ["plan"]          # 可选：主 Agent 可选择的模式（默认四种全部允许）
 note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding subtle bugs in a patch, checking a technical argument, finding where a design could fail. Speed: slow. Capability: highest. Rule-following: high."
 ```
+
+修改 profile 的可执行文件或命令模板、模型或 args（包括推理强度）后，它进行中的对话即告结束：`alt-agent` 会拒绝恢复这些对话，以免改动后的 profile（可能指向另一台机器、另一个账号或另一个 provider）收到它此前没有参与的对话内容。将 profile 移出 `selectable` 同样会结束其对话。`config edit` 在做出此类修改时会给出提示。
 
 ### `alt-agent config edit`
 

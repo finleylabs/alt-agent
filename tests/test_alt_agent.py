@@ -907,6 +907,28 @@ class AltAgentTest(unittest.TestCase):
         self.assertIn('running', [json.loads((d / 'meta.json').read_text())['status'] for d in self.task_dirs()])
         self.assertEqual(self.run_tool('doctor', '--wait', '5').returncode, 2)   # --wait only with --live
 
+    def test_doctor_profile(self):
+        # --profile limits the executor probes and the live rounds to the profiles named
+        r = self.run_tool('doctor', '--profile', 'hidden')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('profile hidden (command):', r.stdout)
+        self.assertNotIn('profile fake ', r.stdout)
+        self.assertNotIn('profile fake-review ', r.stdout)
+        r = self.run_tool('doctor', '--live', '--wait', '30', '--profile', 'fake', '--profile', 'fake',
+                          env={'FAKE_RECALL': '1'})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        live = r.stdout.split('live check')[1]
+        self.assertIn('one real round for each of fake,', live)
+        self.assertRegex(live, r'✓ fake \(mode plan\): first round \S+; resume \S+, recalls the first round')
+        self.assertNotIn('fake-review', live)
+        self.assertEqual(len(self.task_dirs()), 2)            # its first round and its resume only
+        for args, why in ((('--profile', 'nope'), "profile 'nope' does not exist"),
+                          (('--live', '--profile', 'hidden'), "profile 'hidden' is not in selectable, and doctor --live")):
+            r = self.run_tool('doctor', *args)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(why, r.stderr)
+        self.assertEqual(len(self.task_dirs()), 2)
+
     def test_doctor_live_details(self):
         # each profile gets its own code word, so one profile's conversation cannot pass for another's
         self.run_tool('doctor', '--live', '--wait', '30', env={'FAKE_RECALL': '1'})
@@ -1232,7 +1254,159 @@ class AltAgentTest(unittest.TestCase):
             self.write_config(config().replace(block, block.replace(field + FAKE_CMD, field + 'exec ' + FAKE_CMD)))
             r = self.run_tool('ask', 'x', '--resume', 'p')
             self.assertEqual(r.returncode, 2, r.stderr)
-            self.assertIn('commands of profile', r.stderr)
+            self.assertIn("the %s of profile 'fake' changed since this conversation\'s last round" % field.split()[0], r.stderr)
+        # its modes give arguments on its command line, so they count too
+        self.write_config(config().replace('modes    = { plan = "plan", edit', 'modes    = { plan = "plan --x", edit', 1))
+        r = self.run_tool('ask', 'x', '--resume', 'p')
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("the modes of profile 'fake' changed", r.stderr)
+        self.write_config(config())
+        r = self.run_tool('ask', 'x', '--resume', 'p')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('rounds: 2/3', r.stdout)
+
+    def fake_claude(self, name='fake-claude'):
+        """A claude executor stand-in: reads the prompt, answers with a result event for the session it was given
+        (--session-id on a first round, -r on a resume), and records its arguments."""
+        fake = self.tmp / name
+        fake.write_text('#!/bin/sh\ncat > /dev/null\necho "$@" >> "%s/claude-args"\nsid=""\n'
+                        'while [ $# -gt 0 ]; do case "$1" in --session-id|-r) sid="$2"; shift;; esac; shift; done\n'
+                        'printf \'{"type":"result","is_error":false,"result":"claude ok %%s","session_id":"%%s"}\\n\' '
+                        '"$sid" "$sid"\n' % self.state)
+        fake.chmod(0o755)
+        return fake
+
+    def claude_config(self, body, **over):
+        return (config(extra='\n[profiles.cl]\nexecutor = "claude"\n' + body, **over)
+                .replace('selectable = ["fake", "fake-review"]', 'selectable = ["fake", "fake-review", "cl"]'))
+
+    def test_native_profile_modes(self):
+        fake = self.fake_claude()
+        self.write_config(self.claude_config('command = "%s"\nmodes = ["plan"]\n' % fake))
+        r = self.run_tool('ask', 'x', '--profile', 'cl', '--mode', 'edit')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("profile 'cl' does not support --mode edit (supported: plan)", r.stderr)
+        self.assertEqual(self.task_dirs(), [])
+        r = self.run_tool('ask', 'x', '--profile', 'cl', '--label', 'c')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('claude ok', r.stdout)
+        self.assertIn('--permission-mode plan', (self.state / 'claude-args').read_text())
+        [conv] = list((self.home / 'conversations').glob('*.json'))
+        before = conv.read_text()
+        r = self.run_tool('ask', 'y', '--resume', 'c', '--mode', 'danger')   # every round is checked
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('does not support --mode danger', r.stderr)
+        self.assertEqual(conv.read_text(), before)
+        # listed in the order of the modes, whatever the config's order
+        self.write_config(self.claude_config('command = "%s"\nmodes = ["edit", "plan", "edit"]\n' % fake))
+        self.assertIn('  cl  modes: plan, edit; resume', self.run_tool('status').stdout)
+        # the cap is not part of where the session goes: widening it keeps the conversation resumable
+        r = self.run_tool('ask', 'y', '--resume', 'c', '--mode', 'edit')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('rounds: 2/3', r.stdout)
+        for bad in ('[]', '["write"]', '"plan"', '{ plan = "" }'):
+            self.write_config(self.claude_config('command = "%s"\nmodes = %s\n' % (fake, bad)))
+            r = self.run_tool('status')
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn('profiles.cl.modes, for a claude profile, is an array of the modes the AI may choose', r.stderr)
+        self.write_config(self.claude_config('command = "%s"\nresume = "x"\n' % fake))
+        self.assertIn('profiles.cl.resume applies only to command profiles', self.run_tool('status').stderr)
+
+    def test_resume_refuses_changed_native_profile(self):
+        # e.g. codex args = ["-p", "<profile>"] choose a provider: a changed profile must not get the conversation so far
+        fake = self.fake_claude()
+        other = self.fake_claude('other-claude')
+        base = 'command = "%s"\nmodel = "m1"\nargs = ["--a"]\n' % fake
+        self.write_config(self.claude_config(base))
+        r = self.run_tool('ask', 'x', '--profile', 'cl', '--label', 'c')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [conv] = list((self.home / 'conversations').glob('*.json'))
+        before = conv.read_text()
+        for field, changed in (('command', base.replace(str(fake), str(other))), ('model', base.replace('m1', 'm2')),
+                               ('args', base.replace('["--a"]', '["--a", "--b"]')),
+                               ('model, args', 'command = "%s"\n' % fake)):
+            self.write_config(self.claude_config(changed))
+            r = self.run_tool('ask', 'y', '--resume', 'c')
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("the %s of profile 'cl' changed since this conversation\'s last round" % field, r.stderr)
+            self.assertIn('another machine, account or provider', r.stderr)
+            self.assertEqual(conv.read_text(), before)                    # no round reserved
+        self.write_config(self.claude_config(base))
+        r = self.run_tool('ask', 'y', '--resume', 'c')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('rounds: 2/3', r.stdout)
+
+    def test_resume_refuses_profile_no_longer_selectable(self):
+        self.run_tool('ask', 'first', '--label', 'd')
+        self.run_tool('review', '--goal', 'g', '.', '--label', 'rv')
+        convs = {p: p.read_text() for p in (self.home / 'conversations').glob('*.json')}
+        self.write_config(config().replace('selectable = ["fake", "fake-review"]', 'selectable = ["fake-review"]'))
+        for args in (('ask', 'x', '--resume', 'd'), ('review', '--resume', 'rv')):
+            r = self.run_tool(*args)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("profile 'fake' is no longer in selectable, so its conversations cannot be resumed", r.stderr)
+            self.assertIn('  fake-review  modes:', r.stderr)                  # what it can use instead
+        self.assertEqual({p: p.read_text() for p in convs}, convs)
+        self.write_config(config())
+        r = self.run_tool('ask', 'x', '--resume', 'd')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('rounds: 2/3', r.stdout)
+
+    def test_resume_matches_the_last_round(self):
+        # a conversation from 0.4.0 may have changed profile between rounds: only the last round's helper has seen all
+        # of it, so the profile must match that round, whichever round the resume names
+        fake = self.fake_claude()
+        base = 'command = "%s"\nargs = ["--b"]\n' % fake
+        self.write_config(self.claude_config(base, max_rounds='5'))
+        t1 = self.task_id(self.run_tool('ask', 'one', '--profile', 'cl').stdout)
+        t2 = self.task_id(self.run_tool('ask', 'two', '--resume', t1).stdout)
+
+        def ran_with(tid, args):   # as if that round had run with other args (0.4.0 resumed regardless)
+            [d] = [d for d in self.task_dirs() if d.name == tid]
+            m = json.loads((d / 'meta.json').read_text())
+            m['exec']['args'] = args
+            (d / 'meta.json').write_text(json.dumps(m))
+        ran_with(t1, ['--a'])                          # round 1 elsewhere, round 2 as now: resumable through either
+        r = self.run_tool('ask', 'three', '--resume', t1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        t3 = self.task_id(r.stdout)
+        ran_with(t3, ['--a'])                          # the last round elsewhere: refused, even through round 2
+        r = self.run_tool('ask', 'four', '--resume', t2)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("the args of profile 'cl' changed since this conversation's last round", r.stderr)
+
+    def test_agy_resume_refused_before_its_probe(self):
+        # a resume that will be refused (changed profile, or a mode the profile does not allow) does not first run
+        # agy's sandbox probe with the profile as it is now
+        extra = '\n[profiles.gem]\nexecutor = "agy"\ncommand = "%s"\nmodel = "gemini-x"\nmodes = ["plan"]\nargs = %s\n'
+        selectable = ('selectable = ["fake", "fake-review"]', 'selectable = ["fake", "gem"]')
+        self.write_config(config(extra=extra % (FAKE_AGY, '[]')).replace(*selectable))
+        r = self.run_tool('ask', 'one', '--label', 'g', profile='gem')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        probe = self.state / 'agy-probe'
+        self.assertTrue(probe.exists())
+        probe.unlink()
+        r = self.run_tool('ask', 'two', '--resume', 'g', '--mode', 'edit')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("profile 'gem' does not support --mode edit (supported: plan)", r.stderr)
+        self.write_config(config(extra=extra % (FAKE_AGY, '["--effort", "low"]')).replace(*selectable))
+        r = self.run_tool('ask', 'two', '--resume', 'g')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("the args of profile 'gem' changed", r.stderr)
+        self.assertFalse(probe.exists())
+        self.write_config(config(extra=extra % (FAKE_AGY, '[]')).replace(*selectable))
+        r = self.run_tool('ask', 'two', '--resume', 'g')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(probe.exists())                # the probe runs once the resume can go ahead
+
+    def test_doctor_live_least_permissive_allowed_mode(self):
+        fake = self.fake_claude()
+        self.write_config(self.claude_config('command = "%s"\nmodes = ["auto", "edit"]\n' % fake))
+        r = self.run_tool('doctor', '--live', '--wait', '30', '--profile', 'cl')
+        self.assertIn('cl (mode edit): first round', r.stdout)
+        args = (self.state / 'claude-args').read_text()
+        self.assertIn('--permission-mode acceptEdits', args)
+        self.assertNotIn('--permission-mode plan', args)
 
     def test_cross_project_resume_uses_original_cwd(self):
         r = self.run_tool('ask', 'first')

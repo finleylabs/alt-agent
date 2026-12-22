@@ -12,7 +12,7 @@ Usage:
   alt-agent tasks
   alt-agent config [--default]
   alt-agent config edit
-  alt-agent doctor [--live [--wait <sec>]]
+  alt-agent doctor [--profile <profile>]... [--live [--wait <sec>]]
 
 A new conversation names its helper with --profile (one of the selectable profiles, listed with their notes by
 status); a resume keeps the conversation's profile.
@@ -29,8 +29,8 @@ tasks opens a read-only task browser in the terminal: conversations of every sco
 round's reply, prompt, log and details, and per-profile statistics with token use.
 config edit opens an interactive editor in the terminal (up / down to move, Enter to open, Save / Exit buttons).
 doctor checks the config and the executors without a model call; --live also makes a real round (and a resume)
-with each selectable profile, waiting up to --wait seconds per round (default 300); a round still running then keeps
-running like any task.
+with each selectable profile, in its least permissive mode, waiting up to --wait seconds per round (default 300); a
+round still running then keeps running like any task. --profile (repeatable) limits the checks to those profiles.
 
 Exit codes: 0 done; 1 failed or cancelled; 2 refused (arguments / config / round limit);
 3 still running, continue with `alt-agent wait <id>`.
@@ -73,7 +73,7 @@ if sys.version_info < (3, 11):
     sys.exit('alt-agent requires Python 3.11 or later (it uses the standard library tomllib)')
 import tomllib  # noqa: E402
 
-VERSION = '0.4.0'
+VERSION = '0.4.1'
 SELF = os.path.abspath(__file__)
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_RUNNING = 0, 1, 2, 3
 FINAL = ('done', 'failed', 'cancelled')
@@ -136,7 +136,10 @@ context_warn = "100KB"       # for profiles with files = "none": a note when one
 # note (with its modes, whether it can resume and whether it can see local files) in alt-agent status and when a call
 # names no profile, so say there what the helper is good at, when to use it and its limits.
 # The main session picks the permission mode per round (--mode plan / edit / auto / danger); the adapter maps
-# it to the executor's own options.
+# it to the executor's own options. modes = ["plan"] (or ["plan", "edit"], ...) limits the modes the AI may choose
+# for a codex, claude or agy profile (without it, all four); a command profile lists its modes in a table (below).
+# Changing a profile's command, model or args (reasoning effort included) ends its open conversations: alt-agent no
+# longer resumes them, so a changed profile, which could reach another machine, account or provider, never gets them.
 # files = "none" marks a helper that cannot see the caller's files (one on another machine without a shared mount,
 # or one run without tools): alt-agent tells the helper so, refuses review for it (review only says where the work
 # is), and notes large --context attachments. The default is files = "local".
@@ -683,9 +686,14 @@ def validate_config(raw, source):
                 if k in p:
                     bad('profiles.%s.%s is not used by command profiles: put everything in command' % (name, k))
         else:
-            for k in ('modes', 'resume'):
-                if k in p:
-                    bad('profiles.%s.%s applies only to command profiles' % (name, k))
+            if 'resume' in p:
+                bad('profiles.%s.resume applies only to command profiles' % name)
+            if 'modes' in p:   # a cap: the adapter maps each mode itself, so only the allowed modes are listed
+                modes = p['modes']
+                if (not is_str_list(modes) or not modes or any(m not in MODES for m in modes)):
+                    bad('profiles.%s.modes, for a %s profile, is an array of the modes the AI may choose (%s), e.g. '
+                        '["plan"]; leave it out to allow them all' % (name, p['executor'], '/'.join(MODES)))
+                p = {**p, 'modes': [m for m in MODES if m in modes]}
             if cmd and '/' in cmd and not os.path.isabs(os.path.expanduser(cmd)):
                 bad('profiles.%s.command must be an absolute path or a command name on PATH (not a relative path)' % name)
             cmd = os.path.expanduser(cmd) if cmd else None
@@ -2078,6 +2086,62 @@ def exec_snapshot(prof):
     return {k: prof[k] for k in ('executor', 'command', 'resume', 'modes', 'model', 'args')}
 
 
+def exec_changes(prof, snapshot):
+    """The fields of a profile that changed since a conversation's snapshot and decide where its session goes:
+    the binary or command templates, the model and the native arguments (e.g. codex -p choosing a provider).
+    A command profile's modes are part of its command line; a native profile's modes only cap the mode, which
+    every round checks anyway."""
+    keys = ('command', 'resume', 'model', 'args') + (('modes',) if prof['executor'] == 'command' else ())
+    return [k for k in keys if prof[k] != snapshot.get(k)]
+
+
+def resume_snapshot(prev, last):
+    """The exec snapshot a resume must match: that of the conversation's last round (last: its meta), whose helper
+    has seen the whole conversation, or the referenced round's (prev) when that record is gone. Rounds since 0.4.1
+    all match the first; in a conversation from 0.4.0 the profile may have changed between rounds, and a helper
+    that only some earlier round used has not seen the rest."""
+    s = (last or {}).get('exec')
+    return s if isinstance(s, dict) and s.get('executor') == prev['exec']['executor'] else prev['exec']
+
+
+def last_round_meta(key):
+    """The meta of a conversation's last round, read without the state lock (for the early checks), or {}."""
+    last_id = (read_json(conv_path(key), {}) or {}).get('last_task')
+    d = find_task(last_id) if isinstance(last_id, str) else None
+    return (read_json(d / 'meta.json', {}) or {}) if d else {}
+
+
+def check_resume_profile(cfg, tier, mode, prev, snapshot):
+    """The profile a resume continues with, or a refusal. Run before the slow work (the review target, the
+    executor's probe) and again under the state lock. snapshot: what the profile must still match (resume_snapshot)."""
+    executor = prev['exec']['executor']
+    prof = cfg['profiles'].get(prev.get('profile'))
+    if not prof:
+        raise Refuse('the original profile %r is no longer in the config, so the conversation cannot be resumed; start a new conversation' % prev.get('profile'))
+    if prof['executor'] != executor:
+        raise Refuse('the executor of profile %r changed from %s to %s, so the original session cannot be resumed; start a new conversation'
+                     % (prof['name'], executor, prof['executor']))
+    if not can_resume(prof):
+        raise Refuse('profile %r cannot resume (a command profile needs a resume template); start a new conversation' % prof['name'])
+    changed = exec_changes(prof, snapshot)
+    if changed:
+        raise Refuse('the %s of profile %r changed since this conversation\'s last round, so its session cannot be resumed '
+                     '(the conversation so far could reach another machine, account or provider); start a new conversation'
+                     % (', '.join(changed), prof['name']))
+    check_still_selectable(cfg, prof['name'])
+    check_mode(prof, mode)
+    check_files(prof, tier)
+    return prof
+
+
+def check_still_selectable(cfg, name):
+    """A resume continues only a conversation whose profile is still selectable: removing a profile from
+    selectable takes it out of use, including its conversations."""
+    if name not in cfg['selectable']:
+        raise Refuse('profile %r is no longer in selectable, so its conversations cannot be resumed; start a new '
+                     'conversation with a selectable profile:\n%s' % (name, '\n'.join(profile_lines(cfg))))
+
+
 def check_mode(prof, mode):
     """Before any round is reserved or published: the mode must be one the profile's executor supports."""
     supported = prof.get('modes') or tuple(MODES)
@@ -2141,8 +2205,6 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
     if prev.get('tier') != tier:
         raise Refuse('task %s is a %s; a resume must keep the original tier (alt-agent %s --resume)'
                      % (prev.get('id'), prev.get('tier'), prev.get('tier')))
-    if cfg['profiles'].get(prev.get('profile')):   # early, before the slow review target (checked again under the lock)
-        check_files(cfg['profiles'][prev['profile']], tier)
     sid = prev.get('resume_session') or prev.get('session_id')
     if not sid:
         if prev.get('status') == 'running':
@@ -2152,11 +2214,13 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
     if not prev.get('workdir') or not workdir.is_dir():
         raise Refuse('the working directory of this conversation (%s) no longer exists; start a new conversation' % (prev.get('workdir') or '?'))
     ensure_conv(prev)
-    prepared = prepare(workdir) if prepare else None   # slow work, outside the lock
     executor = prev['exec']['executor']
-    now_prof = cfg['profiles'].get(prev.get('profile'))   # checked again under the lock
-    state = executor_state(now_prof, base['mode'], workdir) if now_prof and now_prof['executor'] == executor else None
     key = conv_key(executor, sid)
+    # early, before the slow work (the review target, the executor's probe with the profile as it is now); checked
+    # again under the lock
+    now_prof = check_resume_profile(cfg, tier, base['mode'], prev, resume_snapshot(prev, last_round_meta(key)))
+    prepared = prepare(workdir) if prepare else None   # slow work, outside the lock
+    state = executor_state(now_prof, base['mode'], workdir)
     # Potentially slow death detection and reaping happen outside the state lock; inside it only a quick
     # re-check is done. If the last round changes meanwhile, release the lock and retry.
     refreshed = {prev['id']}
@@ -2188,6 +2252,7 @@ def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, s
         raise Refuse('this conversation\'s record is damaged (%s); start a new conversation' % conv_path(key))
     last_id = conv.get('last_task')
     last_dir = find_task_dir(last_id or '')
+    last = {}
     if last_dir:   # no directory: that round was interrupted before publication or cleaned up; allow as before
         last = read_json(last_dir / 'meta.json', {}) or {}
         if last.get('status') == 'running':
@@ -2199,20 +2264,7 @@ def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, s
         if last.get('status') not in FINAL:
             raise Refuse('cannot confirm that the previous round of this conversation (%s) has ended (its task record is unreadable); check %s'
                          % (last_id, last_dir / 'meta.json'))
-    prof = cfg['profiles'].get(prev.get('profile'))
-    if not prof:
-        raise Refuse('the original profile %r is no longer in the config, so the conversation cannot be resumed; start a new conversation' % prev.get('profile'))
-    if prof['executor'] != executor:
-        raise Refuse('the executor of profile %r changed from %s to %s, so the original session cannot be resumed; start a new conversation'
-                     % (prof['name'], executor, prof['executor']))
-    if not can_resume(prof):
-        raise Refuse('profile %r cannot resume (a command profile needs a resume template); start a new conversation' % prof['name'])
-    if executor == 'command' and any(prof[k] != prev['exec'].get(k) for k in ('command', 'resume')):
-        # e.g. the profile now runs on another machine: the old session id would be sent to a different backend
-        raise Refuse('the commands of profile %r have changed since this conversation started, so its session cannot be '
-                     'resumed; start a new conversation' % prof['name'])
-    check_mode(prof, base['mode'])
-    check_files(prof, tier)
+    prof = check_resume_profile(cfg, tier, base['mode'], prev, resume_snapshot(prev, last))
     rnd = int(conv.get('rounds') or 1) + 1
     if rnd > cfg['max_rounds']:
         raise Refuse('this conversation has reached its round limit of %d (max_rounds). You can start a new '
@@ -2620,14 +2672,15 @@ LIVE_FIRST = ('alt-agent doctor --live is checking that this helper works. Remem
 LIVE_RESUME = 'alt-agent doctor --live, second round: which code word did I ask you to remember? Reply with just the word.'
 
 
-def live_check(cfg, wait, line):
-    """doctor --live: a real first round for every selectable profile and, where the profile can resume, a resume
-    that must recall the profile's own code word from its first round; all profiles at once. Each round is an
-    ordinary ask: a round with no reply within wait keeps running like any task, and is reported with its id."""
-    print('live check: one real round per selectable profile, plus a resume where it can resume (up to %gs per '
-          'round; the rounds are ordinary tasks, listed by alt-agent status):' % wait)
-    words = {name: 'ALT-%s' % secrets.token_hex(3).upper() for name in cfg['selectable']}
-    modes = {name: next(m for m in MODES if m in (cfg['profiles'][name]['modes'] or MODES)) for name in cfg['selectable']}
+def live_check(cfg, names, wait, line):
+    """doctor --live: a real first round for each of names (selectable profiles) and, where the profile can resume, a
+    resume that must recall the profile's own code word from its first round; all profiles at once. Each round runs
+    in the profile's least permissive mode and is an ordinary ask: a round with no reply within wait keeps running
+    like any task, and is reported with its id."""
+    print('live check: one real round for each of %s, plus a resume where it can resume (up to %gs per round; the '
+          'rounds are ordinary tasks, listed by alt-agent status):' % (', '.join(names), wait))
+    words = {name: 'ALT-%s' % secrets.token_hex(3).upper() for name in names}
+    modes = {name: next(m for m in MODES if m in (cfg['profiles'][name]['modes'] or MODES)) for name in names}
 
     def outcome(proc):
         """(ok, task id, duration or reason, reply) of one ask (or the OSError that kept it from starting)."""
@@ -2668,14 +2721,14 @@ def live_check(cfg, wait, line):
         return {name: outcome(p) for name, p in procs.items()}
 
     try:
-        firsts = rounds({name: [LIVE_FIRST % words[name], '--profile', name] for name in cfg['selectable']})
+        firsts = rounds({name: [LIVE_FIRST % words[name], '--profile', name] for name in names})
         resumable = {name for name, r in firsts.items() if r[0] and can_resume(cfg['profiles'][name])}
         resumes = rounds({name: [LIVE_RESUME, '--resume', firsts[name][1]] for name in resumable}
                          if cfg['max_rounds'] > 1 else {})
     except KeyboardInterrupt:
         raise Fail('interrupted; check rounds already submitted keep running like any task: alt-agent status lists '
                    'them, and alt-agent cancel <id> stops one')
-    for name in cfg['selectable']:
+    for name in names:
         ok, tid, info, _ = firsts[name]
         head = '%s (mode %s): first round ' % (name, modes[name])
         if not ok:
@@ -2699,10 +2752,12 @@ def cmd_doctor(argv):
     """Self-check for humans: config, data directory, host session detection, each profile's executor. Makes no
     model call and alt-agent itself writes nothing; the executors run their own probes (--version, --help, and
     for agy its usage and /config), which may involve their own caching or temporary files. With --live it also makes a real round (and a resume)
-    with each selectable profile."""
-    opts, rest = parse_args(argv, {'--live': 'flag', '--wait': 'value'})
+    with each selectable profile. --profile (repeatable) limits both to the profiles named, e.g. to spend one
+    profile's quota only."""
+    opts, rest = parse_args(argv, {'--live': 'flag', '--wait': 'value', '--profile': 'multi'})
     if rest or ('--wait' in opts and not opts.get('--live')):
-        raise Refuse('usage: alt-agent doctor [--live [--wait <sec>]]')
+        raise Refuse('usage: alt-agent doctor [--profile <profile>]... [--live [--wait <sec>]]')
+    only = list(dict.fromkeys(opts.get('--profile') or []))
     live_wait = wait_seconds(opts, {'wait': 300.0}) if opts.get('--live') else None
     problems = 0
 
@@ -2732,14 +2787,22 @@ def cmd_doctor(argv):
         line(False, str(e))
         return EXIT_FAIL
     line(True, 'config valid: %s' % cfg['source'])
+    for name in only:
+        if name not in cfg['profiles']:
+            raise Refuse('profile %r does not exist (profiles: %s)' % (name, ', '.join(cfg['profiles'])))
+        if live_wait is not None and name not in cfg['selectable']:   # a live round is an ordinary ask
+            raise Refuse('profile %r is not in selectable, and doctor --live checks only selectable profiles (it runs '
+                         'ordinary rounds); check it without --live' % name)
     print('max_rounds = %d, wait = %ss, record = %s' % (cfg['max_rounds'], int(cfg['wait']), cfg['record']))
     print('selectable: %s' % ', '.join(cfg['selectable']))
     for name, prof in cfg['profiles'].items():
+        if only and name not in only:
+            continue
         print('profile %s (%s%s):' % (name, prof['executor'], ', selectable' if name in cfg['selectable'] else ''))
         for ok, msg in ADAPTERS[prof['executor']].doctor(prof):
             line(ok, msg, '  ')
     if live_wait is not None:
-        live_check(cfg, live_wait, line)
+        live_check(cfg, only or cfg['selectable'], live_wait, line)
     print('no problems found' if not problems else '%d problem(s) found' % problems)
     return EXIT_OK if not problems else EXIT_FAIL
 

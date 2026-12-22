@@ -40,6 +40,8 @@ COMMENT = re.compile(r'^(\s*)#\s?')
 # agent -> the example profile in the default config it starts from
 AGENTS = {'codex': 'astra', 'claude': 'opus', 'agy': 'hydrogen', 'pi': 'deepseek', 'other': 'my-cli'}
 NATIVE = ('codex', 'claude', 'agy')   # agents with their own executor (model and args fields)
+MODES = ('plan', 'edit', 'auto', 'danger')
+RESUMED_NOTE = 'note: conversations started before this change can no longer be resumed'
 CANNOT = 'this part of the file has a layout the editor cannot change safely; edit the file by hand'
 
 
@@ -1014,6 +1016,7 @@ class UI:
     # ---- changes
 
     def do(self, label, fn, *args):
+        before = self.session_fields()
         try:
             fn(*args)
         except EditError as e:
@@ -1021,7 +1024,29 @@ class UI:
             return False
         self.problem = self.check(self.ed.text())
         self.done = 'changed: ' + label   # msg keeps any note the change left
+        after = self.session_fields()
+        if not self.msg and any(name in after and after[name] != fields for name, fields in before.items()):
+            self.msg = RESUMED_NOTE
         return True
+
+    def session_fields(self):
+        """{profile: the fields alt-agent compares before resuming one of its conversations}: the binary or command
+        templates, the model and the args, and a command profile's modes (part of its command line); with the
+        defaults alt-agent fills in, so writing out a default (args = []) is no change."""
+        try:
+            profiles = self.ed.data().get('profiles', {})
+        except tomllib.TOMLDecodeError:
+            return {}
+        out = {}
+        for name, p in profiles.items() if isinstance(profiles, dict) else ():
+            if isinstance(p, dict):
+                native, cmd = p.get('executor') in NATIVE, p.get('command')
+                if native:
+                    cmd = os.path.expanduser(cmd) if isinstance(cmd, str) and cmd else None
+                out[name] = {'command': cmd, 'resume': p.get('resume'), 'model': p.get('model'), 'args': p.get('args', [])}
+                if not native:
+                    out[name]['modes'] = p.get('modes')
+        return out
 
     def set(self, table, key, value):
         """Set (or, with value None, remove) a top-level key or a profile's field."""
@@ -1227,7 +1252,10 @@ class UI:
             items.append(('note', str(p.get('note', '')), 'note'))
             items.append(('files', 'none (cannot see local files)' if p.get('files') == 'none' else 'local', 'files'))
             if p.get('executor') in NATIVE:
-                items += [('args', toml_value(p.get('args', [])), 'args'),
+                modes = p.get('modes')
+                items += [('modes', ', '.join(map(str, modes)) if isinstance(modes, list) and modes else
+                           'all (%s)' % ', '.join(MODES) if modes is None else toml_value(modes), 'allowed_modes'),
+                          ('args', toml_value(p.get('args', [])), 'args'),
                           ('binary', p.get('command') or '(%s on PATH)' % kind, 'binary')]
             else:
                 items += [('command', str(p.get('command', '')), 'command'),
@@ -1268,6 +1296,15 @@ class UI:
             k, i = self.choose('files', [(a, b, True) for a, b in opts], 1 if p.get('files') == 'none' else 0)
             if k == 'enter':
                 self.set(name, 'files', None if i == 0 else 'none')
+        elif field == 'allowed_modes':
+            current = p.get('modes') if isinstance(p.get('modes'), list) else list(MODES)
+            r = self.checklist('modes: the modes the AI may choose for %s with --mode' % name, list(MODES),
+                               [m for m in MODES if m in current])
+            if r is not None:
+                if not r:
+                    self.msg = 'keep at least one mode'
+                else:
+                    self.set(name, 'modes', None if set(r) == set(MODES) else [m for m in MODES if m in r])
         elif field == 'binary':
             v = self.ask('binary: the executable to run (empty: %s on PATH)' % p['executor'], p.get('command') or '')
             if v is not None:
@@ -1296,9 +1333,7 @@ class UI:
                     'the bash command for a resumed round (empty: the profile cannot resume)')
             v = self.ask('%s: %s' % (field, help), str(p.get(field) or ''))
             if v is not None and v != (p.get(field) or ''):
-                ok = self.set(name, field, v if v.strip() else None)
-                if ok and not self.msg:
-                    self.msg = 'note: conversations started with the old command can no longer be resumed'
+                self.set(name, field, v if v.strip() else None)
 
     def set_templates(self, name, p, flag, value, drop=()):
         """Set `flag value` (and remove the flags in drop) in both templates: staged on a copy and committed only
@@ -1314,7 +1349,6 @@ class UI:
                     staged.set(name, field, new)
         if staged.lines != self.ed.lines:
             self.ed.lines = staged.lines
-            self.msg = 'note: conversations started with the old command can no longer be resumed'
 
     def pick_model(self, name, p, kind, binary):
         models, _, err, source = self.catalog(kind, binary, p)
@@ -1375,8 +1409,8 @@ class UI:
                 staged.set(name, 'args', codex_with_effort(args, None) if kind == 'codex' else with_flag(args, '--effort', None, kind))
                 self.ed.lines = staged.lines
             if self.do('profiles.%s.model = %s, effort %s cleared' % (name, toml_value(value) if value else '(unset)', effort), both):
-                self.msg = 'effort %s is not offered by %s, so it was cleared; pick another under effort' % (
-                    effort, value or 'every model %s may choose' % kind)
+                self.msg = '; '.join(filter(None, ['effort %s is not offered by %s, so it was cleared; pick another under '
+                                                   'effort' % (effort, value or 'every model %s may choose' % kind), self.msg]))
             return
         self.set(name, 'model', value)
 

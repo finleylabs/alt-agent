@@ -365,6 +365,7 @@ class ReviewFixesTest(unittest.TestCase):
         p = ui.ed.data()['profiles']['codex']
         self.assertEqual((p['model'], p['args']), ('m-55', []))
         self.assertIn('effort ultra is not offered by m-55', ui.msg)
+        self.assertIn('can no longer be resumed', ui.msg)       # both notes: the model and args changed
         ui = make_ui(DEFAULT.replace('args     = []', 'args     = ["-c", "model_reasoning_effort=\\"low\\""]'))
         self.pick(ui, [C.Model('m-55', efforts=['low', 'xhigh'])], 1)   # supported: kept
         self.assertEqual(ui.ed.data()['profiles']['codex']['args'], ['-c', 'model_reasoning_effort="low"'])
@@ -606,6 +607,41 @@ class LookTest(unittest.TestCase):
         ui.ask = lambda *a, **k: 'pi -p --session-id {session} {mode} --verbose'
         ui.edit_field('pi', ui.ed.data()['profiles']['pi'], 'command')
         self.assertTrue(ui.done.startswith('changed:'))
+        self.assertIn('can no longer be resumed', ui.msg)
+
+    def test_native_modes(self):
+        # a native profile's modes: a checklist of the modes the AI may choose; all of them is the default (removed)
+        ui = make_ui(DEFAULT)
+        for picked, want in ((['edit', 'plan'], ['plan', 'edit']), (list(C.MODES), None)):
+            ui.checklist = lambda *a, **k: picked
+            ui.edit_field('codex', ui.ed.data()['profiles']['codex'], 'allowed_modes')
+            self.assertEqual(ui.ed.data()['profiles']['codex'].get('modes'), want)
+            self.assertIsNone(AA.config_problem(ui.ed.text()))
+            self.assertNotIn('resumed', ui.msg)               # a cap does not change where a session goes
+        ui.checklist = lambda *a, **k: []
+        before = ui.ed.text()
+        ui.edit_field('codex', ui.ed.data()['profiles']['codex'], 'allowed_modes')
+        self.assertEqual((ui.ed.text(), ui.msg), (before, 'keep at least one mode'))
+
+    def test_native_change_notes_old_conversations(self):
+        # alt-agent refuses to resume a conversation after its profile's binary, model or args changed
+        for field, value in (('args', ['-p', 'other']), ('model', 'm'), ('command', '/usr/bin/codex')):
+            ui = make_ui(DEFAULT)
+            ui.set('codex', field, value)
+            self.assertTrue(ui.done.startswith('changed:'), field)
+            self.assertIn('can no longer be resumed', ui.msg)
+        ui = make_ui(DEFAULT)
+        ui.set('codex', 'note', 'x')
+        self.assertEqual(ui.msg, '')
+        # writing out what alt-agent assumes anyway is no change: no args (args = []), no binary (command = "")
+        for field, value in (('args', []), ('command', '')):
+            ui = make_ui(DEFAULT.replace('args     = []', ''))
+            ui.set('codex', field, value)
+            self.assertTrue(ui.done.startswith('changed:'), field)
+            self.assertEqual(ui.msg, '', field)
+        # a command profile's modes are part of its command line
+        ui = make_ui(PI)
+        ui.set('pi', 'modes', {'plan': '--tools read'})
         self.assertIn('can no longer be resumed', ui.msg)
 
     def test_files_and_context_warn(self):
