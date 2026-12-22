@@ -25,6 +25,7 @@ TOOL = SKILL / 'scripts' / 'alt-agent'
 FAKE = ROOT / 'tests' / 'fake-executor'
 FAKE_CMD = shlex.quote(str(FAKE))   # command profiles run through bash: quote the path (it may contain spaces)
 FAKE_AGY = ROOT / 'tests' / 'fake-agy'
+FAKE_CODEX = ROOT / 'tests' / 'fake-codex'
 
 
 def load_module():
@@ -1375,6 +1376,177 @@ class AltAgentTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("the args of profile 'cl' changed since this conversation's last round", r.stderr)
 
+    def codex_profile(self, body='codex_profile = "work"\nargs = ["-c", "x=1"]\n'):
+        """A selectable codex profile cx run by fake-codex, with a codex home holding the codex profile work."""
+        home = self.tmp / 'codexhome'
+        home.mkdir(exist_ok=True)
+        (home / 'work.config.toml').write_text('model_provider = "work"\n')
+        self.write_config(config(extra='\n[profiles.cx]\nexecutor = "codex"\ncommand = "%s"\n%s' % (FAKE_CODEX, body))
+                          .replace('selectable = ["fake", "fake-review"]', 'selectable = ["fake", "cx"]'))
+        return home
+
+    def codex_rounds(self):
+        return [json.loads(ln) for ln in (self.state / 'codex-args').read_text().splitlines()]
+
+    def test_codex_profile_goes_before_exec(self):
+        # codex exec resume refuses --profile, so codex_profile goes before exec in every round
+        home = self.codex_profile()
+        env = {'CODEX_HOME': str(home)}
+        r = self.run_tool('ask', 'one', '--profile', 'cx', '--label', 'c', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('codex ok profile=work resumed=no', r.stdout)
+        r = self.run_tool('ask', 'two', '--resume', 'c', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('codex ok profile=work resumed=yes', r.stdout)
+        first, second = self.codex_rounds()
+        self.assertEqual(first[:3], ['--profile', 'work', 'exec'])
+        self.assertEqual(second[:4], ['--profile', 'work', 'exec', 'resume'])
+        for argv in (first, second):
+            self.assertEqual(argv.count('--profile'), 1)
+            self.assertIn('x=1', argv)                          # args stay after exec
+        # doctor probes the options with the profile in place, and checks its file
+        r = self.run_tool('doctor', '--profile', 'cx', env=env)
+        self.assertIn('✓ codex profile %s' % (home / 'work.config.toml'), r.stdout)
+        self.assertIn('✓ codex --profile work exec resume options complete', r.stdout)
+        # another codex profile is another provider: the conversation is not resumed with it
+        (home / 'other.config.toml').write_text('')
+        self.codex_profile('codex_profile = "other"\nargs = ["-c", "x=1"]\n')
+        r = self.run_tool('ask', 'three', '--resume', 'c', env=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("the codex_profile of profile 'cx' changed", r.stderr)
+
+    def test_codex_profile_file_missing(self):
+        # codex would silently run with its base config (e.g. another provider): no round is run then
+        home = self.codex_profile()
+        env = {'CODEX_HOME': str(home)}
+        self.run_tool('ask', 'one', '--profile', 'cx', '--label', 'c', env=env)
+        [conv] = list((self.home / 'conversations').glob('*.json'))
+        before, tasks = conv.read_text(), self.task_dirs()
+        (home / 'work.config.toml').unlink()
+        for args in (('ask', 'x', '--profile', 'cx'), ('ask', 'x', '--resume', 'c')):
+            r = self.run_tool(*args, env=env)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("profile 'cx' runs codex with the codex profile 'work', but %s does not exist" % (home / 'work.config.toml'),
+                          r.stderr)
+        self.assertEqual((conv.read_text(), self.task_dirs()), (before, tasks))
+        self.assertEqual(len(self.codex_rounds()), 1)
+        r = self.run_tool('doctor', '--profile', 'cx', env=env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('✗ codex profile work: %s does not exist (codex would run with its base config)' % (home / 'work.config.toml'),
+                      r.stdout)
+        # a file codex cannot read is no better
+        (home / 'work.config.toml').mkdir()
+        r = self.run_tool('ask', 'x', '--profile', 'cx', env=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('but cannot read %s' % (home / 'work.config.toml'), r.stderr)
+        (home / 'work.config.toml').rmdir()
+        # without a codex profile there is nothing to check
+        self.codex_profile('')
+        (home / 'work.config.toml').unlink()
+        r = self.run_tool('ask', 'x', '--profile', 'cx', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.codex_rounds()[-1][0], 'exec')
+
+    def test_codex_profile_validated(self):
+        for body, why in (('args = ["-p", "work"]\n', 'profiles.cx: args: -p sets a codex profile'),
+                          ('args = ["--profile=work"]\n', 'profiles.cx: args: --profile=work sets a codex profile'),
+                          ('args = ["-pwork"]\n', 'set codex_profile = "<name>" instead'),
+                          ('codex_profile = "../x"\n', "profiles.cx: codex_profile '../x' is not a codex profile name"),
+                          ('codex_profile = 1\n', 'profiles.cx.codex_profile must be a string'),
+                          ('codex_profile = "work\\n"\n', "codex_profile 'work\\n' is not a codex profile name"),
+                          ('codex_profile = "-work"\n', "codex_profile '-work' is not a codex profile name"),
+                          ('codex_profile = ""\n', "codex_profile '' is not a codex profile name"),
+                          ('codex_profile = "%s"\n' % ('a' * 101), 'is not a codex profile name (codex reads')):
+            self.codex_profile(body)
+            r = self.run_tool('status')
+            self.assertEqual(r.returncode, 2, body)
+            self.assertIn(why, r.stderr)
+        self.codex_profile('codex_profile = "%s"\n' % ('a' * 100))           # the longest name
+        self.assertEqual(self.run_tool('status').returncode, 0)
+        self.write_config(config(extra='\n[profiles.cl]\nexecutor = "claude"\ncodex_profile = "work"\n'))
+        self.assertIn('profiles.cl.codex_profile applies only to codex profiles', self.run_tool('status').stderr)
+        self.write_config(config().replace('[profiles.hidden]\n', '[profiles.hidden]\ncodex_profile = "work"\n'))
+        self.assertIn('profiles.hidden.codex_profile is not used by command profiles', self.run_tool('status').stderr)
+
+    def test_codex_profile_checked_when_the_helper_starts(self):
+        # the file may go between submission and the worker starting the helper: codex is not started then
+        home = self.codex_profile()
+        env = {'CODEX_HOME': str(home)}
+        self.run_tool('ask', 'one', '--profile', 'cx', '--label', 'c', env=env)
+        r = self.run_tool('ask', 'two', '--resume', 'c', env={**env, 'ALT_AGENT_FAULT': 'after-publish'})
+        self.assertEqual(r.returncode, 99)                         # published, but no worker started it
+        [tid] = [d.name for d in self.task_dirs() if self.meta(d.name)['round'] == 2]
+        (home / 'work.config.toml').unlink()
+        self.run_tool('_run', str(self.home / 'tasks' / tid), env=env)
+        m = self.meta(tid)
+        self.assertEqual(m['status'], 'failed')
+        self.assertIn("the codex profile 'work' cannot be used (%s does not exist)" % (home / 'work.config.toml'), m['error'])
+        self.assertIn('the helper was not started', m['error'])
+        self.assertNotIn('child_pid', m)
+        self.assertEqual(len(self.codex_rounds()), 1)
+
+    def test_codex_home_where_codex_looks(self):
+        # a relative CODEX_HOME is resolved where codex runs (the conversation's working directory), not the caller's
+        subprocess.run(['git', 'init', '-q', str(self.proj)], check=True, env=self.env)
+        sub = self.proj / 'sub'
+        (sub / 'cfg').mkdir(parents=True)
+        (sub / 'cfg' / 'work.config.toml').write_text('')
+        self.codex_profile()
+        env = {'CODEX_HOME': 'cfg'}
+        r = self.run_tool('ask', 'x', '--profile', 'cx', cwd=sub, env=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('%s does not exist' % (self.proj / 'cfg' / 'work.config.toml'), r.stderr)
+        (self.proj / 'cfg').mkdir()
+        (self.proj / 'cfg' / 'work.config.toml').write_text('')
+        r = self.run_tool('ask', 'x', '--profile', 'cx', cwd=sub, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('codex ok profile=work', r.stdout)
+        # without CODEX_HOME: .codex in HOME
+        h = self.tmp / 'h'
+        (h / '.codex').mkdir(parents=True)
+        env = {'CODEX_HOME': None, 'HOME': str(h)}
+        r = self.run_tool('ask', 'x', '--profile', 'cx', env=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('%s does not exist' % (h / '.codex' / 'work.config.toml'), r.stderr)
+        (h / '.codex' / 'work.config.toml').write_text('')
+        r = self.run_tool('ask', 'x', '--profile', 'cx', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('codex ok profile=work', r.stdout)
+
+    def test_codex_profile_and_earlier_snapshots(self):
+        # a round recorded before 0.4.2 has no codex_profile in its snapshot: as a profile without one
+        home = self.codex_profile('args = ["-c", "x=1"]\n')
+        env = {'CODEX_HOME': str(home)}
+        t1 = self.task_id(self.run_tool('ask', 'one', '--profile', 'cx', env=env).stdout)
+        [d] = [d for d in self.task_dirs() if d.name == t1]
+        m = json.loads((d / 'meta.json').read_text())
+        del m['exec']['codex_profile']
+        (d / 'meta.json').write_text(json.dumps(m))
+        r = self.run_tool('ask', 'two', '--resume', t1, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        t2 = self.task_id(r.stdout)
+        self.codex_profile('codex_profile = "work"\nargs = ["-c", "x=1"]\n')   # a codex profile added: another provider
+        r = self.run_tool('ask', 'three', '--resume', t2, env=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("the codex_profile of profile 'cx' changed", r.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root reads files regardless of their permissions')
+    def test_codex_home_unreadable(self):
+        # doctor reports a codex home it cannot look into instead of failing as a whole
+        home = self.codex_profile()
+        os.chmod(home, 0)
+        try:
+            r = self.run_tool('doctor', '--profile', 'cx', env={'CODEX_HOME': str(home)})
+            ask = self.run_tool('ask', 'x', '--profile', 'cx', env={'CODEX_HOME': str(home)})
+        finally:
+            os.chmod(home, 0o755)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+        self.assertIn('✗ codex profile work: cannot read', r.stdout)
+        self.assertIn('login credentials %s (cannot check' % (home / 'auth.json'), r.stdout)
+        self.assertEqual(ask.returncode, 2, ask.stdout + ask.stderr)
+        self.assertIn("runs codex with the codex profile 'work', but cannot read", ask.stderr)
+
     def test_agy_resume_refused_before_its_probe(self):
         # a resume that will be refused (changed profile, or a mode the profile does not allow) does not first run
         # agy's sandbox probe with the profile as it is now
@@ -2624,6 +2796,17 @@ class TaskSourceTest(unittest.TestCase):
                 mock.patch.object(self.mod, 'worker_gone', slow):
             self.mod.TaskSource.tasks()
         self.assertEqual(seen[2:], ['t2', 't3'])
+
+
+class CodexHomeTest(unittest.TestCase):
+    def test_codex_home(self):
+        mod = load_module()
+        with mock.patch.dict(os.environ, {'CODEX_HOME': '', 'HOME': ''}):      # as codex: an empty HOME is no home
+            self.assertEqual(mod.codex_home(), mod.real_home() / '.codex')
+        with mock.patch.dict(os.environ, {'CODEX_HOME': 'rel'}):
+            self.assertEqual(mod.codex_home('/w'), Path('/w/rel'))
+        with mock.patch.dict(os.environ, {'CODEX_HOME': '/abs'}):
+            self.assertEqual(mod.codex_home('/w'), Path('/abs'))
 
 
 class CodexParseTest(unittest.TestCase):

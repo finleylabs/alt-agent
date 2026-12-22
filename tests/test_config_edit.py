@@ -625,7 +625,7 @@ class LookTest(unittest.TestCase):
 
     def test_native_change_notes_old_conversations(self):
         # alt-agent refuses to resume a conversation after its profile's binary, model or args changed
-        for field, value in (('args', ['-p', 'other']), ('model', 'm'), ('command', '/usr/bin/codex')):
+        for field, value in (('args', ['-c', 'model_provider="other"']), ('model', 'm'), ('command', '/usr/bin/codex')):
             ui = make_ui(DEFAULT)
             ui.set('codex', field, value)
             self.assertTrue(ui.done.startswith('changed:'), field)
@@ -639,6 +639,21 @@ class LookTest(unittest.TestCase):
             ui.set('codex', field, value)
             self.assertTrue(ui.done.startswith('changed:'), field)
             self.assertEqual(ui.msg, '', field)
+        # the codex profile chooses the config codex runs with (e.g. another provider)
+        ui = make_ui(DEFAULT)
+        ui.ask = lambda *a, **k: ' work '
+        ui.edit_field('codex', ui.ed.data()['profiles']['codex'], 'codex_profile')
+        self.assertEqual(ui.ed.data()['profiles']['codex']['codex_profile'], 'work')
+        self.assertIsNone(AA.config_problem(ui.ed.text()))
+        self.assertIn('can no longer be resumed', ui.msg)
+        ui.ask = lambda *a, **k: ''
+        ui.edit_field('codex', ui.ed.data()['profiles']['codex'], 'codex_profile')
+        self.assertNotIn('codex_profile', ui.ed.data()['profiles']['codex'])
+        ui = make_ui(DEFAULT.replace('args     = []', 'codex_profile = ""\nargs     = []', 1))   # an invalid empty one
+        ui.ask = lambda *a, **k: ''
+        ui.edit_field('codex', ui.ed.data()['profiles']['codex'], 'codex_profile')
+        self.assertNotIn('codex_profile', ui.ed.data()['profiles']['codex'])
+        self.assertIsNone(AA.config_problem(ui.ed.text()))
         # a command profile's modes are part of its command line
         ui = make_ui(PI)
         ui.set('pi', 'modes', {'plan': '--tools read'})

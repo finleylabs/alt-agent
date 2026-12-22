@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""A stand-in for codex in tests, run as a codex profile's command: it answers --version and `exec [resume] --help`
+(what alt-agent doctor asks), and a round of `codex [--profile <name>] exec [resume] ... -` the way codex does: the
+prompt on stdin, JSON events on stdout (thread.started with the session id, the reply as an agent_message,
+turn.completed with usage), the reply also in the -o file. Like codex, it refuses --profile after `exec resume`
+and silently ignores a profile whose $CODEX_HOME/<name>.config.toml is missing. Each round's arguments are appended
+to $FAKE_STATE/codex-args (one JSON array per line).
+"""
+import json
+import os
+import sys
+import uuid
+from pathlib import Path
+
+args = sys.argv[1:]
+state = Path(os.environ.get('FAKE_STATE', '/tmp/alt-agent-fake'))
+HELP = ('Usage: codex exec%s [OPTIONS]\n  --json\n  -o, --output-last-message <FILE>\n  --skip-git-repo-check\n'
+        '  -c, --config <key=value>\n  --dangerously-bypass-approvals-and-sandbox\n')
+PROFILE_HELP = '  -p, --profile <CONFIG_PROFILE_V2>\n'   # exec only: exec resume has no --profile
+
+if args == ['--version']:
+    print('codex-cli 9.9.9')
+    sys.exit(0)
+profile = None
+if args[:1] == ['--profile']:
+    if len(args) < 2:
+        print("error: a value is required for '--profile <CONFIG_PROFILE_V2>' but none was supplied", file=sys.stderr)
+        sys.exit(2)
+    profile, args = args[1], args[2:]
+if args[:1] != ['exec']:
+    print('fake-codex: expected exec, got %s' % args[:1], file=sys.stderr)
+    sys.exit(2)
+resume = args[1:2] == ['resume']
+opts = args[2:] if resume else args[1:]
+if resume and any(a == '--profile' or a.startswith('--profile=') or (a.startswith('-p') and not a.startswith('--'))
+                  for a in opts):
+    print("error: unexpected argument '--profile' found", file=sys.stderr)
+    sys.exit(2)
+if '--help' in opts:
+    print(HELP % (' resume' if resume else '') + ('' if resume else PROFILE_HELP))
+    sys.exit(0)
+prompt = sys.stdin.read()
+state.mkdir(parents=True, exist_ok=True)
+with open(state / 'codex-args', 'a') as f:
+    f.write(json.dumps(sys.argv[1:]) + '\n')
+home = Path(os.environ.get('CODEX_HOME') or os.path.expanduser('~/.codex'))
+if profile and not (home / ('%s.config.toml' % profile)).is_file():
+    profile = None   # like codex: a missing profile file is ignored
+if opts[-1:] != ['-']:
+    print('fake-codex: expected the prompt on stdin (-) last', file=sys.stderr)
+    sys.exit(2)
+sid = opts[-2] if resume else str(uuid.uuid4())
+reply = 'codex ok profile=%s resumed=%s' % (profile or '-', 'yes' if resume else 'no')
+if '-o' in opts:
+    Path(opts[opts.index('-o') + 1]).write_text(reply)
+for ev in ({'type': 'thread.started', 'thread_id': sid},
+           {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': reply}},
+           {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'cached_input_tokens': 0, 'output_tokens': 3}}):
+    print(json.dumps(ev), flush=True)

@@ -153,7 +153,18 @@ args     = ["-c", "model_reasoning_effort=\"xhigh\""]   # extra native args
 note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding subtle bugs in a patch, checking a technical argument, finding where a design could fail. Speed: slow. Capability: highest. Rule-following: high."
 ```
 
-Changing a profile's binary or command templates, model, or args (reasoning effort included) ends its open conversations: `alt-agent` refuses to resume them, so a changed profile, which could reach another machine, account, or provider, never receives a conversation it did not have. Taking a profile out of `selectable` ends its conversations too. `config edit` notes this when you make such a change.
+Changing a profile's binary or command templates, model, `codex_profile`, or args (reasoning effort included) ends its open conversations: `alt-agent` refuses to resume them, so a changed profile, which could reach another machine, account, or provider, never receives a conversation it did not have. Taking a profile out of `selectable` ends its conversations too. `config edit` notes this when you make such a change.
+
+A codex profile can run codex with one of codex's own config profiles (`$CODEX_HOME/<name>.config.toml`, layered over codex's base config, e.g. for another provider):
+
+```toml
+[profiles.astra-alt]
+executor      = "codex"
+model         = "gpt-6.2-astra"
+codex_profile = "<name>"     # codex --profile <name>
+```
+
+`alt-agent` passes it before `exec`, the only place `codex exec resume` accepts it (so `args` may not set `-p`/`--profile`), and refuses a round (exit 2) while that file is missing or unreadable, since codex would silently run with its base config instead (checked again when the round starts the helper). `alt-agent doctor` checks the file.
 
 ### `alt-agent config edit`
 
@@ -171,7 +182,7 @@ A read-only, full-screen task browser for the terminal (run it over SSH like any
 python3 -m unittest discover -s tests -v
 ```
 
-Tests run `tests/fake-executor` through a `command` profile (and `tests/fake-agy` through an agy profile) and never call a real model; guards `codex` and `agy` first on `PATH` fail any accidental real call.
+Tests run `tests/fake-executor` through a `command` profile (and `tests/fake-agy` and `tests/fake-codex` through agy and codex profiles) and never call a real model; guards `codex` and `agy` first on `PATH` fail any accidental real call.
 
 ## License
 
