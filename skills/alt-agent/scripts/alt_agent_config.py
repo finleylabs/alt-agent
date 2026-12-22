@@ -1031,7 +1031,7 @@ class UI:
 
     def session_fields(self):
         """{profile: the fields alt-agent compares before resuming one of its conversations}: the binary or command
-        templates, the model and the args, and a command profile's modes (part of its command line); with the
+        templates, the model, the codex profile and the args, and a command profile's modes (part of its command line); with the
         defaults alt-agent fills in, so writing out a default (args = []) is no change."""
         try:
             profiles = self.ed.data().get('profiles', {})
@@ -1043,7 +1043,8 @@ class UI:
                 native, cmd = p.get('executor') in NATIVE, p.get('command')
                 if native:
                     cmd = os.path.expanduser(cmd) if isinstance(cmd, str) and cmd else None
-                out[name] = {'command': cmd, 'resume': p.get('resume'), 'model': p.get('model'), 'args': p.get('args', [])}
+                out[name] = {'command': cmd, 'resume': p.get('resume'), 'model': p.get('model'),
+                             'codex_profile': p.get('codex_profile'), 'args': p.get('args', [])}
                 if not native:
                     out[name]['modes'] = p.get('modes')
         return out
@@ -1249,6 +1250,8 @@ class UI:
             if kind != 'other':
                 items += [('model', model_of(p, kind) or '(%s\'s own default)' % kind, 'model'),
                           ('effort', effort_of(p, kind) or '(default)', 'effort')]
+            if kind == 'codex':
+                items.append(('codex profile', str(p.get('codex_profile') or '(none: codex\'s base config)'), 'codex_profile'))
             items.append(('note', str(p.get('note', '')), 'note'))
             items.append(('files', 'none (cannot see local files)' if p.get('files') == 'none' else 'local', 'files'))
             if p.get('executor') in NATIVE:
@@ -1296,6 +1299,11 @@ class UI:
             k, i = self.choose('files', [(a, b, True) for a, b in opts], 1 if p.get('files') == 'none' else 0)
             if k == 'enter':
                 self.set(name, 'files', None if i == 0 else 'none')
+        elif field == 'codex_profile':
+            v = self.ask('codex profile: codex runs with --profile <name>, layering $CODEX_HOME/<name>.config.toml over '
+                         'its base config (e.g. another provider); empty: none', str(p.get('codex_profile') or ''))
+            if v is not None and (v.strip() or None) != p.get('codex_profile'):   # also clears an invalid ""
+                self.set(name, 'codex_profile', v.strip() or None)
         elif field == 'allowed_modes':
             current = p.get('modes') if isinstance(p.get('modes'), list) else list(MODES)
             r = self.checklist('modes: the modes the AI may choose for %s with --mode' % name, list(MODES),

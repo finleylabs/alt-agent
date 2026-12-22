@@ -73,7 +73,7 @@ if sys.version_info < (3, 11):
     sys.exit('alt-agent requires Python 3.11 or later (it uses the standard library tomllib)')
 import tomllib  # noqa: E402
 
-VERSION = '0.4.1'
+VERSION = '0.4.2'
 SELF = os.path.abspath(__file__)
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_RUNNING = 0, 1, 2, 3
 FINAL = ('done', 'failed', 'cancelled')
@@ -138,8 +138,12 @@ context_warn = "100KB"       # for profiles with files = "none": a note when one
 # The main session picks the permission mode per round (--mode plan / edit / auto / danger); the adapter maps
 # it to the executor's own options. modes = ["plan"] (or ["plan", "edit"], ...) limits the modes the AI may choose
 # for a codex, claude or agy profile (without it, all four); a command profile lists its modes in a table (below).
-# Changing a profile's command, model or args (reasoning effort included) ends its open conversations: alt-agent no
-# longer resumes them, so a changed profile, which could reach another machine, account or provider, never gets them.
+# codex_profile = "<name>" (codex profiles only, beside model) runs codex with --profile <name>: $CODEX_HOME/<name>
+# .config.toml layered over codex's base config, e.g. another provider. alt-agent refuses a round while that file is
+# missing or unreadable, since codex would silently run with its base config instead.
+# Changing a profile's command, model, codex_profile or args (reasoning effort included) ends its open conversations:
+# alt-agent no longer resumes them, so a changed profile, which could reach another machine, account or provider,
+# never gets them.
 # files = "none" marks a helper that cannot see the caller's files (one on another machine without a shared mount,
 # or one run without tools): alt-agent tells the helper so, refuses review for it (review only says where the work
 # is), and notes large --context attachments. The default is files = "local".
@@ -653,13 +657,14 @@ def validate_config(raw, source):
                     'unless it is a command profile without a resume template; remove the field' % name)
             if k == 'family':
                 bad('profiles.%s.family is no longer used: describe the helper in note; remove the field' % name)
-            if k not in ('executor', 'command', 'resume', 'modes', 'model', 'args', 'version', 'network', 'files', 'note'):
+            if k not in ('executor', 'command', 'resume', 'modes', 'model', 'codex_profile', 'args', 'version', 'network',
+                         'files', 'note'):
                 bad('profiles.%s has unknown field %r' % (name, k))
         if p.get('files', 'local') not in ('local', 'none'):
             bad('profiles.%s.files must be "local" (the helper can see the caller\'s files, the default) or "none"' % name)
         if not isinstance(p.get('executor'), str) or p['executor'] not in ADAPTERS:
             bad('profiles.%s.executor must be one of %s' % (name, '/'.join(ADAPTERS)))
-        for k in ('command', 'resume', 'model', 'version', 'note'):
+        for k in ('command', 'resume', 'model', 'codex_profile', 'version', 'note'):
             if k in p and not isinstance(p[k], str):
                 bad('profiles.%s.%s must be a string' % (name, k))
         cmd = p.get('command')
@@ -682,12 +687,14 @@ def validate_config(raw, source):
                 for k, t in templates.items():
                     if 'session' not in CommandAdapter.tokens(t):   # the id alt-agent records must be the one the helper really uses
                         bad('profiles.%s.%s has no {session}, which a profile with a resume template needs' % (name, k))
-            for k in ('model', 'args', 'version'):
+            for k in ('model', 'codex_profile', 'args', 'version'):
                 if k in p:
                     bad('profiles.%s.%s is not used by command profiles: put everything in command' % (name, k))
         else:
             if 'resume' in p:
                 bad('profiles.%s.resume applies only to command profiles' % name)
+            if 'codex_profile' in p and p['executor'] != 'codex':
+                bad('profiles.%s.codex_profile applies only to codex profiles' % name)
             if 'modes' in p:   # a cap: the adapter maps each mode itself, so only the allowed modes are listed
                 modes = p['modes']
                 if (not is_str_list(modes) or not modes or any(m not in MODES for m in modes)):
@@ -704,7 +711,7 @@ def validate_config(raw, source):
         if not is_str_list(args):
             bad('profiles.%s.args must be an array of strings' % name)
         prof = {'name': name, 'executor': p['executor'], 'command': cmd, 'resume': p.get('resume'), 'modes': p.get('modes'),
-                'model': p.get('model'), 'args': args, 'files': p.get('files', 'local'),
+                'model': p.get('model'), 'codex_profile': p.get('codex_profile'), 'args': args, 'files': p.get('files', 'local'),
                 'version': p.get('version', ''), 'note': p.get('note', '')}
         err = ADAPTERS[p['executor']].validate(prof)
         if err:
@@ -1085,11 +1092,27 @@ def helper_env():
     return env
 
 
+def codex_home(workdir=None):
+    """Where codex keeps its config, logins and sessions, as the helper's codex sees it: $CODEX_HOME (a relative one
+    from the helper's working directory, where codex runs), else .codex in $HOME, or in the passwd home when HOME is
+    unset or empty (as codex finds the home directory)."""
+    v = os.environ.get('CODEX_HOME')
+    if v:
+        return Path(v) if os.path.isabs(v) else Path(workdir or os.getcwd()) / v
+    return Path(os.environ.get('HOME') or real_home()) / '.codex'
+
+
 class CodexAdapter:
     """codex exec: the permission mode maps to codex's own sandbox and approval settings; codex generates the
     session id, parsed from --json events. `codex exec resume` accepts neither -s/-C nor --approve-for-me, so
     the mode is always set with -c (every round sets all three keys, so a resume never inherits the previous
-    round's settings) and the working directory is the process cwd."""
+    round's settings) and the working directory is the process cwd.
+    codex_profile = "<name>" runs codex with --profile <name> ($CODEX_HOME/<name>.config.toml layered over the base
+    config, e.g. another provider), placed before exec: `codex exec resume` accepts it nowhere else, so args may not
+    set it. codex silently ignores a profile whose file is missing and runs with the base config, so a round is
+    refused then (preflight)."""
+
+    PROFILE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}')   # fullmatch: a file name, never a path or an option
 
     MODE_ARGS = {
         'plan': ['-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', '-c', 'approvals_reviewer="user"'],
@@ -1099,8 +1122,55 @@ class CodexAdapter:
     }
 
     @staticmethod
-    def validate(prof):
+    def profile_flag(args):
+        """The first arg that sets codex's --profile (-p <name>, --profile <name>, --profile=<name>, -p<name>), or None."""
+        return next((a for a in args if a in ('-p', '--profile') or a.startswith('--profile=')
+                     or (a.startswith('-p') and not a.startswith('--'))), None)
+
+    @classmethod
+    def validate(cls, prof):
+        flag = cls.profile_flag(prof.get('args') or [])
+        if flag:
+            return ('args: %s sets a codex profile, which `codex exec resume` would refuse after exec; set codex_profile '
+                    '= "<name>" instead (alt-agent passes it before exec)' % flag)
+        name = prof.get('codex_profile')
+        if name is not None and not cls.PROFILE_NAME.fullmatch(name):
+            return ('codex_profile %r is not a codex profile name (codex reads $CODEX_HOME/<name>.config.toml: up to 100 '
+                    'letters, digits, _ . -, starting with a letter or digit)' % name)
         return None
+
+    @staticmethod
+    def profile_problem(prof, workdir):
+        """(the codex profile file, or None; why it cannot be used, or None): it must be a readable file, since codex
+        silently runs with its base config without it. prof: a profile or a task's exec snapshot."""
+        if not prof.get('codex_profile'):
+            return None, None
+        path = codex_home(workdir) / ('%s.config.toml' % prof['codex_profile'])
+        try:
+            with open(path, 'rb'):
+                pass
+        except (FileNotFoundError, NotADirectoryError):
+            return path, '%s does not exist' % path
+        except OSError as e:   # e.g. a directory, or no permission
+            return path, 'cannot read %s: %s' % (path, e.strerror or e)
+        return path, None
+
+    @classmethod
+    def preflight(cls, prof, workdir):
+        """Before a round is published: the codex profile file must be readable (checked again when the worker starts
+        the helper, launch_problem)."""
+        why = cls.profile_problem(prof, workdir)[1]
+        if why:
+            raise Refuse('profile %r runs codex with the codex profile %r, but %s; codex would ignore it and run with its '
+                         'base config (e.g. another provider), so alt-agent runs no round with it. Ask the user to restore '
+                         'that file or change the profile' % (prof['name'], prof['codex_profile'], why))
+
+    @classmethod
+    def launch_problem(cls, snapshot, workdir):
+        """In the worker, just before the helper starts: why it must not (the codex profile file is gone), or None."""
+        why = cls.profile_problem(snapshot, workdir)[1]
+        return ('the codex profile %r cannot be used (%s), and codex would run with its base config instead'
+                % (snapshot['codex_profile'], why)) if why else None
 
     @staticmethod
     def preset_session():
@@ -1112,15 +1182,23 @@ class CodexAdapter:
         out, binary, found = doctor_executable(prof, 'codex')
         if not found:
             return out
+        path, why = CodexAdapter.profile_problem(prof, workdir_here())
+        head = ['--profile', prof['codex_profile']] if path else []
+        if path:
+            out.append((not why, 'codex profile %s' % (path if not why else '%s: %s (codex would run with its base config)'
+                                                       % (prof['codex_profile'], why))))
         need = ('--json', '--output-last-message', '--skip-git-repo-check', '--config', '--dangerously-bypass-approvals-and-sandbox')
         for sub in (['exec'], ['exec', 'resume']):
-            rc, text, _ = run_capture([binary, *sub, '--help'])
+            rc, text, _ = run_capture([binary, *head, *sub, '--help'])
             missing = [f for f in need if f not in text]
             out.append((rc == 0 and not missing, 'codex %s options %s' % (
-                ' '.join(sub), 'complete' if rc == 0 and not missing else 'missing: %s' % ', '.join(missing or ['(--help failed)']))))
-        home = Path(os.environ.get('CODEX_HOME') or (real_home() / '.codex'))
-        out.append(((home / 'auth.json').exists(), 'login credentials %s%s' % (home / 'auth.json',
-                                                                         '' if (home / 'auth.json').exists() else ' missing')))
+                ' '.join(head + sub), 'complete' if rc == 0 and not missing else 'missing: %s' % ', '.join(missing or ['(--help failed)']))))
+        auth = codex_home(workdir_here()) / 'auth.json'
+        try:
+            found, note = auth.exists(), ''
+        except OSError as e:   # e.g. no permission on the codex home
+            found, note = False, ' (cannot check: %s)' % (e.strerror or e)
+        out.append((found, 'login credentials %s%s' % (auth, note or ('' if found else ' missing'))))
         return out
 
     @classmethod
@@ -1130,10 +1208,10 @@ class CodexAdapter:
         if prof.get('model'):
             common += ['-m', prof['model']]
         common += prof.get('args') or []
-        binary = prof.get('command') or 'codex'
+        head = [prof.get('command') or 'codex'] + (['--profile', prof['codex_profile']] if prof.get('codex_profile') else [])
         if meta.get('resume_session'):
-            return [binary, 'exec', 'resume', *common, meta['resume_session'], '-']
-        return [binary, 'exec', *common, '-']
+            return [*head, 'exec', 'resume', *common, meta['resume_session'], '-']
+        return [*head, 'exec', *common, '-']
 
     @staticmethod
     def parse(tdir, rc):
@@ -1857,6 +1935,10 @@ def cmd_run(argv):
         if not shutil.which(cmd[0]):
             result = {'error': 'cannot start executor %s: executable not found' % cmd[0]}
             return
+        why = getattr(adapter, 'launch_problem', lambda snapshot, workdir: None)(prof, meta['workdir'])
+        if why:   # e.g. a file the round depends on went away after it was submitted
+            result = {'error': '%s; the helper was not started' % why}
+            return
         rfd, wfd = os.pipe()
         child = child_start = None
         try:
@@ -2083,15 +2165,15 @@ def report(tdir, meta, cfg):
 
 
 def exec_snapshot(prof):
-    return {k: prof[k] for k in ('executor', 'command', 'resume', 'modes', 'model', 'args')}
+    return {k: prof[k] for k in ('executor', 'command', 'resume', 'modes', 'model', 'codex_profile', 'args')}
 
 
 def exec_changes(prof, snapshot):
     """The fields of a profile that changed since a conversation's snapshot and decide where its session goes:
-    the binary or command templates, the model and the native arguments (e.g. codex -p choosing a provider).
+    the binary or command templates, the model, the codex profile (e.g. another provider) and the native arguments.
     A command profile's modes are part of its command line; a native profile's modes only cap the mode, which
-    every round checks anyway."""
-    keys = ('command', 'resume', 'model', 'args') + (('modes',) if prof['executor'] == 'command' else ())
+    every round checks anyway. (A snapshot from before codex_profile existed has none, as such a profile had.)"""
+    keys = ('command', 'resume', 'model', 'codex_profile', 'args') + (('modes',) if prof['executor'] == 'command' else ())
     return [k for k in keys if prof[k] != snapshot.get(k)]
 
 
@@ -2131,6 +2213,7 @@ def check_resume_profile(cfg, tier, mode, prev, snapshot):
     check_still_selectable(cfg, prof['name'])
     check_mode(prof, mode)
     check_files(prof, tier)
+    preflight(prof, prev['workdir'])
     return prof
 
 
@@ -2140,6 +2223,14 @@ def check_still_selectable(cfg, name):
     if name not in cfg['selectable']:
         raise Refuse('profile %r is no longer in selectable, so its conversations cannot be resumed; start a new '
                      'conversation with a selectable profile:\n%s' % (name, '\n'.join(profile_lines(cfg))))
+
+
+def preflight(prof, workdir):
+    """Before a round is reserved or published: the executor's own check that a round can run as configured in
+    workdir (the helper's working directory), if it has one."""
+    fn = getattr(ADAPTERS[prof['executor']], 'preflight', None)
+    if fn:
+        fn(prof, workdir)
 
 
 def check_mode(prof, mode):
@@ -2178,6 +2269,7 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
         prof = pick_profile(cfg, opts.get('--profile'))
         check_mode(prof, mode)
         check_files(prof, tier)
+        preflight(prof, ctx.workdir)   # early, before the slow work; again just before publication
         check_encodable(str(ctx.workdir))
         prepared = prepare(ctx.workdir) if prepare else None   # it may refuse: before the slower executor probe
         state = executor_state(prof, mode, ctx.workdir)
@@ -2185,6 +2277,7 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
         prompt = make_prompt(1, cfg['max_rounds'] if can_resume(prof) else 1, prepared, mode,
                              hint=mode_hint(prof, mode, state), files=prof['files'])
         check_encodable(prompt)
+        preflight(prof, ctx.workdir)
         meta = {**base, 'profile': prof['name'], 'workdir': str(ctx.workdir),
                 'label': label, 'resume_of': None, 'resume_session': None, 'round': 1,
                 'preset_session': ADAPTERS[prof['executor']].preset_session(), 'exec': exec_snapshot(prof)}

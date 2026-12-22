@@ -153,7 +153,18 @@ args     = ["-c", "model_reasoning_effort=\"xhigh\""]   # 额外原生参数
 note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding subtle bugs in a patch, checking a technical argument, finding where a design could fail. Speed: slow. Capability: highest. Rule-following: high."
 ```
 
-修改 profile 的可执行文件或命令模板、模型或 args（包括推理强度）后，它进行中的对话即告结束：`alt-agent` 会拒绝恢复这些对话，以免改动后的 profile（可能指向另一台机器、另一个账号或另一个 provider）收到它此前没有参与的对话内容。将 profile 移出 `selectable` 同样会结束其对话。`config edit` 在做出此类修改时会给出提示。
+修改 profile 的可执行文件或命令模板、模型、`codex_profile` 或 args（包括推理强度）后，它进行中的对话即告结束：`alt-agent` 会拒绝恢复这些对话，以免改动后的 profile（可能指向另一台机器、另一个账号或另一个 provider）收到它此前没有参与的对话内容。将 profile 移出 `selectable` 同样会结束其对话。`config edit` 在做出此类修改时会给出提示。
+
+codex profile 可以让 codex 使用它自己的某个配置档（`$CODEX_HOME/<name>.config.toml`，叠加在 codex 基础配置之上，例如换用另一个 provider）：
+
+```toml
+[profiles.astra-alt]
+executor      = "codex"
+model         = "gpt-6.2-astra"
+codex_profile = "<name>"     # codex --profile <name>
+```
+
+`alt-agent` 会把它放在 `exec` 之前（`codex exec resume` 只在这个位置接受它，因此 `args` 中不能写 `-p`/`--profile`）；该文件缺失或不可读时拒绝发起该轮（退出码 2），因为 codex 会静默改用基础配置（该轮启动协作 Agent 时会再次检查）。`alt-agent doctor` 会检查该文件。
 
 ### `alt-agent config edit`
 
@@ -171,7 +182,7 @@ note     = "Hard analysis, rigorous review, feasibility of plans. E.g. finding s
 python3 -m unittest discover -s tests -v
 ```
 
-测试通过 `command` profile 运行 `tests/fake-executor`（并通过 agy profile 运行 `tests/fake-agy`），不会调用真实模型；`PATH` 最前方的守卫 `codex` 与 `agy` 会拦截任何意外的真实调用。
+测试通过 `command` profile 运行 `tests/fake-executor`（并分别通过 agy、codex profile 运行 `tests/fake-agy`、`tests/fake-codex`），不会调用真实模型；`PATH` 最前方的守卫 `codex` 与 `agy` 会拦截任何意外的真实调用。
 
 ## 许可证
 
