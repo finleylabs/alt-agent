@@ -2616,9 +2616,8 @@ class AltAgentTest(unittest.TestCase):
         r2 = self.run_tool('ask', 'FAKE_SLEEP=60 FAKE_CHILD', '--resume', 'c', '--wait', '1')
         t2 = self.task_id(r2.stdout)
         self.assertTrue(wait_until(lambda: self.meta(t2).get('child_pid')))
-        time.sleep(0.5)
+        self.assertTrue(wait_until(lambda: len(self.fake_pids()) == 2, 20))   # the helper and its child are up
         pids = self.fake_pids()
-        self.assertEqual(len(pids), 2)
         os.kill(self.meta(t2)['pid'], signal.SIGKILL)
         r = self.run_tool('ask', 'after', '--resume', 'c', '--wait', '20')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

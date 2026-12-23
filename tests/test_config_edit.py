@@ -86,23 +86,23 @@ class EditorTest(unittest.TestCase):
         ed = C.Editor(DEFAULT)
         blk = C.example_block(ed.text(), 'pi')
         self.assertTrue(blk[3])
-        ed.add_profile('pi', blk[2], (blk[0], blk[1]))   # the commented-out example becomes the profile in place
+        ed.add_table('pi', blk[2], (blk[0], blk[1]))   # the commented-out example becomes the profile in place
         self.assertEqual(ed.text().count('[profiles.pi]'), 1)
         self.assertNotIn('# [profiles.pi]', ed.text())
         self.assertEqual(len(ed.text().splitlines()), len(DEFAULT.splitlines()))
         src = C.example_block(DEFAULT, 'claude-code')
-        ed.add_profile('cc', src[2])                       # another name: appended
+        ed.add_table('cc', src[2])                       # another name: appended
         self.assertTrue(ed.text().endswith('[profiles.cc]\n' + ''.join(src[2])))
         self.assertEqual(ed.data()['profiles']['cc']['executor'], 'claude')
-        ed.rename_profile('cc', 'cc2')
+        ed.rename_table('cc', 'cc2')
         self.assertIn('[profiles.cc2]', ed.text())
-        ed.remove_profile('cc2')
+        ed.remove_table('cc2')
         self.assertFalse(ed.text().endswith('\n\n'))
         self.assertNotIn('cc2', ed.data()['profiles'])
         with self.assertRaises(C.EditError):
-            ed.add_profile('pi', src[2])
+            ed.add_table('pi', src[2])
         with self.assertRaises(C.EditError):
-            ed.add_profile('bad name', src[2])
+            ed.add_table('bad name', src[2])
 
     def test_layouts_it_cannot_change_are_refused(self):
         text = 'default = "a"\n[profiles.a]\nexecutor = "codex"\nargs = [\n  "-x",\n]\n'
@@ -305,7 +305,7 @@ def with_pi():
     """The default config with its pi example enabled in place."""
     ed = C.Editor(DEFAULT)
     blk = C.example_block(DEFAULT, 'pi')
-    ed.add_profile('pi', blk[2], (blk[0], blk[1]))
+    ed.add_table('pi', blk[2], (blk[0], blk[1]))
     return ed.text()
 
 
@@ -569,7 +569,7 @@ class LookTest(unittest.TestCase):
                 text = transport.sub(r'\1\2\3\4', BUILTIN) if name == 'sol-devbox' else BUILTIN
                 ed = C.Editor(text)
                 blk = C.example_block(text, name)
-                ed.add_profile(name, blk[2], (blk[0], blk[1]))
+                ed.add_table(name, blk[2], (blk[0], blk[1]))
                 ed.set(None, 'selectable', [name])
                 self.assertIsNone(AA.config_problem(ed.text()))
 
@@ -632,10 +632,6 @@ class LookTest(unittest.TestCase):
         ui = make_ui(DEFAULT)
         self.assertEqual(ui.catalog('codex', None, {'transport': 'dev'})[:2], ([], None))
         self.assertIn('runs on another machine', ui.catalog('codex', None, {'transport': 'dev'})[2])
-        ui.ask = lambda *a, **k: 'dev'
-        ui.edit_field('codex', ui.ed.data()['profiles']['codex'], 'transport')
-        self.assertEqual(ui.ed.data()['profiles']['codex']['transport'], 'dev')
-        self.assertIn('can no longer be resumed', ui.msg)
 
     def test_native_change_notes_old_conversations(self):
         # alt-agent refuses to resume a conversation after its profile's binary, model or args changed
@@ -691,8 +687,226 @@ class LookTest(unittest.TestCase):
         self.assertIn('context_warn', ui.problem)              # saving is refused until it is fixed
 
 
+DEV = '\n[transports.dev]   # the build machine\ntype = "ssh"\nhost = "devhost"   # in ~/.ssh/config\n'
+
+
+class TransportTest(unittest.TestCase):
+    """[transports.<name>] tables: added, changed, renamed and removed in the editor, and chosen for a profile."""
+
+    def answers(self, ui, *asked, choose=()):
+        asked, choose = list(asked), list(choose)
+        ui.ask = lambda *a, **k: asked.pop(0)
+        ui.choose = lambda *a, **k: choose.pop(0)
+
+    def codex(self, ui):
+        return ui.ed.data()['profiles']['codex']
+
+    def test_tables(self):
+        ed = C.Editor(DEFAULT + DEV + '\n[profiles.dev]   # same name, another kind\nexecutor = "codex"\n')
+        table = ('transports', 'dev')
+        ed.set(table, 'host', 'other')
+        ed.set(table, 'workdir_root', '/srv/code')
+        self.assertIn('host = "other"     # in ~/.ssh/config\nworkdir_root = "/srv/code"\n', ed.text())
+        self.assertEqual(ed.data()['profiles']['dev'], {'executor': 'codex'})
+        ed.unset(table, 'workdir_root')
+        ed.rename_table(table, 'build')
+        self.assertIn('[transports.build]   # the build machine\n', ed.text())
+        self.assertIn('[profiles.dev]   # same name', ed.text())
+        for name, why in (('build', 'already exists'), ('bad name', 'letters, digits')):
+            with self.assertRaisesRegex(C.EditError, why):
+                ed.add_table(('transports', name), ['type = "ssh"\n'])
+        with self.assertRaisesRegex(C.EditError, 'no transport'):
+            ed.set(table, 'host', 'x')
+        ed.remove_table(('transports', 'build'))                 # the last one: no transports are left
+        self.assertNotIn('transports', ed.data())
+        self.assertEqual(ed.data()['profiles']['dev'], {'executor': 'codex'})
+        ed = C.Editor('[transports]\n' + DEV)                   # with a header of its own, that stays
+        ed.remove_table(table)
+        self.assertEqual(ed.data(), {'transports': {}})
+        ed = C.Editor('transports = { dev = { type = "ssh", host = "h" } }\n')   # inline: by hand only
+        for change in (lambda: ed.set(table, 'host', 'x'), lambda: ed.remove_table(table),
+                       lambda: ed.add_table(('transports', 'b'), ['type = "ssh"\n'])):
+            before = ed.text()
+            self.assertRaises(C.EditError, change)
+            self.assertEqual(ed.text(), before)
+
+    def test_add_and_choose_for_a_profile(self):
+        ui = make_ui(DEFAULT)
+        ui.set('codex', 'files', 'none')
+        # chosen in the profile's transport row, whose list ends with "+ add transport"
+        self.answers(ui, 'devbox', ' me@devhost ', '/srv/code', choose=[('enter', 1)])
+        ui.pick_transport('codex', self.codex(ui))
+        self.assertEqual(ui.ed.data()['transports'], {'devbox': {'type': 'ssh', 'host': 'me@devhost', 'workdir_root': '/srv/code'}})
+        self.assertEqual(self.codex(ui)['transport'], 'devbox')
+        self.assertNotIn('files', self.codex(ui))                # alt-agent refuses files with a transport
+        self.assertIsNone(ui.problem)
+        self.assertIn('files removed', ui.done)
+        self.assertIn('full path there', ui.msg)
+        self.assertIn('can no longer be resumed', ui.msg)
+        self.assertEqual(ui.transport_text('devbox'), 'ssh to me@devhost, under /srv/code  (used by codex)')
+        # the same again changes nothing; back to this machine
+        before = ui.ed.text()
+        self.answers(ui, choose=[('enter', 1)])
+        ui.pick_transport('codex', self.codex(ui))
+        self.assertEqual(ui.ed.text(), before)
+        self.answers(ui, choose=[('enter', 0)])
+        ui.pick_transport('codex', self.codex(ui))
+        self.assertNotIn('transport', self.codex(ui))
+        self.assertIn('this machine', ui.msg)
+
+    def test_add_cancelled_or_refused(self):
+        ui = make_ui(DEFAULT + DEV)
+        before = ui.ed.text()
+        for asked in ((None,), ('',), ('dev',), ('bad name',), ('b', None), ('b', ' '), ('b', 'h', None)):
+            self.answers(ui, *asked)
+            self.assertIsNone(ui.add_transport(), asked)
+        self.assertEqual(ui.ed.text(), before)
+        self.answers(ui, 'b', None, choose=[('enter', 2)])       # cancelled inside a profile's list: the profile stays
+        ui.pick_transport('codex', self.codex(ui))
+        self.assertEqual(ui.ed.text(), before)
+
+    def test_choosing_changes_everything_or_nothing(self):
+        # files written in a way the editor cannot remove: the new transport is not left behind without its profile
+        for files in ('"files" = "none"', 'files = """\nnone"""'):
+            ui = make_ui(DEFAULT.replace('[profiles.codex]\n', '[profiles.codex]\n%s\n' % files))
+            before = ui.ed.text()
+            self.answers(ui, 'devbox', 'devhost', '', choose=[('enter', 1)])
+            ui.pick_transport('codex', self.codex(ui))
+            self.assertEqual((ui.ed.text(), ui.msg, ui.done), (before, C.CANNOT, ''))
+        # and a rename changes no profile when one of them cannot be changed
+        ui = make_ui(DEFAULT.replace('[profiles.codex]\n', '[profiles.codex]\ntransport = "dev"\n') + DEV
+                     + '\n[profiles.b]\nexecutor = "codex"\n"transport" = "dev"\n')
+        before = ui.ed.text()
+        self.answers(ui, 'build')
+        self.assertIsNone(ui.rename_transport('dev', ui.transport_users('dev')))
+        self.assertEqual((ui.ed.text(), ui.msg), (before, C.CANNOT))
+
+    def test_conflicting_files_removed(self):
+        text = DEFAULT.replace('[profiles.codex]\n', '[profiles.codex]\ntransport = "dev"\nfiles = "none"\n')
+        for asked, choose, config in (((), 1, text + DEV),                  # the same transport chosen again
+                                      (('dev', 'devhost', ''), 1, text)):   # one added under the name it already gives
+            ui = make_ui(config)
+            self.assertIsNotNone(ui.problem)
+            self.answers(ui, *asked, choose=[('enter', choose)])
+            ui.pick_transport('codex', self.codex(ui))
+            self.assertEqual((self.codex(ui).get('files'), self.codex(ui)['transport'], ui.problem), (None, 'dev', None))
+        ui = make_ui(text + DEV)                                             # or in the files row, where Enter removes it
+        rows = []
+        steps = [('enter', 5), ('back', 0)]
+        ui.choose = lambda title, r, *a, **k: (rows.append(r), steps.pop(0))[1]
+        ui.profile('codex')
+        self.assertIn('Enter removes it', rows[0][5][1])
+        self.assertIsNone(ui.problem)
+
+    def test_transport_where_it_is_refused_can_be_cleared(self):
+        for executor in ('executor = "agy"', 'executor = "command"\ncommand = "x"\nmodes = { plan = "" }'):
+            ui = make_ui(DEFAULT + DEV + '\n[profiles.other]\n%s\ntransport = "dev"\n' % executor)
+            self.assertIsNotNone(ui.problem)
+            rows = []
+            ui.choose = lambda title, r, *a, **k: (rows.append([x[0] for x in r]), ('back', 0))[1]
+            ui.version = lambda b: (False, '')
+            ui.profile('other')
+            self.assertIn('transport', rows[0])
+            ui.choose = lambda title, r, *a, **k: (rows.append([x[0] for x in r]), ('enter', 0))[1]
+            ui.pick_transport('other', ui.ed.data()['profiles']['other'])
+            self.assertEqual(rows[1], ['(this machine)'])
+            self.assertIsNone(ui.problem)
+
+    def test_values_of_the_wrong_type_are_shown(self):
+        ui = make_ui(DEFAULT.replace('[profiles.codex]\n', '[profiles.codex]\ntransport = "dev"\ncommand = 123\nmodel = 5\n')
+                     .replace('args     = []', 'args     = 2026-01-01') + DEV + 'ssh_options = 2026-01-01\n')
+        rows = []
+        for screen, name in ((ui.transport, 'dev'), (ui.profile, 'codex')):
+            ui.choose = lambda title, r, *a, **k: (rows.extend(r), ('back', 0))[1]
+            screen(name)
+        self.assertEqual([r[1] for r in rows if r[0] in ('ssh options', 'args')], ['2026-01-01'] * 2)
+        self.assertTrue(all(isinstance(v, str) for _, v, _ in rows))
+        self.answers(ui, '["-4"]', choose=[('enter', 2), ('back', 0)])       # and can be corrected
+        ui.transport('dev')
+        self.assertEqual(ui.ed.data()['transports']['dev']['ssh_options'], ['-4'])
+
+    def test_values_of_the_wrong_type_are_corrected_by_the_same_text(self):
+        # numbers where text belongs: choosing or typing what the row shows writes it as text
+        text = DEFAULT.replace('[profiles.codex]\n', '[profiles.codex]\ntransport = 123\ncodex_profile = 45\ncommand = 67\n')
+        ui = make_ui(text + DEV.replace('dev]', '123]'))
+        self.assertIsNotNone(ui.problem)
+        self.answers(ui, '45', '67', choose=[('enter', 2), ('enter', 3), ('enter', 1), ('enter', 7), ('back', 0)])
+        ui.profile('codex')
+        self.assertEqual([self.codex(ui)[k] for k in ('codex_profile', 'transport', 'command')], ['45', '123', '67'])
+        self.assertIsNone(ui.problem)
+        ui = make_ui(DEFAULT + '\n[profiles.c]\nexecutor = "command"\ncommand = 5\nmodes = { plan = "" }\n')
+        self.answers(ui, '5', choose=[('enter', 2), ('back', 0)])
+        ui.profile('c')
+        self.assertEqual((ui.ed.data()['profiles']['c']['command'], ui.problem), ('5', None))
+
+    def test_resumed_note_matches_alt_agent(self):
+        # the note appears exactly when alt-agent would refuse a resume (exec_changes)
+        home = os.path.expanduser('~')
+        remote = DEFAULT.replace('[profiles.codex]\n', '[profiles.codex]\ntransport = "dev"\ncommand = "~/bin/codex"\n')
+        dev, seen = ('transports', 'dev'), []
+        for text, table, key, value in (
+                (remote, dev, 'ssh', home + '/bin/ssh'), (remote, dev, 'ssh', '/usr/bin/ssh'), (remote, dev, 'ssh_options', ['-4']),
+                (remote, dev, 'host', 'other'), (remote, dev, 'workdir_root', '/srv'), (remote, 'codex', 'command', home + '/bin/codex'),
+                (DEFAULT, dev, 'host', 'other'), (DEFAULT, dev, 'ssh_options', ['-4'])):
+            ui = make_ui(text + DEV + 'ssh = "~/bin/ssh"\n')
+            snapshot = AA.exec_snapshot(AA.validate_config(ui.ed.data(), 'test')['profiles']['codex'])
+            ui.set(table, key, value)
+            changed = AA.exec_changes(AA.validate_config(ui.ed.data(), 'test')['profiles']['codex'], snapshot)
+            self.assertEqual(C.RESUMED_NOTE in ui.msg, bool(changed), (table, key, value, changed))
+            seen.append(bool(changed))
+        self.assertEqual(seen, [False, True, True, True, False, True, False, False])
+
+    def test_last_profile_removed(self):
+        ui = make_ui('selectable = ["a"]\n\n[profiles.a]\nexecutor = "codex"\n')
+        self.answers(ui, choose=[('remove', 0)])
+        self.assertTrue(ui.remove('a', ui.ed.data()))
+        self.assertEqual(ui.ed.data(), {'selectable': []})
+
+    def test_unknown_transport_can_be_cleared(self):
+        ui = make_ui(DEFAULT.replace('[profiles.codex]\n', '[profiles.codex]\ntransport = "gone"\n'))
+        self.assertIn('nonexistent transport', ui.problem)
+        self.answers(ui, choose=[('enter', 0)])
+        ui.pick_transport('codex', self.codex(ui))
+        self.assertIsNone(ui.problem)
+
+    def test_change_rename_remove(self):
+        ui = make_ui(DEFAULT.replace('[profiles.codex]\n', '[profiles.codex]\ntransport = "dev"\n') + DEV)
+        self.assertIsNone(ui.problem)
+        table = ('transports', 'dev')
+        # what alt-agent compares before a resume: where the transport leads, not its name or workdir_root
+        ui.set(table, 'workdir_root', '~/code')
+        self.assertEqual((ui.done, ui.msg), ('changed: transports.dev.workdir_root = "~/code"', ''))
+        self.answers(ui, 'build')
+        self.assertEqual(ui.rename_transport('dev', ui.transport_users('dev')), 'build')
+        self.assertEqual((self.codex(ui)['transport'], ui.msg, ui.problem), ('build', '', None))
+        ui.set(('transports', 'build'), 'host', 'other')
+        self.assertIn('can no longer be resumed', ui.msg)
+        # in use: not removed, which would leave the profile without its machine
+        before = ui.ed.text()
+        self.assertFalse(ui.remove_transport('build', ui.transport_users('build')))
+        self.assertIn('in use', ui.msg)
+        self.assertEqual(ui.ed.text(), before)
+        ui.set('codex', 'transport', None)
+        self.answers(ui, choose=[('remove', 0)])
+        self.assertTrue(ui.remove_transport('build', ui.transport_users('build')))
+        self.assertNotIn('transports', ui.ed.data())
+
+    def test_screen(self):
+        ui = make_ui(DEFAULT + DEV)
+        steps = [(('enter', 0), 'other'), (('enter', 1), '/srv/code'), (('enter', 2), '["-p", "2222"]'), (('enter', 2), 'nope'),
+                 (('enter', 2), '[1]'), (('enter', 0), ' '), (('enter', 3), '~/bin/ssh'), (('enter', 1), None), (('back', 0), None)]
+        self.answers(ui, *[a for c, a in steps if c[0] == 'enter'], choose=[c for c, _ in steps])
+        ui.transport('dev')
+        self.assertEqual(ui.ed.data()['transports']['dev'], {'type': 'ssh', 'host': 'other', 'workdir_root': '/srv/code',
+                                                             'ssh_options': ['-p', '2222'], 'ssh': '~/bin/ssh'})
+        self.assertIsNone(ui.problem)
+        self.answers(ui, '', '', '', choose=[('enter', 1), ('enter', 2), ('enter', 3), ('back', 0)])   # emptied: the defaults
+        ui.transport('dev')
+        self.assertEqual(ui.ed.data()['transports']['dev'], {'type': 'ssh', 'host': 'other'})
+
+
 class TerminalTest(unittest.TestCase):
-    KEYS = {'DOWN': '\x1b[B', 'UP': '\x1b[A', 'RIGHT': '\x1b[C', 'DOWN-APP': '\x1bOB', 'END': '\x1b[F', 'ENTER': '\r', 'ESC': '\x1b',
+    KEYS = {'DOWN': '\x1b[B', 'UP': '\x1b[A', 'RIGHT': '\x1b[C', 'DOWN-APP': '\x1bOB', 'HOME': '\x1b[H', 'END': '\x1b[F', 'ENTER': '\r', 'ESC': '\x1b',
             'CTRL-U': '\x15'}
 
     def setUp(self):
@@ -758,6 +972,19 @@ class TerminalTest(unittest.TestCase):
         self.assertEqual((self.home / 'config.toml').read_text(), DEFAULT.replace('wait       = "60s" ', 'wait       = "90s" '))
         self.assertEqual((self.home / 'config.toml.bak').read_text(), DEFAULT)
 
+    def test_add_transport_and_use_it(self):
+        (self.home / 'config.toml').write_text(DEFAULT)
+        code, out = self.drive(['END', 'ENTER', 'CTRL-U', 'dev', 'ENTER', 'devhost', 'ENTER', '/srv/code', 'ENTER',   # + add transport
+                                'ESC', 'HOME', *['DOWN'] * 6, 'ENTER',          # the codex profile, after the 6 settings
+                                *['DOWN'] * 3, 'ENTER', 'DOWN', 'ENTER',        # its transport row: dev, below (this machine)
+                                'ESC', 'END', 'DOWN', 'ENTER', 'ENTER', 'RIGHT', 'ENTER'])
+        self.assertEqual(code, 0)
+        self.assertIn('ssh to devhost, under /srv/code', out)
+        text = (self.home / 'config.toml').read_text()
+        self.assertTrue(text.endswith('\n[transports.dev]\ntype = "ssh"\nhost = "devhost"\nworkdir_root = "/srv/code"\n'), text[-200:])
+        self.assertEqual(C.tomllib.loads(text)['profiles']['codex']['transport'], 'dev')
+        self.assertIsNone(AA.config_problem(text))
+
     def test_quit_without_saving_and_no_file_yet(self):
         code, out = self.drive(['DOWN', 'ENTER', 'CTRL-U', '5', 'ENTER', 'END', 'DOWN', 'RIGHT', 'ENTER',
                                 'RIGHT', 'ENTER'])
@@ -819,7 +1046,8 @@ class TerminalTest(unittest.TestCase):
 
     def test_needs_a_terminal(self):
         r = subprocess.run([sys.executable, str(TOOL), 'config', 'edit'], capture_output=True, text=True,
-                           stdin=subprocess.DEVNULL, env={**os.environ, 'ALT_AGENT_HOME': str(self.home)})
+                           stdin=subprocess.DEVNULL, env={**{k: v for k, v in os.environ.items() if k != 'ALT_AGENT_DEPTH'},
+                                                          'ALT_AGENT_HOME': str(self.home)})
         self.assertEqual(r.returncode, 2)
         self.assertIn('needs a terminal', r.stderr)
 

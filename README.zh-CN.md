@@ -127,7 +127,7 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
 
 ### 在另一台机器上运行的协作 Agent（transport）
 
-codex 或 claude 协作 Agent 可以在另一台机器上处理那里的文件，例如能直接编译、跑测试的开发机。`[transports.<name>]` 说明如何连接（ssh），设置了 `transport = "<name>"` 的 profile 就在那台机器上运行：
+codex 或 claude 协作 Agent 可以在另一台机器上处理那里的文件，例如能直接编译、跑测试的开发机。`[transports.<name>]` 说明如何连接（ssh），设置了 `transport = "<name>"` 的 profile 就在那台机器上运行（两者都可以在 `alt-agent config edit` 中设置）：
 
 ```toml
 [transports.devbox]
@@ -198,7 +198,7 @@ codex_profile = "<name>"     # codex --profile <name>
 
 ### `alt-agent config edit`
 
-内置终端配置编辑器，直接在提示符下方打开，可交互式管理 profile、模型与推理强度、`selectable` 以及全局参数；保存前会高亮预览变更并校验配置，同时保留原有注释与排版。
+内置终端配置编辑器，直接在提示符下方打开，可交互式管理 profile、模型与推理强度、transport（在哪台机器上运行）、`selectable` 以及全局参数；保存前会高亮预览变更并校验配置，同时保留原有注释与排版。
 
 ![alt-agent config edit](docs/config-edit.svg)
 
