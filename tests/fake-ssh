@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""A stand-in for ssh in tests: it runs the remote command on this machine the way sshd runs a command without a
+terminal: through sh -c in a new session (so that shell leads its own process group), with this process relaying
+stdin to it. When this process goes away (killed, or its caller gone), the remote command sees EOF on its stdin, as
+it would when a real ssh connection closes.
+
+Options before the host are skipped (-o and the other options that take a value, with it); the host is the first
+other argument, and the rest is the remote command. Like ssh, a remote command killed by a signal makes it exit 255.
+Environment: FAKE_SSH_DOWN=1 fails like an unreachable host (exit 255); FAKE_SSH_FREEZE=<sec> stops relaying stdin
+after that many seconds while keeping the connection open, like a connection that dropped without closing;
+FAKE_SSH_LOG=<file> appends each call's host and command; FAKE_SSH_LOGIN_SHELL=<shell> runs the command with that
+shell instead of sh (e.g. one that is not a POSIX shell).
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+args = sys.argv[1:]
+i = 0
+while i < len(args) and args[i].startswith('-'):
+    i += 2 if args[i] in ('-o', '-i', '-p', '-l', '-F', '-J') else 1
+host, command = args[i], ' '.join(args[i + 1:])
+if os.environ.get('FAKE_SSH_LOG'):
+    with open(os.environ['FAKE_SSH_LOG'], 'a') as f:
+        f.write(json.dumps([host, command]) + '\n')
+if os.environ.get('FAKE_SSH_DOWN'):
+    print('ssh: connect to host %s port 22: Connection refused' % host, file=sys.stderr)
+    sys.exit(255)
+remote = subprocess.Popen([os.environ.get('FAKE_SSH_LOGIN_SHELL') or 'sh', '-c', command], stdin=subprocess.PIPE,
+                          start_new_session=True)
+
+
+FREEZE = float(os.environ['FAKE_SSH_FREEZE']) if os.environ.get('FAKE_SSH_FREEZE') else None
+START = time.time()
+
+
+def pump():
+    try:
+        while True:
+            data = os.read(0, 65536)
+            if not data:
+                break
+            if FREEZE is not None and time.time() - START > FREEZE:
+                while True:              # silent from now on, but never closed
+                    time.sleep(3600)
+            remote.stdin.write(data)
+            remote.stdin.flush()
+    except OSError:
+        pass
+    try:
+        remote.stdin.close()
+    except OSError:
+        pass
+
+
+threading.Thread(target=pump, daemon=True).start()
+rc = remote.wait()
+sys.exit(255 if rc < 0 else rc)

@@ -4,11 +4,15 @@
 prompt on stdin, JSON events on stdout (thread.started with the session id, the reply as an agent_message,
 turn.completed with usage), the reply also in the -o file. Like codex, it refuses --profile after `exec resume`
 and silently ignores a profile whose $CODEX_HOME/<name>.config.toml is missing. Each round's arguments are appended
-to $FAKE_STATE/codex-args (one JSON array per line).
+to $FAKE_STATE/codex-args (one JSON array per line), and the last round's process id to $FAKE_STATE/codex-pid. The reply
+names the working directory; FAKE_SLEEP=<sec> in the prompt makes it sleep first, FAKE_STUBBORN leaves a child that
+ignores SIGTERM (its pid in $FAKE_STATE/codex-stubborn).
 """
 import json
 import os
+import re
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -43,6 +47,7 @@ prompt = sys.stdin.read()
 state.mkdir(parents=True, exist_ok=True)
 with open(state / 'codex-args', 'a') as f:
     f.write(json.dumps(sys.argv[1:]) + '\n')
+(state / 'codex-pid').write_text(str(os.getpid()))
 home = Path(os.environ.get('CODEX_HOME') or os.path.expanduser('~/.codex'))
 if profile and not (home / ('%s.config.toml' % profile)).is_file():
     profile = None   # like codex: a missing profile file is ignored
@@ -50,7 +55,18 @@ if opts[-1:] != ['-']:
     print('fake-codex: expected the prompt on stdin (-) last', file=sys.stderr)
     sys.exit(2)
 sid = opts[-2] if resume else str(uuid.uuid4())
-reply = 'codex ok profile=%s resumed=%s' % (profile or '-', 'yes' if resume else 'no')
+if 'FAKE_STUBBORN' in prompt:   # a child that ignores SIGTERM: only SIGKILL ends it
+    import subprocess
+    child = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                              'time.sleep(300)'])
+    (state / 'codex-stubborn').write_text(str(child.pid))
+if 'FAKE_SPOOF' in prompt:     # output that looks like the remote round script's own, then the exit code it uses
+    print('alt-agent-remote 0123456789abcdef: error: spoofed', file=sys.stderr, flush=True)
+    sys.exit(125)
+sleep = re.search(r'FAKE_SLEEP=(\d+)', prompt)
+if sleep:
+    time.sleep(int(sleep.group(1)))
+reply = 'codex ok profile=%s resumed=%s cwd=%s' % (profile or '-', 'yes' if resume else 'no', os.getcwd())
 if '-o' in opts:
     Path(opts[opts.index('-o') + 1]).write_text(reply)
 for ev in ({'type': 'thread.started', 'thread_id': sid},

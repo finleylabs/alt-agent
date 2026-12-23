@@ -2,10 +2,10 @@
 """alt-agent: a harness that lets an AI agent ask a different model for help.
 
 Usage:
-  alt-agent ask "<question>" (--profile <profile> | --resume <id|label|last>) [-f q.md] [--context <file>]...
-                [--mode <mode>] [--label <name>] [--wait <sec>]
-  alt-agent review --goal "<goal>" [<path>...] (--profile <profile> | --resume <id|label|last>) [--base <ref>]
-                   [--context <file>]... [--mode <mode>] [--label <name>] [--wait <sec>]
+  alt-agent ask "<question>" (--profile <profile> [--workdir <dir>] | --resume <id|label|last>) [-f q.md]
+                [--context <file>]... [--mode <mode>] [--label <name>] [--wait <sec>]
+  alt-agent review --goal "<goal>" [<path>...] (--profile <profile> [--workdir <dir>] | --resume <id|label|last>)
+                   [--base <ref>] [--context <file>]... [--mode <mode>] [--label <name>] [--wait <sec>]
   alt-agent wait <id|label|last> [--wait <sec>]
   alt-agent status [id|label|last] [--all] [--limit <n>]
   alt-agent cancel <id|label|last>
@@ -19,7 +19,8 @@ status); a resume keeps the conversation's profile.
 --mode sets the helper's permission mode for this round: plan (read-only, the default), edit, auto or danger.
 Each round sets its own mode; a resume does not inherit it.
 The helper runs in the root of the git work tree containing the current directory, or else in the current
-directory; a resume runs where its conversation started.
+directory, or in --workdir; a resume runs where its conversation started. A profile with a transport runs on another
+machine: a new conversation there names its working directory with --workdir (ask only).
 References: a task id (global), a label or last (both within this scope: the host session, or the working
 directory when the host exposes no session id); for ask / review, --resume last picks the most recent task of
 the same tier. Data and config live in $ALT_AGENT_HOME (default <home>/.alt-agent).
@@ -58,9 +59,11 @@ import fcntl  # noqa: E402
 import hashlib  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
+import posixpath  # noqa: E402
 import pwd  # noqa: E402
 import re  # noqa: E402
 import secrets  # noqa: E402
+import shlex  # noqa: E402
 import shutil  # noqa: E402
 import signal  # noqa: E402
 import subprocess  # noqa: E402
@@ -73,7 +76,7 @@ if sys.version_info < (3, 11):
     sys.exit('alt-agent requires Python 3.11 or later (it uses the standard library tomllib)')
 import tomllib  # noqa: E402
 
-VERSION = '0.4.2'
+VERSION = '0.5.0'
 SELF = os.path.abspath(__file__)
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_RUNNING = 0, 1, 2, 3
 FINAL = ('done', 'failed', 'cancelled')
@@ -114,6 +117,15 @@ PREAMBLE_NO_FILES = {
               'need from them has to be sent to you. If something you need is missing, say what it is and review as '
               'far as you can. Your reply will be passed to the author verbatim.',
 }
+# For a profile with a transport: the helper works on another machine, in a directory chosen there
+PREAMBLE_REMOTE = {
+    'ask': 'You are a consultant being asked for advice by another AI agent. You run on another machine than that agent, '
+           'in a working directory it chose for you there; it sees neither your files nor what you run, only your reply, '
+           'which will be passed to it verbatim.',
+    'review': 'Independently review the specified work against the given goal and background material. You run on another '
+              'machine than the author, in the working directory chosen for the review; the author sees only your reply, '
+              'which will be passed to the author verbatim.',
+}
 NO_FILES_HINT = 'This mode concerns only your own environment: you cannot access the main session\'s files.'
 # Permission modes, chosen by the main session per round. Each adapter maps them to the executor's own options.
 MODES = {
@@ -141,9 +153,9 @@ context_warn = "100KB"       # for profiles with files = "none": a note when one
 # codex_profile = "<name>" (codex profiles only, beside model) runs codex with --profile <name>: $CODEX_HOME/<name>
 # .config.toml layered over codex's base config, e.g. another provider. alt-agent refuses a round while that file is
 # missing or unreadable, since codex would silently run with its base config instead.
-# Changing a profile's command, model, codex_profile or args (reasoning effort included) ends its open conversations:
-# alt-agent no longer resumes them, so a changed profile, which could reach another machine, account or provider,
-# never gets them.
+# Changing a profile's command, model, codex_profile, args (reasoning effort included) or transport host ends its
+# open conversations: alt-agent no longer resumes them, so a changed profile, which could reach another machine,
+# account or provider, never gets them.
 # files = "none" marks a helper that cannot see the caller's files (one on another machine without a shared mount,
 # or one run without tools): alt-agent tells the helper so, refuses review for it (review only says where the work
 # is), and notes large --context attachments. The default is files = "local".
@@ -213,6 +225,26 @@ context_warn = "100KB"       # for profiles with files = "none": a note when one
 # modes    = { plan = "" }
 # files    = "none"
 # note     = "Remote, no tools: cannot see local files or run commands; send what it needs in the question or with --context. Open-ended planning and writing. E.g. developing alternatives, comparing architecture trade-offs, turning rough notes into a reasoned brief. Speed: medium. Capability: high. Rule-following: highest. A different family from astra and sol."
+
+# A codex (or claude) helper on another machine, working on the files there: [transports.<name>] says how to reach
+# it (ssh to a host from your ssh config; BatchMode fails at once instead of asking for a password), and a profile
+# with transport = "<name>" runs there. A new conversation names its working directory there with --workdir (an
+# absolute path, one under ~, or one relative to workdir_root, which also limits it); only ask, no review. command is
+# the executor on that host (a non-login shell may not have it on PATH, so give its full path); codex_profile and
+# its file are looked up there. Cancelling, this side going away, or 2 minutes without a heartbeat (e.g. this machine
+# sleeps) stops the helper's whole process group there, and alt-agent confirms it over ssh; until it can, the round
+# stays pending and cannot be resumed. The host needs a POSIX login shell; see the README for the tools it needs.
+# [transports.devbox]
+# type         = "ssh"
+# host         = "devbox"              # a Host from your ssh config (or user@host)
+# workdir_root = "/srv/code"           # optional: --workdir must lie under it; a relative --workdir is resolved against it
+# [profiles.sol-devbox]
+# executor  = "codex"
+# transport = "devbox"
+# command   = "~/.local/bin/codex"
+# model     = "gpt-6.2-sol"
+# modes     = ["plan", "edit", "auto"]
+# note      = "Codex with GPT-6.2-Sol on devbox, where the code builds and its tests run: give --workdir there. Executing a clear spec. Speed: fastest. Capability: medium. Rule-following: low."
 
 # Any other CLI (your own script, ...): adapt this template.
 # [profiles.my-cli]
@@ -635,13 +667,44 @@ def validate_config(raw, source):
     def is_str_list(v):
         return isinstance(v, list) and all(isinstance(x, str) for x in v)
 
-    known = {'selectable', 'wait', 'record', 'retention', 'max_rounds', 'context_warn', 'profiles'}
+    known = {'selectable', 'wait', 'record', 'retention', 'max_rounds', 'context_warn', 'transports', 'profiles'}
     for k in raw:
         if k in ('roles', 'projects', 'default'):
             bad('%s is no longer used: list the profiles the AI may pick in selectable; every new conversation '
                 'names one with --profile; remove it' % ('[%s]' % k if k != 'default' else k))
         if k not in known:
             bad('unknown config key %r' % k)
+    transports = {}
+    raw_transports = raw.get('transports', {})
+    if not isinstance(raw_transports, dict):
+        bad('transports must be a table ([transports.<name>])')
+    for name, t in raw_transports.items():
+        if not name.strip():
+            bad('transport names must not be empty')
+        if not isinstance(t, dict):
+            bad('transports.%s must be a table' % name)
+        for k in t:
+            if k not in ('type', 'host', 'workdir_root', 'ssh', 'ssh_options'):
+                bad('transports.%s has unknown field %r' % (name, k))
+        if t.get('type') != 'ssh':
+            bad('transports.%s.type must be "ssh" (the only transport so far)' % name)
+        host = t.get('host')
+        if not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9_.@:\[\]%-]+', host) or host.startswith('-'):
+            bad('transports.%s.host must be a host name, user@host or a Host from your ssh config' % name)
+        root = t.get('workdir_root')
+        if root is not None and (not isinstance(root, str) or not (root.startswith('/') or root == '~' or root.startswith('~/'))
+                                 or '\n' in root or '\0' in root or anchored_normpath(root) is None):
+            bad('transports.%s.workdir_root must be an absolute path on the host (or one under ~)' % name)
+        if 'ssh' in t and (not isinstance(t['ssh'], str) or not t['ssh'].strip()):
+            bad('transports.%s.ssh must be the ssh command to run (default "ssh")' % name)
+        if not is_str_list(t.get('ssh_options', [])):
+            bad('transports.%s.ssh_options must be an array of strings (extra ssh arguments, before the host)' % name)
+        if ssh_wants_terminal(t.get('ssh_options', [])):
+            bad('transports.%s.ssh_options must not ask for a terminal (-t, RequestTTY): it would garble the round\'s '
+                'input and output' % name)
+        root = anchored_normpath(root) if root else None
+        transports[name] = {'name': name, 'type': 'ssh', 'host': host, 'workdir_root': root,
+                            'ssh': os.path.expanduser(t['ssh']) if t.get('ssh') else None, 'ssh_options': t.get('ssh_options', [])}
     raw_profiles = raw.get('profiles', {})
     if not isinstance(raw_profiles, dict):
         bad('profiles must be a table ([profiles.<name>])')
@@ -658,13 +721,13 @@ def validate_config(raw, source):
             if k == 'family':
                 bad('profiles.%s.family is no longer used: describe the helper in note; remove the field' % name)
             if k not in ('executor', 'command', 'resume', 'modes', 'model', 'codex_profile', 'args', 'version', 'network',
-                         'files', 'note'):
+                         'files', 'transport', 'note'):
                 bad('profiles.%s has unknown field %r' % (name, k))
         if p.get('files', 'local') not in ('local', 'none'):
             bad('profiles.%s.files must be "local" (the helper can see the caller\'s files, the default) or "none"' % name)
         if not isinstance(p.get('executor'), str) or p['executor'] not in ADAPTERS:
             bad('profiles.%s.executor must be one of %s' % (name, '/'.join(ADAPTERS)))
-        for k in ('command', 'resume', 'model', 'codex_profile', 'version', 'note'):
+        for k in ('command', 'resume', 'model', 'codex_profile', 'transport', 'version', 'note'):
             if k in p and not isinstance(p[k], str):
                 bad('profiles.%s.%s must be a string' % (name, k))
         cmd = p.get('command')
@@ -687,7 +750,7 @@ def validate_config(raw, source):
                 for k, t in templates.items():
                     if 'session' not in CommandAdapter.tokens(t):   # the id alt-agent records must be the one the helper really uses
                         bad('profiles.%s.%s has no {session}, which a profile with a resume template needs' % (name, k))
-            for k in ('model', 'codex_profile', 'args', 'version'):
+            for k in ('model', 'codex_profile', 'args', 'version', 'transport'):
                 if k in p:
                     bad('profiles.%s.%s is not used by command profiles: put everything in command' % (name, k))
         else:
@@ -695,23 +758,40 @@ def validate_config(raw, source):
                 bad('profiles.%s.resume applies only to command profiles' % name)
             if 'codex_profile' in p and p['executor'] != 'codex':
                 bad('profiles.%s.codex_profile applies only to codex profiles' % name)
+            if 'transport' in p:
+                if p['executor'] not in ('codex', 'claude'):
+                    bad('profiles.%s.transport is supported for codex and claude profiles only' % name)
+                if p['transport'] not in transports:
+                    bad('profiles.%s.transport refers to a nonexistent transport %r (define [transports.%s])'
+                        % (name, p['transport'], p['transport']))
+                if 'files' in p:
+                    bad('profiles.%s.files does not apply with a transport: the helper works on the transport\'s host, in '
+                        'the --workdir given there' % name)
             if 'modes' in p:   # a cap: the adapter maps each mode itself, so only the allowed modes are listed
                 modes = p['modes']
                 if (not is_str_list(modes) or not modes or any(m not in MODES for m in modes)):
                     bad('profiles.%s.modes, for a %s profile, is an array of the modes the AI may choose (%s), e.g. '
                         '["plan"]; leave it out to allow them all' % (name, p['executor'], '/'.join(MODES)))
                 p = {**p, 'modes': [m for m in MODES if m in modes]}
-            if cmd and '/' in cmd and not os.path.isabs(os.path.expanduser(cmd)):
-                bad('profiles.%s.command must be an absolute path or a command name on PATH (not a relative path)' % name)
-            cmd = os.path.expanduser(cmd) if cmd else None
+            if 'transport' in p:   # a remote command is expanded on its host (~ and ~/... only)
+                if cmd and '/' in cmd and not (cmd.startswith('/') or cmd.startswith('~/')):
+                    bad('profiles.%s.command must be an absolute path on the host, one under ~, or a command name on its '
+                        'PATH (not a relative path)' % name)
+                cmd = cmd or None
+            else:
+                if cmd and '/' in cmd and not os.path.isabs(os.path.expanduser(cmd)):
+                    bad('profiles.%s.command must be an absolute path or a command name on PATH (not a relative path)' % name)
+                cmd = os.path.expanduser(cmd) if cmd else None
         if p.get('network', True) is not True:   # older configs: true is accepted and ignored
             bad('profiles.%s.network is no longer supported: network access follows --mode and the executor\'s own '
                 'settings; remove the field (refused rather than ignored, so no profile silently goes online)' % name)
         args = p.get('args', [])
         if not is_str_list(args):
             bad('profiles.%s.args must be an array of strings' % name)
+        transport = transports.get(p.get('transport'))
         prof = {'name': name, 'executor': p['executor'], 'command': cmd, 'resume': p.get('resume'), 'modes': p.get('modes'),
-                'model': p.get('model'), 'codex_profile': p.get('codex_profile'), 'args': args, 'files': p.get('files', 'local'),
+                'model': p.get('model'), 'codex_profile': p.get('codex_profile'), 'args': args, 'transport': transport,
+                'files': 'remote' if transport else p.get('files', 'local'),
                 'version': p.get('version', ''), 'note': p.get('note', '')}
         err = ADAPTERS[p['executor']].validate(prof)
         if err:
@@ -746,20 +826,29 @@ def validate_config(raw, source):
     return {'source': source, 'selectable': selectable, 'wait': parse_duration(raw.get('wait', '60s'), 'wait'),
             'record': record, 'days': float(days), 'log_max': parse_size(ret.get('log_max', '1MB'), 'retention.log_max'),
             'max_rounds': max_rounds, 'context_warn': parse_size(raw.get('context_warn', '100KB'), 'context_warn'),
-            'profiles': profiles}
+            'transports': transports, 'profiles': profiles}
 
 
 def profile_lines(cfg):
     """One line per selectable profile: name, modes, whether it can resume, whether it can see local files, and its note."""
+    def where(prof):
+        if prof['files'] == 'none':
+            return '; cannot see local files'
+        t = prof.get('transport')
+        return ('; runs on %s (needs --workdir there%s; ask only)' % (t['host'], ', under %s' % t['workdir_root']
+                                                                        if t.get('workdir_root') else '')) if t else ''
     return ['  %s  modes: %s; %s%s  %s' % (name, ', '.join(cfg['profiles'][name]['modes'] or MODES),
                                          'resume' if can_resume(cfg['profiles'][name]) else 'no resume',
-                                         '; cannot see local files' if cfg['profiles'][name]['files'] == 'none' else '',
-                                         cfg['profiles'][name]['note'])
+                                         where(cfg['profiles'][name]), cfg['profiles'][name]['note'])
             for name in cfg['selectable']]
 
 
 def check_files(prof, tier):
-    """review only says where the work is, so it is refused for a helper that cannot see the caller's files."""
+    """review only says where the work is, so it is refused for a helper that cannot see the caller's files, and
+    (for now) for one on another machine, whose review target would have to be worked out there."""
+    if tier == 'review' and prof.get('transport'):
+        raise Refuse('profile %r runs on %s, and review works out its target on this machine: use alt-agent ask with '
+                     '--workdir, and say what to review there (e.g. the diff against a branch)' % (prof['name'], prof['transport']['host']))
     if tier == 'review' and prof.get('files') == 'none':
         raise Refuse('profile %r cannot see local files (files = "none"), and review only tells the helper where the work '
                      'is: use alt-agent ask instead, and send it what it needs (with --context or in the question)'
@@ -782,6 +871,411 @@ def pick_profile(cfg, requested):
 def can_resume(prof):
     """Built-in executors resume natively; a command profile needs a resume template."""
     return prof['executor'] != 'command' or bool(prof.get('resume'))
+
+
+# --------------------------------------------------------------------------- transports: helpers on another machine
+
+# A profile with transport = "<name>" runs its executor on [transports.<name>]'s host over ssh, in a working directory
+# there (--workdir). The remote side is a POSIX sh script (RUN_SCRIPT) run in the session and process group sshd gives
+# the command. It records the group (and its leader's start time) in ~/.alt-agent-remote/<task id>, runs the helper,
+# and stops the whole group when its stdin reaches EOF or goes silent: the local side (_relay) sends the prompt, then
+# a heartbeat line every HEARTBEAT_EVERY seconds, and keeps ssh's stdin open until the round ends, so a local cancel,
+# kill, crash or a silently dropped connection ends the remote helper too. Afterwards stopping is confirmed over ssh
+# (STOP_SCRIPT), which signals the group only once it is identified as the round's; until it is confirmed, the round
+# stays reap_pending and its conversation cannot be resumed.
+SSH_OPTIONS = ['-T', '-o', 'BatchMode=yes', '-o', 'ClearAllForwardings=yes']   # no terminal: it would garble the streams
+SSH_KEEPALIVE = ['-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4']   # after ssh_options, which may tune them
+REMOTE_NOT_STARTED = 125   # RUN_SCRIPT's exit code when it refused to start the helper (and left nothing behind)
+HEARTBEAT_EVERY = float(os.environ.get('ALT_AGENT_HEARTBEAT_EVERY') or 15)   # (the environment variables exist so
+HEARTBEAT_LIMIT = int(os.environ.get('ALT_AGENT_HEARTBEAT_LIMIT') or 120)    # tests can shorten them)
+REMOTE_STOP_RETRY = 60     # status and wait retry an unconfirmed remote stop at most this often (cancel always does)
+REMOTE_COMMON = r"""
+home() { case $1 in "~") printf '%s' "$HOME";; "~/"*) printf '%s/%s' "$HOME" "${1#\~/}";; *) printf '%s' "$1";; esac; }
+base=$HOME/.alt-agent-remote
+onproc() { [ -r /proc/self/stat ]; }
+# field $2 of /proc/$1/stat counted after the process name, which may hold spaces, parentheses or newlines (1 state,
+# 3 process group, 20 start time); read with builtins only
+statf() {
+  l=
+  { while IFS= read -r x || [ -n "$x" ]; do l="$l$x "; done; } 2>/dev/null < "/proc/$1/stat" || return 1
+  case $l in *") "*) ;; *) return 1;; esac
+  set -f; set -- "$2" ${l##*") "}; set +f
+  eval "printf '%s\n' \"\${$(( $1 + 1 ))}\""
+}
+pgid_of() { if onproc; then statf "$1" 3; else ps -o pgid= -p "$1" 2>/dev/null | tr -d ' '; fi; }
+# a process's start time, the same on every call: ticks since boot on Linux, else the clock time (C locale, UTC)
+started() { if onproc; then statf "$1" 20; else LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null | awk '{$1 = $1; print}' | tr ' ' _; fi; }
+# this boot's id: Linux only (elsewhere the boot time moves with the clock, so it proves nothing)
+bootid() { [ -r /proc/sys/kernel/random/boot_id ] && cat /proc/sys/kernel/random/boot_id; }
+leader() { [ "$(pgid_of $$)" = "$$" ]; }
+exists() { if onproc; then [ -d "/proc/$1" ]; else ps -p "$1" >/dev/null 2>&1; fi; }
+# every process as "pid pgid state" into $1 (records that vanish meanwhile, or that this user cannot read, are skipped)
+procs() {
+  out=$1
+  if onproc; then
+    for f in /proc/[0-9]*/stat; do
+      l=
+      { while IFS= read -r x || [ -n "$x" ]; do l="$l$x "; done; } 2>/dev/null < "$f" || continue
+      case $l in *") "*) ;; *) continue;; esac
+      p=${f#/proc/}
+      set -f; set -- ${l##*") "}; set +f
+      echo "${p%/stat} $3 $1"
+    done > "$out" || return 1
+  else
+    ps -Ao pid=,pgid=,stat= > "$out" 2>/dev/null || return 1
+  fi
+  [ -s "$out" ]
+}
+# the members of group $pg other than this shell, not zombies, still there (so not the listing itself) into $1:
+# 0 some, 1 none, 2 cannot tell
+group() {
+  procs "$1.all" || return 2
+  : > "$1" || return 2
+  while read -r p g st; do
+    [ "$g" = "$pg" ] && [ "$p" != "$$" ] || continue
+    case $st in Z*) continue;; esac
+    exists "$p" || continue
+    echo "$p" >> "$1" || return 2
+  done < "$1.all" || return 2
+  [ -s "$1" ]
+}
+tools() {   # what is missing of the tools the round scripts use
+  m=; for t in awk cat date find grep head mkdir mv rm tr wc; do command -v "$t" >/dev/null 2>&1 || m="$m $t"; done
+  onproc || command -v ps >/dev/null 2>&1 || m="$m ps"
+  printf x | head -c 1 >/dev/null 2>&1 || m="$m head-c"
+  printf '%s' "$m"
+}
+profile_problem() {
+  [ -n "$1" ] || return 1
+  f=${CODEX_HOME:-$HOME/.codex}/$1.config.toml
+  [ -f "$f" ] && [ -r "$f" ] && return 1
+  printf 'the codex profile file %s is missing or unreadable there, and codex would run with its base config instead' "$f"
+}
+"""
+RUN_SCRIPT = REMOTE_COMMON + r"""
+# this shell, the group's leader, outlives a TERM to the group (only KILL ends it), so the group stays identifiable
+# by its leader; a caught signal is reset in the commands it runs (the helper keeps its own TERM handling) and in
+# its subshells
+trap : TERM
+d=
+tid=$1 nonce=$2 n=$3 beat=$4 wd=$5 cp=$6; shift 6
+mark() { printf 'alt-agent-remote %s: %s\n' "$nonce" "$*" >&2; }
+fail() { mark "error: $*"; [ -n "$d" ] && rm -rf "$d"; exit 125; }
+m=$(tools); [ -z "$m" ] || fail "missing there:$m"
+leader || fail "the remote shell does not lead its own process group (sshd did not start it in a session of its own), so stopping the helper could not be confirmed"
+pg=$$ st=$(started $$) boot=$(bootid)
+[ -n "$st" ] || fail "cannot read process start times there"
+[ -L "$base" ] && fail "$base is a symbolic link"
+[ -d "$base" ] || (umask 077 && mkdir "$base") || fail "cannot create $base"
+# rounds stopped before their script registered leave a claim behind; a week later it is no longer needed
+find "$base" -path "$base/*/claim/stopped" -mtime +7 2>/dev/null | while IFS= read -r f; do rm -rf "${f%/claim/stopped}"; done
+(umask 077 && mkdir "$base/$tid") || fail "cannot create $base/$tid (or this round was stopped before it started)"
+d=$base/$tid
+printf '%s %s %s\n' "$pg" "$st" "$boot" > "$d/group" || fail "cannot write $d/group"
+(umask 077 && head -c "$n" > "$d/prompt") || fail "cannot receive the prompt"
+[ "$(wc -c < "$d/prompt" | tr -d ' ')" = "$n" ] || fail "the prompt arrived incomplete (the connection closed early)"
+wd=$(home "$wd")
+cd -- "$wd" 2>/dev/null || fail "the working directory $wd does not exist there"
+why=$(profile_problem "$cp") && fail "$why"
+b=$(home "$1"); shift
+export ALT_AGENT_DEPTH=1
+# the claim: from here on a stop finds this round's group record and signals it; a stop that claimed it first
+# keeps the helper from starting
+mkdir "$d/claim" 2>/dev/null || fail "this round was stopped before its helper started"
+exec 3<&0
+beat_now() { date +%s > "$d/beat.new" && mv -f "$d/beat.new" "$d/beat"; }
+beat_now
+stop() { trap '' TERM; kill -TERM "-$pg" 2>/dev/null; sleep 5; kill -KILL "-$pg" 2>/dev/null; }
+# every line on stdin is a heartbeat from this round's caller; EOF means it went away
+( while IFS= read -r _ <&3; do beat_now; done; stop ) >/dev/null 2>&1 &
+if [ "$beat" -gt 0 ]; then   # and $beat seconds of silence mean the connection dropped without an EOF
+  ( every=$((beat / 4 + 1))
+    while sleep "$every"; do
+      t=$(cat "$d/beat" 2>/dev/null)
+      case $t in ''|*[!0-9]*) continue;; esac
+      [ $(( $(date +%s) - t )) -gt "$beat" ] && stop
+    done ) >/dev/null 2>&1 &
+fi
+"$b" "$@" < "$d/prompt" 3<&- &
+c=$!
+mark "started: process group $pg"
+while :; do wait "$c"; rc=$?; [ "$rc" -ne 127 ] && exists "$c" || break; done
+# the helper is done: end the rest of the group (watchers, whatever it left) without ending this shell
+trap '' TERM
+kill -TERM "-$pg" 2>/dev/null
+wait   # the watchers, so that their exit does not cut BusyBox's sleep short (no redirection: it could be interrupted)
+sleep 1
+for s in KILL KILL; do group "$d/left"; case $? in 1) break;; 2) sleep 1; continue;; esac; kill -"$s" $(cat "$d/left") 2>/dev/null; sleep 1; done
+group "$d/left"
+case $? in 1) ;; *) mark "processes are left in process group $pg"; exit "$rc";; esac
+rm -rf "$d"
+mark "finished: exit code $rc"
+exit "$rc"
+"""
+STOP_SCRIPT = REMOTE_COMMON + r"""
+tid=$1 d=$base/$1
+say() { echo "alt-agent-remote: $*"; }
+[ -L "$base" ] && { say "$base is a symbolic link; check it by hand"; exit 3; }
+[ -d "$base" ] || (umask 077 && mkdir "$base") 2>/dev/null
+# claim the round where its script has not: it then never starts the helper (it claims just before starting it);
+# without a record yet, the claim is all there is (its script, if it comes, finds the record taken)
+if [ ! -e "$d" ] && (umask 077 && mkdir "$d") 2>/dev/null; then
+  mkdir "$d/claim" && : > "$d/claim/stopped" && { say stopped; exit 0; }
+fi
+[ -d "$d" ] && [ ! -L "$d" ] || { say "$d is not a directory of this round; check it by hand"; exit 3; }
+if mkdir "$d/claim" 2>/dev/null; then : > "$d/claim/stopped"; say stopped; exit 0; fi
+[ -e "$d/claim/stopped" ] && { say stopped; exit 0; }
+# its script claimed it, after writing the group record
+read -r pg start boot < "$d/group" 2>/dev/null
+case $pg in ''|*[!0-9]*|0*|1) say "$d/group is unreadable; check process groups by hand"; exit 3;; esac
+now=$(bootid)
+if [ -n "$boot" ] && [ -n "$now" ] && [ "$boot" != "$now" ]; then   # rebooted since: the round ended with it
+  rm -rf "$d"; say stopped; exit 0
+fi
+s=$(mktemp -d 2>/dev/null) || { say "cannot create a temporary directory there"; exit 3; }   # outside $d, which may go
+done_() { rm -rf "$s"; }
+# whether the processes in group $pg are this round's: its leader (the round script) with the start time it
+# recorded, or, on Linux, a member that still carries this round's task id in its environment
+ours() {
+  [ -n "$start" ] && [ "$(started "$pg")" = "$start" ] && return 0
+  if onproc; then
+    for p in $(cat "$s/g"); do tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qx "ALT_AGENT_TASK=$tid" && return 0; done
+  fi
+  return 1
+}
+for sig in TERM TERM KILL KILL; do
+  group "$s/g"; m=$?
+  [ "$m" = 2 ] && { done_; say "cannot list processes there"; exit 3; }
+  [ "$m" = 1 ] && break
+  ours || { done_; say "process group $pg has processes that cannot be identified as this round's; left alone, check them by hand"; exit 3; }
+  kill -"$sig" "-$pg" 2>/dev/null
+  sleep 2
+done
+group "$s/g"; m=$?
+done_
+case $m in 1) ;; 2) say "cannot list processes there"; exit 3;; *) say "still running: process group $pg"; exit 3;; esac
+rm -rf "$d"
+say stopped
+"""
+PROBE_SCRIPT = REMOTE_COMMON + r"""
+wd=$(home "$1") b=$(home "$2") cp=$3
+m=$(tools); [ -z "$m" ] || { echo "missing there:$m"; exit 3; }
+[ -d "$wd" ] && cd -- "$wd" 2>/dev/null || { echo "the working directory $wd does not exist there"; exit 3; }
+p=$(command -v "$b" 2>/dev/null) && [ -f "$p" ] && [ -x "$p" ] || { echo "$b is not found there (in a non-login shell's PATH: set the profile's command to its full path)"; exit 3; }
+why=$(profile_problem "$cp") && { echo "$why"; exit 3; }
+leader || { echo "the remote shell does not lead its own process group, so stopping the helper could not be confirmed"; exit 3; }
+[ -n "$(started $$)" ] || { echo "cannot read process start times there"; exit 3; }
+[ -L "$base" ] && { echo "$base is a symbolic link"; exit 3; }
+echo ok
+"""
+DOCTOR_SCRIPT = REMOTE_COMMON + r"""
+b=$(home "$1") ex=$2 cp=$3 root=$(home "$4")
+ok() { echo "ok $*"; }
+fail() { echo "fail $*"; }
+ok "the remote shell runs POSIX sh scripts"
+m=$(tools)
+if [ -z "$m" ]; then ok "the tools the round scripts use"; else fail "missing there:$m"; fi
+if leader && [ -n "$(started $$)" ]; then ok "the session's own process group (stopping a helper can be confirmed)"; else fail "the remote shell does not lead its own process group, so stopping a helper could not be confirmed"; fi
+if t=$(mktemp -d 2>/dev/null); then
+  pg=$$
+  if group "$t/g"; [ $? != 2 ]; then ok "processes can be listed"; else fail "processes cannot be listed there"; fi
+  rm -rf "$t"
+fi
+if [ -L "$base" ]; then fail "$base is a symbolic link"; fi
+if [ -d "$root" ]; then ok "directory $root"; else fail "directory $root does not exist there"; fi
+if p=$(command -v "$b" 2>/dev/null) && [ -f "$p" ] && [ -x "$p" ]; then ok "executable $p there"; else fail "executable $b not found there (in a non-login shell's PATH: set the profile's command to its full path)"; exit 0; fi
+if v=$("$b" --version 2>/dev/null) && [ -n "$v" ]; then ok "version $(printf '%s\n' "$v" | head -n 1)"; else fail "version unavailable"; fi
+missing() { m=; for f in "$@"; do case $h in *"$f"*) ;; *) m="$m $f";; esac; done; printf '%s' "$m"; }
+case $ex in
+codex)
+  for sub in "exec" "exec resume"; do
+    name="codex${cp:+ --profile $cp} $sub"
+    if [ -n "$cp" ]; then h=$("$b" --profile "$cp" $sub --help 2>&1); else h=$("$b" $sub --help 2>&1); fi || { fail "$name --help failed"; continue; }
+    m=$(missing --json --skip-git-repo-check --config --dangerously-bypass-approvals-and-sandbox)
+    if [ -z "$m" ]; then ok "$name options complete"; else fail "$name options missing:$m"; fi
+  done
+  if why=$(profile_problem "$cp"); then fail "$why"; elif [ -n "$cp" ]; then ok "codex profile $cp"; fi
+  ;;
+claude)
+  if h=$("$b" --help 2>&1); then
+    m=$(missing --session-id --permission-mode --output-format --resume)
+    if [ -z "$m" ]; then ok "claude options complete"; else fail "claude options missing:$m"; fi
+  else fail "claude --help failed"; fi
+  ;;
+esac
+"""
+
+def remote_argv(transport, script, args, env=(), timeout=None):
+    """ssh argv running a POSIX sh script with args on the transport's host (through the remote login shell, which
+    execs sh, so the script keeps the session's process group). env: (name, value) pairs set for the script."""
+    cmd = 'exec env %ssh -c %s alt-agent-remote %s' % (''.join('%s=%s ' % (k, shlex.quote(v)) for k, v in env),
+                                                       shlex.quote(script), ' '.join(map(shlex.quote, args)))
+    extra = ['-o', 'ConnectTimeout=%d' % timeout] if timeout else []
+    return [transport.get('ssh') or 'ssh', *SSH_OPTIONS, *extra, *(transport.get('ssh_options') or []), *SSH_KEEPALIVE,
+            transport['host'], cmd]
+
+
+def remote_capture(transport, script, args, timeout=30):
+    """(exit code, stdout, stderr) of a short script run over ssh; exit code None if ssh could not be run."""
+    try:
+        r = subprocess.run(remote_argv(transport, script, args, timeout=min(timeout, 15)), capture_output=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL, env=helper_env())
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, '', str(e)
+    return r.returncode, r.stdout.decode('utf-8', 'replace').strip(), r.stderr.decode('utf-8', 'replace').strip()
+
+
+def ssh_failure(transport, err):
+    tail = (err.strip().splitlines() or ['no output'])[-1][:300]
+    return 'cannot reach %s over ssh (transport %s): %s' % (transport['host'], transport['name'], tail)
+
+
+def remote_workdir(prof, value):
+    """The helper's working directory on the transport's host for a new conversation: --workdir, an absolute path, a
+    path under ~, or one relative to the transport's workdir_root; it must lie within workdir_root if that is set."""
+    t = prof['transport']
+    root = t.get('workdir_root')
+    if not value:
+        raise Refuse('profile %r runs on %s (transport %s): a new conversation needs --workdir <directory there>%s'
+                     % (prof['name'], t['host'], t['name'], ', e.g. a directory under %s' % root if root else ''))
+    if '\n' in value or '\0' in value:
+        raise Refuse('--workdir must be a single line')
+    if not (value.startswith('/') or value == '~' or value.startswith('~/')):
+        if not root:
+            raise Refuse('--workdir %r is relative, but transport %s sets no workdir_root to resolve it against: give an '
+                         'absolute path (or one under ~)' % (value, t['name']))
+        value = root.rstrip('/') + '/' + value
+    norm = anchored_normpath(value)
+    if norm is None:
+        raise Refuse('--workdir %s goes above the home directory it starts from; give an absolute path' % value)
+    if root:
+        r = anchored_normpath(root)
+        if not (norm == r or norm.startswith(r.rstrip('/') + '/')):
+            raise Refuse('--workdir %s is outside the transport %s workdir_root %s' % (norm, t['name'], r))
+    return norm
+
+
+SSH_VALUE_FLAGS = set('BbcDEeFIiJLlmOoPpQRSWw')   # ssh's options that take a value
+
+
+def ssh_wants_terminal(options):
+    """Whether ssh options ask for a terminal: -t in a cluster of flags (before any flag that takes a value), or a
+    RequestTTY other than no in an -o option."""
+    pending = None   # the flag whose value is the next option
+    for o in options:
+        if pending:
+            if pending == 'o' and ssh_option_requests_tty(o):
+                return True
+            pending = None
+        elif o.startswith('-') and not o.startswith('--') and len(o) > 1:
+            for i, ch in enumerate(o[1:], 1):
+                if ch == 't':
+                    return True
+                if ch in SSH_VALUE_FLAGS:
+                    rest = o[i + 1:]
+                    if not rest:
+                        pending = ch
+                    elif ch == 'o' and ssh_option_requests_tty(rest):
+                        return True
+                    break
+    return False
+
+
+def ssh_option_requests_tty(option):
+    """An ssh -o option (Key=value or Key value) that sets RequestTTY to anything but no."""
+    parts = re.split(r'[\s=]+', option.strip(), maxsplit=1)
+    return parts[0].lower() == 'requesttty' and (len(parts) < 2 or parts[1].strip().lower() not in ('no', 'false'))
+
+
+def anchored_normpath(path):
+    """posixpath.normpath for an absolute path or one under ~ (kept as such); None if a ~ path climbs above ~."""
+    if path == '~' or path.startswith('~/'):
+        rest = posixpath.normpath(path[2:].lstrip('/') or '.')
+        if rest == '..' or rest.startswith('../') or rest.startswith('/'):
+            return None
+        return '~' if rest == '.' else '~/' + rest
+    return posixpath.normpath(path)
+
+
+def remote_probe(prof, workdir):
+    """Before a round is published: the working directory, the executor and (for codex) its profile file are there."""
+    t = prof['transport']
+    rc, out, err = remote_capture(t, PROBE_SCRIPT, [workdir, prof.get('command') or prof['executor'],
+                                                    prof.get('codex_profile') or ''])
+    if rc is None or rc == 255:
+        raise Refuse(ssh_failure(t, err or out))
+    if rc != 0 or out.splitlines()[-1:] != ['ok']:
+        raise Refuse('profile %r cannot run on %s (transport %s): %s' % (
+            prof['name'], t['host'], t['name'], (out or err or 'exit code %s (is the login shell there a POSIX shell?)' % rc)[:500]))
+
+
+def remote_doctor(prof):
+    """doctor for a profile with a transport: [(passed, description)], from probes on its host (no model call)."""
+    t = prof['transport']
+    rc, out, err = remote_capture(t, DOCTOR_SCRIPT, [prof.get('command') or prof['executor'], prof['executor'],
+                                                     prof.get('codex_profile') or '', t.get('workdir_root') or '~'],
+                                  timeout=60)
+    if rc is None or rc == 255:
+        return [(False, ssh_failure(t, err or out))]
+    res = [(ln.startswith('ok '), ln.split(' ', 1)[1]) for ln in out.splitlines() if ln.startswith(('ok ', 'fail '))]
+    if not res:
+        return [(False, 'ssh to %s (transport %s) ran no checks (exit code %s; is the login shell there a POSIX shell?): %s'
+                 % (t['host'], t['name'], rc, (err or out or 'no output')[-300:]))]
+    return [(True, 'ssh to %s (transport %s)' % (t['host'], t['name']))] + res
+
+
+def remote_stop(meta):
+    """Make sure a remote round's helper has stopped: (confirmed, why not). Kills what is left of its process group
+    on the remote host once it is identified as the round's; unconfirmed when ssh fails, the group cannot be
+    identified or listed, or it does not go."""
+    t = (meta.get('exec') or {}).get('transport')
+    if not t or not meta.get('id'):
+        return True, None
+    rc, out, err = remote_capture(t, STOP_SCRIPT, [meta['id']], timeout=60)
+    if rc == 0 and out.splitlines()[-1:] == ['alt-agent-remote: stopped']:
+        return True, None
+    if rc is None or rc == 255:
+        return False, 'not confirmed that the helper on %s stopped (%s)' % (t['host'], ssh_failure(t, err or out))
+    why = (out.splitlines() or [err or 'exit code %s' % rc])[-1].removeprefix('alt-agent-remote: ')[:300]
+    return False, 'not confirmed that the helper on %s stopped: %s' % (t['host'], why)
+
+
+def remote_marks(tdir, nonce):
+    """The round script's own lines in log.txt (those with this round's nonce, which the helper's output cannot
+    carry by chance), without their prefix."""
+    prefix, out = ('alt-agent-remote %s: ' % nonce).encode(), []
+    with contextlib.suppress(OSError), open(tdir / 'log.txt', 'rb') as f:
+        for raw in f:   # line by line: the helper's stderr may be large
+            if raw.startswith(prefix):
+                out.append(raw[len(prefix):].decode('utf-8', 'replace').rstrip('\r\n'))
+    return out
+
+
+def log_tail(tdir, size=4000):
+    with contextlib.suppress(OSError), open(tdir / 'log.txt', 'rb') as f:
+        f.seek(max(0, f.seek(0, os.SEEK_END) - size))
+        return f.read().decode('utf-8', 'replace')
+    return ''
+
+
+def relay(argv):
+    """_relay -- <command>: run command with the prompt (this process's stdin) on its stdin, then a heartbeat line every
+    HEARTBEAT_EVERY seconds, keeping that stdin open until it exits: a remote round script sees EOF when this side
+    goes away, and silence when the connection drops without one."""
+    data = sys.stdin.buffer.read()
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE)
+    with contextlib.suppress(OSError):
+        p.stdin.write(data)
+        p.stdin.flush()
+    while True:
+        try:
+            rc = p.wait(timeout=HEARTBEAT_EVERY)
+            break
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                p.stdin.write(b'\n')
+                p.stdin.flush()
+    os._exit(rc if rc >= 0 else 128 - rc)
 
 
 # --------------------------------------------------------------------------- working directory and scope
@@ -903,7 +1397,7 @@ def drop_orphan_reply(tdir):
         (tdir / 'reply.md').unlink()
 
 
-def reap(tdir):
+def reap(tdir, force=False):
     """Reap a task whose final state (cancelled / failed) is decided but which may still have processes:
     terminate them, tidy the files and clear reap_pending. The task lock is not held while terminating
     (the worker needs it to finish); the final state is already on disk, so the worker will not start a
@@ -915,12 +1409,22 @@ def reap(tdir):
         left = kill_task_procs({'child_pid': meta.get('child_pid'), 'child_start': meta.get('child_start')}, grace=2)
     else:
         left = kill_task_procs(meta)
+    remote_note, tried = None, False
+    if not left and (meta.get('exec') or {}).get('transport') and meta.get('child_pid') and not meta.get('not_started'):
+        # here everything is gone: now the helper there (status and wait retry this at most every REMOTE_STOP_RETRY)
+        if not force and now() - num(meta.get('remote_stop_at')) < REMOTE_STOP_RETRY:
+            return 1
+        ok, remote_note = remote_stop(meta)
+        left, tried = (0 if ok else 1), True
     with task_lock(tdir):
         meta = read_json(tdir / 'meta.json', {}) or {}
         if not meta.get('reap_pending'):
             return 0
+        if tried:
+            meta['remote_stop_at'] = now()
         if left:
-            meta['reap_error'] = '%d process(es) have not exited yet; run alt-agent cancel %s again' % (left, meta.get('id'))
+            meta['reap_error'] = (remote_note or '%d process(es) have not exited yet' % left) + \
+                '; run alt-agent cancel %s again' % meta.get('id')
         else:
             finalize_files(tdir, meta)
             meta.pop('reap_pending', None)
@@ -1203,8 +1707,8 @@ class CodexAdapter:
 
     @classmethod
     def command(cls, prof, meta, tdir):
-        common = ['--json', '-o', str(tdir / 'last-message.txt'), '--skip-git-repo-check',
-                  *cls.MODE_ARGS[meta.get('mode') or 'plan']]
+        out = [] if prof.get('transport') else ['-o', str(tdir / 'last-message.txt')]   # remote: from the event stream
+        common = ['--json', *out, '--skip-git-repo-check', *cls.MODE_ARGS[meta.get('mode') or 'plan']]
         if prof.get('model'):
             common += ['-m', prof['model']]
         common += prof.get('args') or []
@@ -1825,11 +2329,12 @@ def unreplied_note(rounds):
     if not rounds:
         return ''
     parts = ['round %s %s %s' % (m.get('round'), 'was cancelled' if m.get('status') == 'cancelled' else 'failed',
-                                 'after alt-agent had tried to launch you, so you may have received its message' if m.get('child_pid')
+                                 'after alt-agent had tried to launch you, so you may have received its message'
+                                 if m.get('child_pid') and not m.get('not_started')
                                  else 'before alt-agent tried to launch you, so you did not receive its message') for m in rounds]
     text = '(alt-agent: %s without a reply: %s.' % ('an earlier round ended' if len(rounds) == 1 else 'earlier rounds ended',
                                                     '; '.join(parts))
-    if any(m.get('child_pid') and (m.get('mode') or 'plan') != 'plan' for m in rounds):
+    if any(m.get('child_pid') and not m.get('not_started') and (m.get('mode') or 'plan') != 'plan' for m in rounds):
         text += ' Those rounds allowed changes, so files may have been changed during them; they may also have changed since.'
     return text + ')'
 
@@ -1877,7 +2382,7 @@ def context_parts(contexts, rnd):
 
 
 def preamble(tier, files='local'):
-    return (PREAMBLE_NO_FILES if files == 'none' else PREAMBLE)[tier]
+    return (PREAMBLE_NO_FILES if files == 'none' else PREAMBLE_REMOTE if files == 'remote' else PREAMBLE)[tier]
 
 
 def build_prompt(question, contexts, rnd, max_rounds, mode, previous='', hint='', files='local'):
@@ -1932,10 +2437,22 @@ def cmd_run(argv):
     rc, result = None, None
     try:
         cmd = adapter.command(prof, meta, tdir)
-        if not shutil.which(cmd[0]):
+        transport = prof.get('transport')
+        if transport:   # through the relay, which keeps ssh's stdin open while the round runs (see RUN_SCRIPT)
+            ssh = transport.get('ssh') or 'ssh'
+            if not shutil.which(ssh):
+                result = {'error': 'cannot reach %s: %s not found' % (transport['host'], ssh)}
+                return
+            size = (tdir / 'input.md').stat().st_size
+            nonce = secrets.token_hex(8)   # marks the round script's own lines in log.txt
+            cmd = [sys.executable, SELF, '_relay', '--',
+                   *remote_argv(transport, RUN_SCRIPT, [meta['id'], nonce, str(size), str(HEARTBEAT_LIMIT),
+                                                        meta['remote']['workdir'], prof.get('codex_profile') or '', *cmd],
+                                env=[('ALT_AGENT_TASK', meta['id'])])]
+        elif not shutil.which(cmd[0]):
             result = {'error': 'cannot start executor %s: executable not found' % cmd[0]}
             return
-        why = getattr(adapter, 'launch_problem', lambda snapshot, workdir: None)(prof, meta['workdir'])
+        why = None if transport else getattr(adapter, 'launch_problem', lambda snapshot, workdir: None)(prof, meta['workdir'])
         if why:   # e.g. a file the round depends on went away after it was submitted
             result = {'error': '%s; the helper was not started' % why}
             return
@@ -1953,7 +2470,7 @@ def cmd_run(argv):
                 with open(stdin, 'rb') as fin, open(tdir / 'stdout.txt', 'wb') as fout, \
                         open(tdir / 'log.txt', 'ab') as ferr:
                     child = subprocess.Popen([sys.executable, SELF, '_gate', str(rfd), *cmd],
-                                             stdin=fin, stdout=fout, stderr=ferr, cwd=meta['workdir'],
+                                             stdin=fin, stdout=fout, stderr=ferr, cwd=tdir if transport else meta['workdir'],
                                              env=helper_env(), start_new_session=True, pass_fds=(rfd,))
                 state['child'] = child
                 child_start = proc_start(child.pid)
@@ -1976,6 +2493,26 @@ def cmd_run(argv):
                     with contextlib.suppress(OSError):
                         os.close(fd)
         result = adapter.parse(tdir, rc)
+        if transport:
+            marks = remote_marks(tdir, nonce)
+            errors = [m[len('error: '):] for m in marks if m.startswith('error: ')]
+            finished = any(m.startswith('finished: ') for m in marks)
+            if rc == REMOTE_NOT_STARTED and errors:   # it refused before starting anything, and left nothing behind
+                result, finished = {'error': 'on %s: %s; the helper was not started' % (transport['host'], errors[0]),
+                                    'not_started': True}, True
+            elif rc == 255 and not any(m.startswith('started: ') for m in marks):
+                result['error'] = ssh_failure(transport, log_tail(tdir))
+            elif rc == 255 and not finished:
+                result['error'] = 'the ssh connection to %s ended during the round: %s' % (
+                    transport['host'], (log_tail(tdir).strip().splitlines() or ['no output'])[-1][:300])
+            if not finished:
+                if state['terminated']:   # cancel (or whoever stopped the worker) is not known to confirm it: leave it pending
+                    left, result['remote_note'] = (left or 0) + 1, 'not yet confirmed that the helper on %s stopped' % transport['host']
+                elif not left:
+                    ok, why = remote_stop(meta)
+                    result['remote_stop_at'] = now()
+                    if not ok:
+                        left, result['remote_note'] = 1, why
         if state['terminated'] and not result.get('error'):
             result['error'] = 'the worker received a termination signal'
         if left:
@@ -2010,6 +2547,10 @@ def finish(tdir, me, rc, result):
             meta['error'] = result.get('error')
         if result.get('warning'):
             meta['warning'] = result['warning']
+        if result.get('not_started'):
+            meta['not_started'] = True
+        if result.get('remote_stop_at'):
+            meta['remote_stop_at'] = result['remote_stop_at']
         # token use, kept in meta.json so it survives record = lean (which deletes stdout.txt); the session's running
         # total only from codex, whose rounds report no use of their own (see round_usage: claude's total does not
         # reliably continue the session, and agy reports each call's own use)
@@ -2020,8 +2561,9 @@ def finish(tdir, me, rc, result):
         if result.get('reap_left'):
             # the helper exited but processes remain in its group (or their state is unknown): keep the result,
             # mark for reaping; no resume until reaping completes
-            meta.update(reap_pending=True, reap_error='%d process(es) not confirmed to have exited after the helper did; run alt-agent cancel %s to retry'
-                        % (result['reap_left'], meta.get('id')))
+            meta.update(reap_pending=True, reap_error=(result['remote_note'] if result.get('remote_note') else
+                                                       '%d process(es) not confirmed to have exited after the helper did' % result['reap_left'])
+                        + '; run alt-agent cancel %s to retry' % meta.get('id'))
         finalize_files(tdir, meta)   # tidy files before publishing the final state, so callers see a stable file set
         write_json(tdir / 'meta.json', meta)
     ensure_conv(meta)
@@ -2096,6 +2638,8 @@ def activity_text(tdir):
 def delivery_note(meta):
     """For a round that ended failed or cancelled: whether alt-agent had tried to launch its helper (child_pid
     recorded), so whether the helper may have received the round and acted on it."""
+    if meta.get('not_started'):
+        return 'note: the helper was not started for this round, so it did not receive it'
     if not meta.get('child_pid'):
         return 'note: alt-agent had not tried to launch the helper for this round, so it did not receive it'
     mode = meta.get('mode') or 'plan'
@@ -2165,7 +2709,9 @@ def report(tdir, meta, cfg):
 
 
 def exec_snapshot(prof):
-    return {k: prof[k] for k in ('executor', 'command', 'resume', 'modes', 'model', 'codex_profile', 'args')}
+    t = prof.get('transport')
+    return {**{k: prof[k] for k in ('executor', 'command', 'resume', 'modes', 'model', 'codex_profile', 'args')},
+            'transport': {k: t[k] for k in ('name', 'type', 'host', 'ssh', 'ssh_options')} if t else None}
 
 
 def exec_changes(prof, snapshot):
@@ -2174,7 +2720,11 @@ def exec_changes(prof, snapshot):
     A command profile's modes are part of its command line; a native profile's modes only cap the mode, which
     every round checks anyway. (A snapshot from before codex_profile existed has none, as such a profile had.)"""
     keys = ('command', 'resume', 'model', 'codex_profile', 'args') + (('modes',) if prof['executor'] == 'command' else ())
-    return [k for k in keys if prof[k] != snapshot.get(k)]
+    changed = [k for k in keys if prof[k] != snapshot.get(k)]
+    t = prof.get('transport')
+    here = {k: t[k] for k in ('type', 'host', 'ssh', 'ssh_options')} if t else None   # where the session lives
+    there = {k: (snapshot.get('transport') or {}).get(k) for k in ('type', 'host', 'ssh', 'ssh_options')} if snapshot.get('transport') else None
+    return changed + (['transport'] if here != there else [])
 
 
 def resume_snapshot(prev, last):
@@ -2193,9 +2743,10 @@ def last_round_meta(key):
     return (read_json(d / 'meta.json', {}) or {}) if d else {}
 
 
-def check_resume_profile(cfg, tier, mode, prev, snapshot):
+def check_resume_profile(cfg, tier, mode, prev, snapshot, probe=True):
     """The profile a resume continues with, or a refusal. Run before the slow work (the review target, the
-    executor's probe) and again under the state lock. snapshot: what the profile must still match (resume_snapshot)."""
+    executor's probe) and again under the state lock. snapshot: what the profile must still match (resume_snapshot).
+    probe=False (under the lock) skips checks that reach another machine; its round script checks again there."""
     executor = prev['exec']['executor']
     prof = cfg['profiles'].get(prev.get('profile'))
     if not prof:
@@ -2213,8 +2764,29 @@ def check_resume_profile(cfg, tier, mode, prev, snapshot):
     check_still_selectable(cfg, prof['name'])
     check_mode(prof, mode)
     check_files(prof, tier)
-    preflight(prof, prev['workdir'])
+    if probe or not prof.get('transport'):
+        preflight(prof, helper_workdir(prev))
     return prof
+
+
+def helper_workdir(meta):
+    """Where a task's helper runs: the directory on the transport's host for a remote task, else the local one."""
+    return (meta.get('remote') or {}).get('workdir') or meta['workdir']
+
+
+def task_workdir(ctx, prof, value):
+    """(the helper's working directory for a new conversation, whether it is on another machine): --workdir on the
+    profile's transport host, or --workdir here (an existing directory), or the caller's (ctx.workdir)."""
+    if prof.get('transport'):
+        return remote_workdir(prof, value), True
+    if value is None:
+        return ctx.workdir, False
+    if not value.strip():
+        raise Refuse('--workdir is empty')
+    path = Path(value).expanduser().resolve()
+    if not path.is_dir():
+        raise Refuse('--workdir %s is not a directory' % path)
+    return path, False
 
 
 def check_still_selectable(cfg, name):
@@ -2226,8 +2798,11 @@ def check_still_selectable(cfg, name):
 
 
 def preflight(prof, workdir):
-    """Before a round is reserved or published: the executor's own check that a round can run as configured in
-    workdir (the helper's working directory), if it has one."""
+    """Before a round is reserved or published: that a round can run as configured in workdir (the helper's working
+    directory): on another machine, a probe there over ssh; here, the executor's own check, if it has one."""
+    if prof.get('transport'):
+        remote_probe(prof, workdir)
+        return
     fn = getattr(ADAPTERS[prof['executor']], 'preflight', None)
     if fn:
         fn(prof, workdir)
@@ -2269,20 +2844,24 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
         prof = pick_profile(cfg, opts.get('--profile'))
         check_mode(prof, mode)
         check_files(prof, tier)
-        preflight(prof, ctx.workdir)   # early, before the slow work; again just before publication
-        check_encodable(str(ctx.workdir))
-        prepared = prepare(ctx.workdir) if prepare else None   # it may refuse: before the slower executor probe
-        state = executor_state(prof, mode, ctx.workdir)
+        workdir, remote = task_workdir(ctx, prof, opts.get('--workdir'))
+        check_encodable(str(workdir))
+        preflight(prof, workdir)   # early, before the slow work; again just before publication
+        prepared = prepare(workdir) if prepare else None   # it may refuse: before the slower executor probe
+        state = executor_state(prof, mode, workdir)
         # the first round states how the conversation can continue: a profile that cannot resume has only this round
         prompt = make_prompt(1, cfg['max_rounds'] if can_resume(prof) else 1, prepared, mode,
                              hint=mode_hint(prof, mode, state), files=prof['files'])
         check_encodable(prompt)
-        preflight(prof, ctx.workdir)
-        meta = {**base, 'profile': prof['name'], 'workdir': str(ctx.workdir),
+        if not remote:   # a remote round script checks again just before it starts the helper
+            preflight(prof, workdir)
+        meta = {**base, 'profile': prof['name'], 'workdir': '%s:%s' % (prof['transport']['name'], workdir) if remote else str(workdir),
                 'label': label, 'resume_of': None, 'resume_session': None, 'round': 1,
                 'preset_session': ADAPTERS[prof['executor']].preset_session(), 'exec': exec_snapshot(prof)}
         if prof['files'] == 'none':
             meta['files'] = 'none'
+        if remote:
+            meta['remote'] = {'host': prof['transport']['host'], 'workdir': workdir}
         if state is not None:
             meta['executor_state'] = state
         with state_lock():   # the id is unique once the task is published
@@ -2292,6 +2871,8 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
 
     if '--profile' in opts:
         raise Refuse('a resume keeps the original profile; --profile is not accepted')
+    if '--workdir' in opts:
+        raise Refuse('a resume keeps the conversation\'s working directory; --workdir is not accepted')
     prev = refresh(resolve_ref(opts['--resume'], ctx, tier=tier))
     if (num(prev.get('ended_at')) or num(prev.get('submitted_at'))) < now() - cfg['days'] * 86400:
         raise Refuse('task %s is past the retention period; start a new conversation' % prev.get('id'))
@@ -2303,9 +2884,12 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
         if prev.get('status') == 'running':
             raise Refuse('task %s is the first round of this conversation and is still running; run alt-agent wait %s first' % (prev['id'], prev['id']))
         raise Refuse('task %s has no executor session to resume (the first round did not complete successfully)' % prev['id'])
-    workdir = Path(prev.get('workdir') or '')
-    if not prev.get('workdir') or not workdir.is_dir():
-        raise Refuse('the working directory of this conversation (%s) no longer exists; start a new conversation' % (prev.get('workdir') or '?'))
+    if prev.get('remote'):   # checked on its host by the probe
+        workdir = prev['remote']['workdir']
+    else:
+        workdir = Path(prev.get('workdir') or '')
+        if not prev.get('workdir') or not workdir.is_dir():
+            raise Refuse('the working directory of this conversation (%s) no longer exists; start a new conversation' % (prev.get('workdir') or '?'))
     ensure_conv(prev)
     executor = prev['exec']['executor']
     key = conv_key(executor, sid)
@@ -2357,13 +2941,13 @@ def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, s
         if last.get('status') not in FINAL:
             raise Refuse('cannot confirm that the previous round of this conversation (%s) has ended (its task record is unreadable); check %s'
                          % (last_id, last_dir / 'meta.json'))
-    prof = check_resume_profile(cfg, tier, base['mode'], prev, resume_snapshot(prev, last))
+    prof = check_resume_profile(cfg, tier, base['mode'], prev, resume_snapshot(prev, last), probe=False)
     rnd = int(conv.get('rounds') or 1) + 1
     if rnd > cfg['max_rounds']:
         raise Refuse('this conversation has reached its round limit of %d (max_rounds). You can start a new '
                      'conversation, ask a human, or try a different approach'
                      % cfg['max_rounds'])
-    if not Path(prev['workdir']).is_dir():   # checked again here: it may have gone while waiting for the lock
+    if not prev.get('remote') and not Path(prev['workdir']).is_dir():   # checked again: it may have gone meanwhile
         raise Refuse('the working directory of this conversation (%s) no longer exists; start a new conversation' % prev['workdir'])
     prompt = make_prompt(rnd, cfg['max_rounds'], prepared, base['mode'], unreplied_note(unreplied_rounds(executor, sid, now() - cfg['days'] * 86400)),
                          hint=mode_hint(prof, base['mode'], state), files=prof['files'])
@@ -2377,6 +2961,8 @@ def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, s
             'exec': exec_snapshot(prof)}
     if prof['files'] == 'none':
         meta['files'] = 'none'
+    if prev.get('remote'):
+        meta['remote'] = prev['remote']
     if state is not None:
         meta['executor_state'] = state
     tdir, log = publish_task(tid, tier, meta, prompt)
@@ -2398,7 +2984,7 @@ def check_label(label):
 
 def cmd_ask(argv):
     opts, rest = parse_args(argv, {'-f': 'value', '--context': 'multi', '--profile': 'value', '--label': 'value',
-                                   '--mode': 'value', '--resume': 'value', '--wait': 'value'})
+                                   '--mode': 'value', '--resume': 'value', '--wait': 'value', '--workdir': 'value'})
     cfg = load_config()
     check_mode_name(opts)
     wait_s = wait_seconds(opts, cfg)
@@ -2505,7 +3091,7 @@ def read_contexts(paths):
 def cmd_review(argv):
     opts, rest = parse_args(argv, {'--goal': 'value', '--base': 'value', '--context': 'multi',
                                    '--profile': 'value', '--label': 'value', '--resume': 'value',
-                                   '--mode': 'value', '--wait': 'value'})
+                                   '--mode': 'value', '--wait': 'value', '--workdir': 'value'})
     cfg = load_config()
     check_mode_name(opts)
     wait_s = wait_seconds(opts, cfg)
@@ -2562,9 +3148,10 @@ def cmd_cancel(argv):
             if meta.get('status') in ('failed', 'cancelled'):
                 print(delivery_note(meta))
             return EXIT_OK
-    left = reap(tdir)
+    left = reap(tdir, force=True)
     if left:
-        print('[%s] %s, but %d process(es) have not exited' % (meta['id'], meta['status'], left))
+        note = (read_json(tdir / 'meta.json', {}) or {}).get('reap_error')
+        print('[%s] %s, but %s' % (meta['id'], meta['status'], note or '%d process(es) have not exited' % left))
     else:
         print('[%s] %s; its processes have been terminated' % (meta['id'], meta['status']))
     if meta.get('status') in ('failed', 'cancelled'):
@@ -2814,7 +3401,9 @@ def live_check(cfg, names, wait, line):
         return {name: outcome(p) for name, p in procs.items()}
 
     try:
-        firsts = rounds({name: [LIVE_FIRST % words[name], '--profile', name] for name in names})
+        firsts = rounds({name: [LIVE_FIRST % words[name], '--profile', name]
+                         + (['--workdir', cfg['profiles'][name]['transport'].get('workdir_root') or '~']
+                            if cfg['profiles'][name].get('transport') else []) for name in names})
         resumable = {name for name, r in firsts.items() if r[0] and can_resume(cfg['profiles'][name])}
         resumes = rounds({name: [LIVE_RESUME, '--resume', firsts[name][1]] for name in resumable}
                          if cfg['max_rounds'] > 1 else {})
@@ -2891,8 +3480,9 @@ def cmd_doctor(argv):
     for name, prof in cfg['profiles'].items():
         if only and name not in only:
             continue
-        print('profile %s (%s%s):' % (name, prof['executor'], ', selectable' if name in cfg['selectable'] else ''))
-        for ok, msg in ADAPTERS[prof['executor']].doctor(prof):
+        print('profile %s (%s%s%s):' % (name, prof['executor'], ', on %s' % prof['transport']['host'] if prof.get('transport') else '',
+                                        ', selectable' if name in cfg['selectable'] else ''))
+        for ok, msg in (remote_doctor(prof) if prof.get('transport') else ADAPTERS[prof['executor']].doctor(prof)):
             line(ok, msg, '  ')
     if live_wait is not None:
         live_check(cfg, only or cfg['selectable'], live_wait, line)
@@ -2915,6 +3505,8 @@ def main():
     if argv and argv[0] == '_run':
         cmd_run(argv[1:])
         return EXIT_OK
+    if argv and argv[0] == '_relay':
+        relay(argv[2:] if argv[1:2] == ['--'] else argv[1:])
     if not argv or argv[0] in ('-h', '--help', 'help'):
         print(__doc__.strip())
         return EXIT_OK if argv else EXIT_REFUSED

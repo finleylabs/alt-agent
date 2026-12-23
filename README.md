@@ -125,6 +125,36 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
   then run `sudo apparmor_parser -r /etc/apparmor.d/agy`. `alt-agent doctor` reports whether the sandbox is available.
 - **Your agy setup applies**: like a Claude peer, agy loads your saved settings, permission grants, MCP servers, and plugins, and its grants apply to every round (for example, a command you allowed can run outside the sandbox in `plan`). For a clean setup, give the profile its own `--gemini_dir` and sign in there once.
 
+### Peers on another machine (transports)
+
+A codex or claude peer can work on another machine, on the files there: for example a development server where the code builds and its tests run. A `[transports.<name>]` table says how to reach it (ssh), and a profile with `transport = "<name>"` runs there:
+
+```toml
+[transports.devbox]
+type         = "ssh"
+host         = "devbox"              # a Host from your ssh config (or user@host); BatchMode is on, so set up keys
+workdir_root = "/srv/code"           # optional: --workdir must lie under it, and a relative one is resolved against it
+
+[profiles.sol-devbox]
+executor  = "codex"
+transport = "devbox"
+command   = "~/.local/bin/codex"     # the executor on that host (a non-login shell may not have it on PATH)
+model     = "gpt-6.2-sol"
+modes     = ["plan", "edit", "auto"]
+```
+
+```sh
+alt-agent ask --profile sol-devbox --workdir my-service --mode auto "Fix the failing test in pkg/billing and run the tests"
+alt-agent ask --resume last --mode auto "Also cover the retry path"   # a resume keeps the host and directory
+```
+
+- A new conversation names its working directory there with `--workdir` (an absolute path, one under `~`, or one relative to `workdir_root`); a resume keeps it. Only `ask` (a peer there can run `git diff` itself); `review` is refused.
+- Before a round, `alt-agent` checks over ssh that the directory, the executor and (with `codex_profile`) its file exist there, and refuses the round otherwise; the round script checks the profile file again just before it starts codex.
+- **Stopping is confirmed.** The prompt goes over ssh's stdin, followed by a heartbeat every 15 seconds, and stdin stays open while the round runs. When it closes (a cancel, or this side killed or crashed) or goes silent for 2 minutes (e.g. this machine sleeps, or the connection drops without closing), the round script stops the peer's whole process group there (TERM, then KILL). `alt-agent` then confirms over ssh that the group is gone, signalling only a group it can identify as the round's (its leader with the start time recorded, or on Linux a member carrying the round's id). If it cannot confirm (the host is unreachable, or processes there cannot be identified), the round stays pending: `cancel` reports why, a resume is refused, and `alt-agent cancel <id>` retries.
+- The host, its ssh command and options are part of the conversation: changing them ends its open conversations (renaming the transport does not). `alt-agent doctor` checks the host over ssh (the executor, its options, the codex profile file, process groups, the tools below).
+- The host needs a POSIX login shell (sh, bash, zsh, ksh), the tools `awk`, `cat`, `date`, `find`, `grep`, `head` (with `-c`), `mkdir`, `mv`, `rm`, `tr` and `wc` (`ps` too on hosts without `/proc`), and an ssh server that starts commands in a session of their own (OpenSSH does). ssh runs without a terminal (`-T`); `ssh_options` may not ask for one. Round state lives in `~/.alt-agent-remote` on the host.
+- Limits: processes the remote user cannot see (e.g. ones a helper started as another user through `sudo`) are not tracked. Identifying a round's processes by their environment, and recognising a reboot, work on Linux hosts; elsewhere a round whose script is gone but whose processes remain is reported as not confirmed, to check by hand.
+
 ### Agents that sandbox shell commands
 
 alt-agent stores task records and locks in `~/.alt-agent` (or `$ALT_AGENT_HOME`) and supervises its background process by inspecting processes. If your agent runs shell commands in a sandbox (such as Codex or Trae), both requirements must be met: write access to the data directory (or point `ALT_AGENT_HOME` to a writable directory and place `config.toml` there) and permission to inspect processes; if the sandbox blocks process inspection, approve alt-agent to run outside the sandbox, otherwise it refuses (exit 2) with an explanation. Child processes started by alt-agent typically inherit the sandbox, so the peer also needs network access for its model's API.
@@ -182,7 +212,7 @@ A read-only, full-screen task browser for the terminal (run it over SSH like any
 python3 -m unittest discover -s tests -v
 ```
 
-Tests run `tests/fake-executor` through a `command` profile (and `tests/fake-agy` and `tests/fake-codex` through agy and codex profiles) and never call a real model; guards `codex` and `agy` first on `PATH` fail any accidental real call.
+Tests run `tests/fake-executor` through a `command` profile (and `tests/fake-agy` and `tests/fake-codex` through agy and codex profiles, with `tests/fake-ssh` standing in for ssh to another machine) and never call a real model; guards `codex` and `agy` first on `PATH` fail any accidental real call.
 
 ## License
 
