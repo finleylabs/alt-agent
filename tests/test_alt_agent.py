@@ -1582,11 +1582,16 @@ class AltAgentTest(unittest.TestCase):
         return self.tmp / 'rhome' / '.alt-agent-remote' / tid
 
     def wait_for_codex(self):
+        """The running round's fake codex: a pid file left by an earlier round of the test names a process that has exited."""
         pidfile = self.state / 'codex-pid'
         end = time.time() + 20
-        while time.time() < end and not pidfile.exists():
+        while time.time() < end:
+            with contextlib.suppress(OSError, ValueError):
+                pid = int(pidfile.read_text())
+                if proc_running(pid):
+                    return pid
             time.sleep(0.1)
-        return int(pidfile.read_text())
+        self.fail('the fake codex did not start')
 
     def test_remote_round_trip(self):
         env = self.remote_profile()
