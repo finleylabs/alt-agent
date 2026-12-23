@@ -12,7 +12,7 @@ validated; the previous file is kept as config.toml.bak and the new one is writt
 The agents' model lists come from the agents themselves: `codex debug models`, `claude --help` (its aliases),
 `agy models` and `pi --list-models`. Model and effort are written to existing fields: codex / claude / agy use model
 and args (-c model_reasoning_effort=... / --effort), pi's --model and --thinking go into its command and resume
-templates.
+templates. A profile that runs on another machine (transport) is not asked for anything: nothing here connects to it.
 """
 import codecs
 import contextlib
@@ -40,6 +40,8 @@ COMMENT = re.compile(r'^(\s*)#\s?')
 # agent -> the example profile in the default config it starts from
 AGENTS = {'codex': 'astra', 'claude': 'opus', 'agy': 'hydrogen', 'pi': 'deepseek', 'other': 'my-cli'}
 NATIVE = ('codex', 'claude', 'agy')   # agents with their own executor (model and args fields)
+REMOTE = ('codex', 'claude')          # agents that can run through a transport
+TEXT_FIELDS = ('command', 'resume', 'model', 'codex_profile', 'transport', 'note')
 MODES = ('plan', 'edit', 'auto', 'danger')
 RESUMED_NOTE = 'note: conversations started before this change can no longer be resumed'
 CANNOT = 'this part of the file has a layout the editor cannot change safely; edit the file by hand'
@@ -70,6 +72,14 @@ def toml_value(v):
             return '{}'
         return '{ ' + ', '.join('%s = %s' % (k if BARE.match(k) else toml_str(k), toml_value(x)) for k, x in v.items()) + ' }'
     raise EditError('cannot write a value of type %s' % type(v).__name__)
+
+
+def show_value(v):
+    """A value for display: as TOML, or as Python prints it when the editor cannot write its type (e.g. a date)."""
+    try:
+        return toml_value(v)
+    except EditError:
+        return str(v)
 
 
 def parse_value(text):
@@ -129,8 +139,14 @@ def replace_value(raw, value, commented=False):
     return head + ' ' * max(1, col - dwidth(head)) + comment + _ending(raw)
 
 
+def kind_name(table):
+    """(kind, name) of a table argument: a profile's name, or ('transports', name)."""
+    return table if isinstance(table, tuple) else ('profiles', table)
+
+
 class Editor:
-    """The config text as lines, with edits that touch only the affected lines."""
+    """The config text as lines, with edits that touch only the affected lines. A table argument is a profile's
+    name, ('transports', name), or None for the top level."""
 
     def __init__(self, text):
         if text and not text.endswith('\n'):
@@ -153,14 +169,15 @@ class Editor:
             raise EditError(CANNOT)
         self.lines = lines
 
-    def _section(self, lines, name):
-        """(first body line, end) of profile `name`, or of the top level (before any table) when name is None."""
+    def _section(self, lines, table):
+        """(first body line, end) of a table, or of the top level (before any table) when table is None."""
         heads = [i for i, ln in enumerate(lines) if TABLE.match(ln)]
-        if name is None:
+        if table is None:
             return 0, heads[0] if heads else len(lines)
+        kind, name = kind_name(table)
         if not BARE.match(name):
             raise EditError(CANNOT)
-        pat = re.compile(r'^\s*\[\s*profiles\s*\.\s*%s\s*\]\s*(#.*)?$' % re.escape(name))
+        pat = re.compile(r'^\s*\[\s*%s\s*\.\s*%s\s*\]\s*(#.*)?$' % (kind, re.escape(name)))
         found = [i for i in heads if pat.match(lines[i].rstrip('\r\n'))]
         if len(found) != 1:
             raise EditError(CANNOT)
@@ -191,14 +208,27 @@ class Editor:
     def _table(self, data, table):
         if table is None:
             return data
-        sect = data.get('profiles', {}).get(table)
+        kind, name = kind_name(table)
+        sects = data.get(kind)
+        sect = sects.get(name) if isinstance(sects, dict) else None
         if not isinstance(sect, dict):
-            raise EditError('there is no profile %r' % table)
+            raise EditError('there is no %s %r' % (kind[:-1], name))
         return sect
 
+    def check_new(self, table):
+        """Refuse a name that a new (or renamed) table cannot have."""
+        kind, name = kind_name(table)
+        if not BARE.match(name):
+            raise EditError('a %s name may contain only letters, digits, - and _' % kind[:-1])
+        sects = self.data().get(kind, {})
+        if not isinstance(sects, dict):
+            raise EditError(CANNOT)
+        if name in sects:
+            raise EditError('%s %r already exists' % (kind[:-1], name))
+
     def set(self, table, key, value):
-        """Set key (top level when table is None, else in profile `table`): the line is replaced in place (keeping its
-        comment), a commented-out placeholder is turned into it, or a new line goes after the section's last key."""
+        """Set key in table: the line is replaced in place (keeping its comment), a commented-out placeholder is turned
+        into it, or a new line goes after the section's last key."""
         expect = self.data()
         self._table(expect, table)[key] = value
         lines = list(self.lines)
@@ -229,19 +259,17 @@ class Editor:
         del lines[i]
         self._commit(lines, expect)
 
-    def add_profile(self, name, body, replace=None):
-        """Add [profiles.name] with body (key lines, comments kept). replace: (start, end) of a commented-out example
-        in this file to turn into the profile in place; otherwise it is appended."""
-        if not BARE.match(name):
-            raise EditError('a profile name may contain only letters, digits, - and _')
+    def add_table(self, table, body, replace=None):
+        """Add a table with body (key lines, comments kept). replace: (start, end) of a commented-out example in this
+        file to turn into the table in place; otherwise it is appended."""
+        self.check_new(table)
+        kind, name = kind_name(table)
         expect = self.data()
-        if name in expect.get('profiles', {}):
-            raise EditError('profile %r already exists' % name)
         try:
-            expect.setdefault('profiles', {})[name] = tomllib.loads(''.join(body))
+            expect.setdefault(kind, {})[name] = tomllib.loads(''.join(body))
         except tomllib.TOMLDecodeError:
             raise EditError(CANNOT)
-        new = ['[profiles.%s]\n' % name] + list(body)
+        new = ['[%s.%s]\n' % (kind, name)] + list(body)
         lines = list(self.lines)
         if replace:
             lines[replace[0]:replace[1]] = new
@@ -251,33 +279,33 @@ class Editor:
             lines += new
         self._commit(lines, expect)
 
-    def remove_profile(self, name):
+    def remove_table(self, table):
         """Delete the table header and its lines up to the last key; comments around it stay."""
+        kind, name = kind_name(table)
         expect = self.data()
-        self._table(expect, name)
-        del expect['profiles'][name]
+        self._table(expect, table)
+        del expect[kind][name]
         lines = list(self.lines)
-        start, end = self._section(lines, name)
+        start, end = self._section(lines, table)
         keys = [j for j in range(start, end) if _key_of(lines[j])]
         head = start - 1
         del lines[head:(keys[-1] + 1) if keys else start]
         if 0 < head < len(lines) and not lines[head - 1].strip() and not lines[head].strip():
-            del lines[head]   # no doubled blank line where the profile was
+            del lines[head]   # no doubled blank line where the table was
         while head >= len(lines) and lines and not lines[-1].strip():
             lines.pop()       # nor trailing blank lines when it was the last table
+        if not expect[kind] and not any(re.match(r'^\s*\[\s*%s\s*\]' % kind, ln) for ln in lines):
+            del expect[kind]  # the last of its kind: without a [profiles] / [transports] header, the parent goes too
         self._commit(lines, expect)
 
-    def rename_profile(self, old, new):
-        if not BARE.match(new):
-            raise EditError('a profile name may contain only letters, digits, - and _')
+    def rename_table(self, table, new):
+        kind, old = kind_name(table)
+        self.check_new((kind, new))
         expect = self.data()
-        profiles = expect.get('profiles', {})
-        if new in profiles:
-            raise EditError('profile %r already exists' % new)
-        self._table(expect, old)
-        expect['profiles'] = {(new if k == old else k): v for k, v in profiles.items()}
+        self._table(expect, table)
+        expect[kind] = {(new if k == old else k): v for k, v in expect[kind].items()}
         lines = list(self.lines)
-        start, _ = self._section(lines, old)
+        start, _ = self._section(lines, table)
         lines[start - 1] = re.sub(r'(\.\s*)%s(\s*\])' % re.escape(old), lambda m: m.group(1) + new + m.group(2),
                                   lines[start - 1], count=1)
         self._commit(lines, expect)
@@ -313,7 +341,7 @@ def kind_of(p):
     """codex / claude / agy / pi / other."""
     if p.get('executor') in NATIVE:
         return p['executor']
-    return 'pi' if _pi_word(p.get('command') or '') else 'other'
+    return 'pi' if _pi_word(str(p.get('command') or '')) else 'other'
 
 
 OPERATORS = ';&|<>()'
@@ -858,6 +886,20 @@ class Term:
         return {'\r': 'enter', '\n': 'enter', '\x7f': 'backspace', '\x08': 'backspace', '\x15': 'ctrl-u'}.get(c, c)
 
 
+HOST_HELP = ('host: a Host from your ssh config, or user@host (ssh runs without asking for a password, so a key must '
+             'be set up)')
+ROOT_HELP = ('workdir_root: the directory there that holds your projects and worktrees, e.g. /srv/code; --workdir must lie '
+             'under it and may be relative to it (empty: any directory)')
+
+
+def unused(base, names):
+    """base, or base-2, base-3, ... when taken."""
+    name, n = base, 2
+    while name in names:
+        name, n = '%s-%d' % (base, n), n + 1
+    return name
+
+
 class UI:
     def __init__(self, term, ed, path, default_text, check, disk):
         self.t, self.ed, self.path, self.default_text, self.check = term, ed, path, default_text, check
@@ -1031,30 +1073,37 @@ class UI:
 
     def session_fields(self):
         """{profile: the fields alt-agent compares before resuming one of its conversations}: the binary or command
-        templates, the model, the codex profile and the args, and a command profile's modes (part of its command line); with the
-        defaults alt-agent fills in, so writing out a default (args = []) is no change."""
+        templates, the model, the codex profile, the args and where its transport leads (not the transport's name or
+        workdir_root), and a command profile's modes (part of its command line); with the defaults alt-agent fills in,
+        so writing out a default (args = []) is no change."""
         try:
             profiles = self.ed.data().get('profiles', {})
         except tomllib.TOMLDecodeError:
             return {}
+        transports = self.transports()
         out = {}
         for name, p in profiles.items() if isinstance(profiles, dict) else ():
             if isinstance(p, dict):
-                native, cmd = p.get('executor') in NATIVE, p.get('command')
-                if native:
-                    cmd = os.path.expanduser(cmd) if isinstance(cmd, str) and cmd else None
+                native, cmd, where = p.get('executor') in NATIVE, p.get('command'), p.get('transport')
+                if native:   # ~ in a remote command is that machine's home
+                    cmd = (cmd if where else os.path.expanduser(cmd)) if isinstance(cmd, str) and cmd else None
+                t = transports.get(where) if isinstance(where, str) else None
+                if isinstance(t, dict):
+                    ssh = t.get('ssh') or None
+                    where = (t.get('type'), t.get('host'), os.path.expanduser(ssh) if isinstance(ssh, str) else ssh,
+                             t.get('ssh_options', []))
                 out[name] = {'command': cmd, 'resume': p.get('resume'), 'model': p.get('model'),
-                             'codex_profile': p.get('codex_profile'), 'transport': p.get('transport'), 'args': p.get('args', [])}
+                             'codex_profile': p.get('codex_profile'), 'transport': where, 'args': p.get('args', [])}
                 if not native:
                     out[name]['modes'] = p.get('modes')
         return out
 
     def set(self, table, key, value):
-        """Set (or, with value None, remove) a top-level key or a profile's field."""
-        where = key if table is None else 'profiles.%s.%s' % (table, key)
+        """Set (or, with value None, remove) a top-level key or a table's field."""
+        where = key if table is None else '%s.%s.%s' % (*kind_name(table), key)
         if value is None:
             return self.do('%s removed' % where, self.ed.unset, table, key)
-        return self.do('%s = %s' % (where, toml_value(value)), self.ed.set, table, key, value)
+        return self.do('%s = %s' % (where, show_value(value)), self.ed.set, table, key, value)
 
     def dirty(self):
         return self.ed.text() != self.base
@@ -1172,6 +1221,10 @@ class UI:
             rows = [(k, v, True) for k, v in top] + [('', '', False)]
             rows += [(n, str(profiles[n].get('note', '')) if isinstance(profiles[n], dict) else '', True) for n in names]
             rows.append(('+ add profile', '', True))
+            adding = len(rows) - 1
+            transports = list(self.transports())
+            rows += [('', '', False)] + [(n, self.transport_text(n), True) for n in transports]
+            rows.append(('+ add transport', 'another machine for codex and claude profiles to run on, over ssh', True))
             title = 'alt-agent config  %s%s' % (self.path, '  (modified)' if self.dirty() else '')
             k, cur = self.choose(title, rows, cur, buttons=('Save', 'Exit'))
             if k == 'exit':
@@ -1179,10 +1232,16 @@ class UI:
                     return
             elif cur < len(top):
                 self.edit_top(top[cur][0], d, names)
-            elif cur - len(top) - 1 < len(names):
+            elif cur < adding:
                 self.profile(names[cur - len(top) - 1])
-            else:
+            elif cur == adding:
                 self.add_profile(names)
+            elif cur < len(rows) - 1:
+                self.transport(transports[cur - adding - 2])
+            else:
+                name = self.add_transport()
+                if name:
+                    self.transport(name)
 
     def edit_top(self, key, d, names):
         if key == 'default':
@@ -1246,6 +1305,10 @@ class UI:
             p = d.get('profiles', {}).get(name)
             if not isinstance(p, dict):
                 return
+            # a value of the wrong type is shown as text, to be corrected here (the check says what is wrong); the
+            # edits compare with the raw value, so typing the same text corrects it
+            raw = p
+            p = {k: str(v) if k in TEXT_FIELDS and not isinstance(v, str) else v for k, v in p.items()}
             kind = kind_of(p)
             remote = p.get('transport')
             binary = None if remote else binary_of(p, kind)   # a remote command is not run here
@@ -1255,21 +1318,23 @@ class UI:
                           ('effort', effort_of(p, kind) or '(default)', 'effort')]
             if kind == 'codex':
                 items.append(('codex profile', str(p.get('codex_profile') or '(none: codex\'s base config)'), 'codex_profile'))
-            if kind in ('codex', 'claude'):
+            if kind in REMOTE or 'transport' in p:   # where it is refused, shown to clear it
                 items.append(('transport', str(p.get('transport') or '(none: runs on this machine)'), 'transport'))
             items.append(('note', str(p.get('note', '')), 'note'))
-            if not remote or 'files' in p:   # with a transport, the helper works on that machine's files (shown to clear it)
+            if not remote:
                 items.append(('files', 'none (cannot see local files)' if p.get('files') == 'none' else 'local', 'files'))
+            elif 'files' in p:   # refused with a transport: the helper works on that machine's files
+                items.append(('files', '%s  (does not apply with a transport: Enter removes it)' % p['files'], 'drop_files'))
             if p.get('executor') in NATIVE:
                 modes = p.get('modes')
                 items += [('modes', ', '.join(map(str, modes)) if isinstance(modes, list) and modes else
-                           'all (%s)' % ', '.join(MODES) if modes is None else toml_value(modes), 'allowed_modes'),
-                          ('args', toml_value(p.get('args', [])), 'args'),
+                           'all (%s)' % ', '.join(MODES) if modes is None else show_value(modes), 'allowed_modes'),
+                          ('args', show_value(p.get('args', [])), 'args'),
                           ('binary', p.get('command') or '(%s on PATH%s)' % (kind, ' there' if remote else ''), 'binary')]
             else:
                 items += [('command', str(p.get('command', '')), 'command'),
                           ('resume', str(p.get('resume') or '(none: cannot resume)'), 'resume'),
-                          ('modes', toml_value(p.get('modes', {})), 'modes')]
+                          ('modes', show_value(p.get('modes', {})), 'modes')]
             items += [('', '', None), ('rename', '', 'rename'), ('remove profile', '', 'remove')]
             if remote:
                 where = 'runs on another machine (transport %s; alt-agent doctor checks it)' % remote
@@ -1292,8 +1357,12 @@ class UI:
                 self.pick_model(name, p, kind, binary)
             elif act == 'effort':
                 self.pick_effort(name, p, kind, binary)
+            elif act == 'transport':
+                self.pick_transport(name, raw)
+            elif act == 'drop_files':
+                self.set(name, 'files', None)
             else:
-                self.edit_field(name, p, act)
+                self.edit_field(name, raw, act)
 
     def edit_field(self, name, p, field):
         if field == 'note':
@@ -1312,13 +1381,6 @@ class UI:
                          'its base config (e.g. another provider); empty: none', str(p.get('codex_profile') or ''))
             if v is not None and (v.strip() or None) != p.get('codex_profile'):   # also clears an invalid ""
                 self.set(name, 'codex_profile', v.strip() or None)
-        elif field == 'transport':
-            transports = self.ed.data().get('transports')
-            names = list(transports) if isinstance(transports, dict) else []
-            v = self.ask('transport: run on another machine, a [transports.<name>] of this file (%s); empty: this machine; '
-                         'define transports by hand' % (', '.join(names) or 'none defined yet'), str(p.get('transport') or ''))
-            if v is not None and (v.strip() or None) != p.get('transport'):
-                self.set(name, 'transport', v.strip() or None)
         elif field == 'allowed_modes':
             current = p.get('modes') if isinstance(p.get('modes'), list) else list(MODES)
             r = self.checklist('modes: the modes the AI may choose for %s with --mode' % name, list(MODES),
@@ -1329,13 +1391,13 @@ class UI:
                 else:
                     self.set(name, 'modes', None if set(r) == set(MODES) else [m for m in MODES if m in r])
         elif field == 'binary':
-            v = self.ask('binary: the executable to run (empty: %s on PATH)' % p['executor'], p.get('command') or '')
+            v = self.ask('binary: the executable to run (empty: %s on PATH)' % p['executor'], str(p.get('command') or ''))
             if v is not None:
                 self.set(name, 'command', v.strip() or None)
         elif field in ('args', 'modes'):
             help = ('extra native arguments, as a TOML array, e.g. ["--foo", "bar"]' if field == 'args' else
                     'the supported modes and the arguments {mode} becomes, as a TOML table, e.g. { plan = "--read-only" }')
-            v = self.ask('%s: %s' % (field, help), toml_value(p.get(field, [] if field == 'args' else {})))
+            v = self.ask('%s: %s' % (field, help), show_value(p.get(field, [] if field == 'args' else {})))
             if v is not None:
                 try:
                     value = parse_value(v)
@@ -1480,10 +1542,7 @@ class UI:
             return
         agent = rows[i][0]
         example = AGENTS[agent]
-        suggestion, n = example, 2
-        while suggestion in names:
-            suggestion, n = '%s-%d' % (example, n), n + 1
-        name = self.ask('profile name (letters, digits, - and _)', suggestion)
+        name = self.ask('profile name (letters, digits, - and _)', unused(example, names))
         if not name or not name.strip():
             return
         name = name.strip()
@@ -1493,7 +1552,7 @@ class UI:
         else:
             src = example_block(self.default_text, example)
             body, replace = (src[2] if src else ['executor = "%s"\n' % (agent if agent in NATIVE else 'command')]), None
-        if self.do('added profile %s' % name, self.ed.add_profile, name, body, replace):
+        if self.do('added profile %s' % name, self.ed.add_table, name, body, replace):
             self.msg = 'add it to selectable to let the AI pick it'
             self.profile(name)
 
@@ -1506,7 +1565,7 @@ class UI:
             staged = Editor(self.ed.text())
             if name in d.get('selectable', []):
                 staged.set(None, 'selectable', [s for s in d['selectable'] if s != name])
-            staged.remove_profile(name)
+            staged.remove_table(name)
             self.ed.lines = staged.lines
         return self.do('removed profile %s' % name, remove_all)
 
@@ -1517,7 +1576,7 @@ class UI:
         new = new.strip()
         def rename_all():   # the table and every reference together, or nothing
             staged = Editor(self.ed.text())
-            staged.rename_profile(name, new)
+            staged.rename_table(name, new)
             if name in d.get('selectable', []):
                 staged.set(None, 'selectable', [new if s == name else s for s in d['selectable']])
             self.ed.lines = staged.lines
@@ -1525,6 +1584,160 @@ class UI:
             return None
         self.msg = '; '.join(filter(None, [self.msg, 'conversations started under %s can no longer be resumed' % name]))
         return new
+
+    # ---- transports
+
+    def transports(self):
+        t = self.ed.data().get('transports')
+        return t if isinstance(t, dict) else {}
+
+    def transport_users(self, name):
+        profiles = self.ed.data().get('profiles')
+        return [n for n, p in profiles.items() if isinstance(p, dict) and p.get('transport') == name] \
+            if isinstance(profiles, dict) else []
+
+    def transport_text(self, name):
+        t = self.transports().get(name)
+        if not isinstance(t, dict):
+            return '(not a table)'
+        users = self.transport_users(name)
+        return '%s to %s%s  (%s)' % (t.get('type'), t.get('host'), ', under %s' % t['workdir_root'] if t.get('workdir_root') else '',
+                                     'used by ' + ', '.join(users) if users else 'not used')
+
+    def transport(self, name):
+        cur = 0
+        while True:
+            t = self.transports().get(name)
+            if not isinstance(t, dict):
+                return
+            table, users = ('transports', name), self.transport_users(name)
+            items = [('host', str(t.get('host', '')), 'host'),
+                     ('workdir_root', str(t.get('workdir_root') or '(none: --workdir may name any directory there)'), 'workdir_root'),
+                     ('ssh options', show_value(t.get('ssh_options', [])), 'ssh_options'),
+                     ('ssh command', str(t.get('ssh') or '(ssh on PATH)'), 'ssh'),
+                     ('', '', None), ('rename', '', 'rename'), ('remove transport', '', 'remove')]
+            title = 'transport %s  -  %s  -  %s' % (
+                name, t.get('type'), 'used by %s (alt-agent doctor checks it)' % ', '.join(users) if users else
+                'not used yet: choose it as the transport of a codex or claude profile')
+            k, cur = self.choose(title, [(a, b, c is not None) for a, b, c in items], cur)
+            if k != 'enter':
+                return
+            act = items[cur][2]
+            if act == 'remove':
+                if self.remove_transport(name, users):
+                    return
+            elif act == 'rename':
+                name = self.rename_transport(name, users) or name
+            elif act == 'ssh_options':
+                v = self.ask('ssh options: extra ssh arguments before the host, as a TOML array, e.g. ["-p", "2222"]; '
+                             'better kept in your ssh config', show_value(t.get('ssh_options', [])))
+                if v is None:
+                    continue
+                try:
+                    value = parse_value(v) if v.strip() else []
+                except EditError as e:
+                    self.msg = str(e)
+                    continue
+                if not (isinstance(value, list) and all(isinstance(x, str) for x in value)):
+                    self.msg = 'ssh options must be an array of strings, e.g. ["-p", "2222"]'
+                elif value != t.get('ssh_options', []):
+                    self.set(table, 'ssh_options', value or None)
+            else:
+                v = self.ask({'host': HOST_HELP, 'workdir_root': ROOT_HELP,
+                              'ssh': 'ssh command: the ssh program to run (empty: ssh on PATH)'}[act], str(t.get(act) or ''))
+                if v is None or (v.strip() or None) == t.get(act):
+                    continue
+                if act == 'host' and not v.strip():
+                    self.msg = 'a transport needs a host'
+                else:
+                    self.set(table, act, v.strip() or None)
+
+    def ask_transport(self):
+        """Ask for a new transport. Returns (name, its key lines), or None."""
+        name = self.ask('transport name (letters, digits, - and _)', unused('devbox', self.transports()))
+        if not name or not name.strip():
+            return None
+        name = name.strip()
+        try:
+            self.ed.check_new(('transports', name))   # before the other questions
+        except EditError as e:
+            self.msg = str(e)
+            return None
+        host = self.ask(HOST_HELP)
+        if host is None:
+            return None
+        if not host.strip():
+            self.msg = 'nothing added: a transport needs a host'
+            return None
+        root = self.ask(ROOT_HELP)
+        if root is None:
+            return None
+        body = ['type = "ssh"\n', 'host = %s\n' % toml_str(host.strip())]
+        if root.strip():
+            body.append('workdir_root = %s\n' % toml_str(root.strip()))
+        return name, body
+
+    def add_transport(self):
+        """Ask for a new transport and add it. Returns its name, or None."""
+        new = self.ask_transport()
+        return new[0] if new and self.do('added transport %s' % new[0], self.ed.add_table, ('transports', new[0]), new[1]) else None
+
+    def pick_transport(self, name, p):
+        """Choose where a profile runs: this machine, or one of the transports (or a new one)."""
+        current, able = p.get('transport'), kind_of(p) in REMOTE
+        names = list(self.transports()) if able else []
+        rows = [('(this machine)', '', True)]
+        if able:
+            rows += [(n, self.transport_text(n), True) for n in names] + [('+ add transport', '', True)]
+        title = 'transport: where %s runs' % name if able else \
+            'transport: only codex and claude profiles can have one; choose (this machine) to remove it from %s' % name
+        k, i = self.choose(title, rows, names.index(current) + 1 if current in names else 0)
+        if k != 'enter':
+            return
+        added = self.ask_transport() if i > len(names) else None
+        if i > len(names) and not added:
+            return
+        new = added[0] if added else names[i - 1] if i else None
+        drop = bool(new) and 'files' in p   # it says whether the helper sees this machine's files: refused with a transport
+        if new == current and not added and not drop:
+            return
+        def change():   # everything, or nothing
+            staged = Editor(self.ed.text())
+            if added:
+                staged.add_table(('transports', new), added[1])
+            if new is None:
+                staged.unset(name, 'transport')
+            elif new != current:
+                staged.set(name, 'transport', new)
+            if drop:
+                staged.unset(name, 'files')
+            self.ed.lines = staged.lines
+        label = '%sprofiles.%s.transport %s%s' % ('added transport %s, ' % new if added else '', name,
+                                                  '= ' + toml_str(new) if new else 'removed', ', files removed' if drop else '')
+        if self.do(label, change) and able and bool(new) != bool(current):
+            self.msg = '; '.join(filter(None, ['check binary: it is now looked up on %s' % (
+                'that machine (best its full path there)' if new else 'this machine'), self.msg]))
+
+    def remove_transport(self, name, users):
+        if users:   # removing it from them too would quietly move them to this machine
+            self.msg = 'in use: first change the transport of %s' % ', '.join(users)
+            return False
+        k, _ = self.choose('Remove transport %s? (delete its table from the file)' % name, [], buttons=('Remove', 'Back'),
+                           save_here=False)
+        return k == 'remove' and self.do('removed transport %s' % name, self.ed.remove_table, ('transports', name))
+
+    def rename_transport(self, name, users):
+        new = self.ask('new name for %s (letters, digits, - and _)' % name, name)
+        if not new or not new.strip() or new.strip() == name:
+            return None
+        new = new.strip()
+        def rename_all():   # the table and every reference together, or nothing
+            staged = Editor(self.ed.text())
+            staged.rename_table(('transports', name), new)
+            for user in users:
+                staged.set(user, 'transport', new)
+            self.ed.lines = staged.lines
+        return new if self.do('renamed transport %s to %s' % (name, new), rename_all) else None
 
 
 def run(path, default_text, check):

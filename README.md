@@ -127,7 +127,7 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
 
 ### Peers on another machine (transports)
 
-A codex or claude peer can work on another machine, on the files there: for example a development server where the code builds and its tests run. A `[transports.<name>]` table says how to reach it (ssh), and a profile with `transport = "<name>"` runs there:
+A codex or claude peer can work on another machine, on the files there: for example a development server where the code builds and its tests run. A `[transports.<name>]` table says how to reach it (ssh), and a profile with `transport = "<name>"` runs there (set both by hand or in `alt-agent config edit`):
 
 ```toml
 [transports.devbox]
@@ -198,7 +198,7 @@ codex_profile = "<name>"     # codex --profile <name>
 
 ### `alt-agent config edit`
 
-An inline terminal config editor rendered directly below your prompt for managing profiles, models, reasoning effort, `selectable`, and global settings. It previews highlighted changes and validates the config before saving, while preserving existing comments and formatting.
+An inline terminal config editor rendered directly below your prompt for managing profiles, models, reasoning effort, transports (other machines to run on), `selectable`, and global settings. It previews highlighted changes and validates the config before saving, while preserving existing comments and formatting.
 
 ![alt-agent config edit](docs/config-edit.svg)
 
