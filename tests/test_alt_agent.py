@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s tests -v
 """
 import importlib.machinery
 import importlib.util
+import contextlib
 import errno
 import json
 import os
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -26,6 +28,7 @@ FAKE = ROOT / 'tests' / 'fake-executor'
 FAKE_CMD = shlex.quote(str(FAKE))   # command profiles run through bash: quote the path (it may contain spaces)
 FAKE_AGY = ROOT / 'tests' / 'fake-agy'
 FAKE_CODEX = ROOT / 'tests' / 'fake-codex'
+FAKE_SSH = ROOT / 'tests' / 'fake-ssh'
 
 
 def load_module():
@@ -74,6 +77,20 @@ command  = "%(fake)s --mode {mode} --session {session}"
 resume   = "%(fake)s --mode {mode} --resume {session}"
 modes    = { plan = "plan", edit = "edit", auto = "auto", danger = "danger" }
 ''' % {'fake': FAKE_CMD} + over.get('extra', '')
+
+
+def group_members_alive(pgid):
+    """The processes of a process group that are not zombies (Linux: /proc; elsewhere: ps)."""
+    if os.path.exists('/proc/self/stat'):
+        out = []
+        for stat in Path('/proc').glob('[0-9]*/stat'):
+            with contextlib.suppress(OSError):
+                fields = stat.read_text().rsplit(')', 1)[1].split()
+                if int(fields[2]) == pgid and fields[0] != 'Z':
+                    out.append(int(stat.parent.name))
+        return out
+    r = subprocess.run(['ps', '-Ao', 'pid=,pgid=,stat='], capture_output=True, text=True)
+    return [int(f[0]) for f in (ln.split() for ln in r.stdout.splitlines()) if int(f[1]) == pgid and not f[2].startswith('Z')]
 
 
 def proc_running(pid):
@@ -1546,6 +1563,548 @@ class AltAgentTest(unittest.TestCase):
         self.assertIn('login credentials %s (cannot check' % (home / 'auth.json'), r.stdout)
         self.assertEqual(ask.returncode, 2, ask.stdout + ask.stderr)
         self.assertIn("runs codex with the codex profile 'work', but cannot read", ask.stderr)
+
+    def remote_profile(self, profile='codex_profile = "work"\n', transport=''):
+        """A selectable codex profile rx on the transport dev (host devbox, reached through fake-ssh, which runs the
+        "remote" side on this machine); returns the env its rounds need: the remote codex home and HOME (where the
+        round scripts keep their state)."""
+        remote, home, rhome = self.tmp / 'remote', self.tmp / 'codexhome', self.tmp / 'rhome'
+        for d in (remote / 'repo', home, rhome):
+            d.mkdir(parents=True, exist_ok=True)
+        (home / 'work.config.toml').write_text('')
+        self.write_config(config(extra='\n[transports.dev]\ntype = "ssh"\nhost = "devbox"\nssh = "%s"\nworkdir_root = "%s"\n%s'
+                                       '\n[profiles.rx]\nexecutor = "codex"\ntransport = "dev"\ncommand = "%s"\n%s'
+                                 % (FAKE_SSH, remote, transport, FAKE_CODEX, profile))
+                          .replace('selectable = ["fake", "fake-review"]', 'selectable = ["fake", "rx"]'))
+        return {'CODEX_HOME': str(home), 'HOME': str(rhome)}
+
+    def remote_state(self, tid):
+        return self.tmp / 'rhome' / '.alt-agent-remote' / tid
+
+    def wait_for_codex(self):
+        """The running round's fake codex: a pid file left by an earlier round of the test names a process that has exited."""
+        pidfile = self.state / 'codex-pid'
+        end = time.time() + 20
+        while time.time() < end:
+            with contextlib.suppress(OSError, ValueError):
+                pid = int(pidfile.read_text())
+                if proc_running(pid):
+                    return pid
+            time.sleep(0.1)
+        self.fail('the fake codex did not start')
+
+    def test_remote_round_trip(self):
+        env = self.remote_profile()
+        repo = self.tmp / 'remote' / 'repo'
+        r = self.run_tool('status', env=env)
+        self.assertIn('  rx  modes: plan, edit, auto, danger; resume; runs on devbox (needs --workdir there, under %s; ask only)'
+                      % (self.tmp / 'remote'), r.stdout)
+        r = self.run_tool('ask', 'x', '--profile', 'rx', env=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("profile 'rx' runs on devbox (transport dev): a new conversation needs --workdir", r.stderr)
+        r = self.run_tool('ask', 'one', '--profile', 'rx', '--workdir', 'repo', '--label', 'rr', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('codex ok profile=work resumed=no cwd=%s' % repo, r.stdout)
+        t1 = self.task_id(r.stdout)
+        m = self.meta(t1)
+        self.assertEqual((m['workdir'], m['remote']), ('dev:%s' % repo, {'host': 'devbox', 'workdir': str(repo)}))
+        self.assertEqual(m['exec']['transport']['host'], 'devbox')
+        self.assertFalse(self.remote_state(t1).exists())        # the round script cleaned up after itself
+        self.assertRegex((self.home / 'tasks' / t1 / 'log.txt').read_text(), r'alt-agent-remote [0-9a-f]+: finished: exit code 0')
+        r = self.run_tool('ask', 'two', '--resume', 'rr', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('codex ok profile=work resumed=yes cwd=%s' % repo, r.stdout)
+        first, second = self.codex_rounds()
+        self.assertEqual(first[:3], ['--profile', 'work', 'exec'])
+        self.assertNotIn('-o', first + second)                  # the reply comes from the event stream
+        self.assertEqual(second[:4], ['--profile', 'work', 'exec', 'resume'])
+        for args, why in ((('ask', 'x', '--resume', 'rr', '--workdir', 'repo'), 'keeps the conversation\'s working directory'),
+                          (('ask', 'x', '--profile', 'rx', '--workdir', '/etc'), 'is outside the transport dev workdir_root'),
+                          (('ask', 'x', '--profile', 'rx', '--workdir', 'repo/../..'), 'is outside the transport dev workdir_root'),
+                          (('ask', 'x', '--profile', 'rx', '--workdir', 'nope'), 'does not exist there'),
+                          (('review', '--goal', 'g', '--profile', 'rx', '--workdir', 'repo'), 'use alt-agent ask with --workdir')):
+            r = self.run_tool(*args, env=env)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn(why, r.stderr)
+
+    def test_remote_cancel_stops_the_helper(self):
+        env = self.remote_profile()
+        r = self.run_tool('ask', 'FAKE_SLEEP=60', '--profile', 'rx', '--workdir', 'repo', '--wait', '0', env=env)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        tid, pid = self.task_id(r.stdout), self.wait_for_codex()
+        self.assertTrue(self.remote_state(tid).exists())
+        r = self.run_tool('cancel', tid, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('its processes have been terminated', r.stdout)
+        self.assertFalse(proc_running(pid))
+        self.assertFalse(self.remote_state(tid).exists())
+        self.assertNotIn('reap_pending', self.meta(tid))
+
+    def test_remote_helper_stops_when_this_side_goes(self):
+        # the local side killed outright (no cancel): the remote round script sees its stdin close and stops the helper
+        env = self.remote_profile()
+        r = self.run_tool('ask', 'FAKE_SLEEP=60', '--profile', 'rx', '--workdir', 'repo', '--wait', '0', env=env)
+        tid, pid = self.task_id(r.stdout), self.wait_for_codex()
+        end = time.time() + 10
+        while time.time() < end and not self.meta(tid).get('child_pid'):
+            time.sleep(0.1)
+        os.killpg(self.meta(tid)['child_pid'], signal.SIGKILL)   # the relay and ssh
+        end = time.time() + 10
+        while time.time() < end and proc_running(pid):
+            time.sleep(0.1)
+        self.assertFalse(proc_running(pid))
+        r = self.run_tool('wait', tid, env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn('reap_pending', self.meta(tid))         # stopping there was confirmed
+        self.assertFalse(self.remote_state(tid).exists())
+
+    def test_remote_stop_not_confirmed(self):
+        # cancel cannot reach the host: the round stays pending (no resume) until a later cancel confirms
+        env = self.remote_profile()
+        r = self.run_tool('ask', 'FAKE_SLEEP=60', '--profile', 'rx', '--workdir', 'repo', '--wait', '0', '--label', 'rr', env=env)
+        tid, pid = self.task_id(r.stdout), self.wait_for_codex()
+        r = self.run_tool('cancel', tid, env={**env, 'FAKE_SSH_DOWN': '1'})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('not confirmed that the helper on devbox stopped (cannot reach devbox over ssh', r.stdout)
+        m = self.meta(tid)
+        self.assertTrue(m.get('reap_pending'))
+        self.assertIn('run alt-agent cancel %s again' % tid, m['reap_error'])
+        r = self.run_tool('ask', 'more', '--resume', 'rr', env=env)          # no resume until it is confirmed
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        r = self.run_tool('cancel', tid, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn('reap_pending', self.meta(tid))
+        self.assertFalse(proc_running(pid))
+        self.assertFalse(self.remote_state(tid).exists())
+
+    def test_remote_helper_ignoring_term_is_killed(self):
+        # the local side gone: the round script stops the group with TERM, then KILL for what ignores TERM
+        env = self.remote_profile()
+        r = self.run_tool('ask', 'FAKE_STUBBORN FAKE_SLEEP=60', '--profile', 'rx', '--workdir', 'repo', '--wait', '0', env=env)
+        tid, pid = self.task_id(r.stdout), self.wait_for_codex()
+        end = time.time() + 10
+        while time.time() < end and not ((self.state / 'codex-stubborn').exists() and self.meta(tid).get('child_pid')):
+            time.sleep(0.1)
+        stubborn = int((self.state / 'codex-stubborn').read_text())
+        os.killpg(self.meta(tid)['child_pid'], signal.SIGKILL)
+        end = time.time() + 15
+        while time.time() < end and (proc_running(pid) or proc_running(stubborn)):
+            time.sleep(0.2)
+        self.assertFalse(proc_running(pid))
+        self.assertFalse(proc_running(stubborn))
+
+    def test_remote_worker_stopped_directly(self):
+        # the worker ended by SIGTERM (not by cancel): the round stays pending until stopping there is confirmed
+        env = self.remote_profile()
+        r = self.run_tool('ask', 'FAKE_SLEEP=60', '--profile', 'rx', '--workdir', 'repo', '--wait', '0', env=env)
+        tid, pid = self.task_id(r.stdout), self.wait_for_codex()
+        end = time.time() + 10
+        while time.time() < end and not self.meta(tid).get('child_pid'):
+            time.sleep(0.1)
+        os.kill(self.meta(tid)['pid'], signal.SIGTERM)
+        end = time.time() + 15
+        while time.time() < end and self.meta(tid).get('status') == 'running':
+            time.sleep(0.1)
+        m = self.meta(tid)
+        self.assertEqual(m['status'], 'failed')
+        self.assertTrue(m.get('reap_pending'))
+        self.assertIn('not yet confirmed that the helper on devbox stopped', m['reap_error'])
+        self.run_tool('status', tid, env=env)                    # recovery confirms it
+        self.assertNotIn('reap_pending', self.meta(tid))
+        self.assertFalse(proc_running(pid))
+
+    def test_remote_connection_gone_silent(self):
+        # no EOF ever arrives (e.g. this machine slept): no heartbeat within the limit stops the helper there
+        env = {**self.remote_profile(), 'FAKE_SSH_FREEZE': '1', 'ALT_AGENT_HEARTBEAT_EVERY': '0.5', 'ALT_AGENT_HEARTBEAT_LIMIT': '3'}
+        r = self.run_tool('ask', 'FAKE_SLEEP=60', '--profile', 'rx', '--workdir', 'repo', '--wait', '0', env=env)
+        tid, pid = self.task_id(r.stdout), self.wait_for_codex()
+        end = time.time() + 20
+        while time.time() < end and proc_running(pid):
+            time.sleep(0.2)
+        self.assertFalse(proc_running(pid))
+        r = self.run_tool('wait', tid, '--wait', '30', env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('the ssh connection to devbox ended during the round', r.stdout)
+        self.assertNotIn('reap_pending', self.meta(tid))
+
+    def test_remote_stop_identifies_the_group(self):
+        # a stale record naming a group that is not the round's (a reused id): left alone, not confirmed
+        env = self.remote_profile()
+        mod = load_module()
+        sleeper = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        try:
+            tid = '20260101-ask-abcdef'
+            d = self.remote_state(tid)
+            (d / 'claim').mkdir(parents=True)                       # its round script had claimed it
+            (d / 'group').write_text('%d not-its-start-time\n' % sleeper.pid)
+            meta = {'id': tid, 'exec': {'transport': {'name': 'dev', 'type': 'ssh', 'host': 'devbox', 'ssh': str(FAKE_SSH),
+                                                      'ssh_options': []}}}
+            with mock.patch.dict(os.environ, {**env, 'PATH': self.env['PATH']}):
+                ok, why = mod.remote_stop(meta)
+                self.assertFalse(ok)
+                self.assertIn('cannot be identified as this round', why)
+                self.assertTrue(proc_running(sleeper.pid))
+                self.assertTrue(d.exists())
+                if Path('/proc/self/stat').exists():             # its recorded start time: then it is the round's
+                    stat = Path('/proc/%d/stat' % sleeper.pid).read_text()
+                    start = stat.rsplit(')', 1)[1].split()[19]
+                    (d / 'group').write_text('%d %s\n' % (sleeper.pid, start))
+                    self.assertEqual(mod.remote_stop(meta), (True, None))
+                    sleeper.wait(timeout=10)
+                    self.assertFalse(d.exists())
+        finally:
+            sleeper.kill()
+            sleeper.wait()
+
+    def shells(self):
+        """The shells a host may have as sh that are installed here, as argv prefixes."""
+        out = []
+        for shell in ('dash', 'bash', 'busybox'):
+            path = shutil.which(shell)
+            if path:
+                out.append((shell, [path, 'sh'] if shell == 'busybox' else [path]))
+        return out
+
+    def round_script(self, sh, args, env, data, close_stdin):
+        """Start RUN_SCRIPT under sh as sshd would (a session of its own), send data on its stdin (closing it after,
+        or keeping it open as the relay does); returns (process, a function giving (rc, stdout, stderr) within a
+        bounded time, which kills the group if it has not ended)."""
+        mod = load_module()
+        p = subprocess.Popen([*sh, '-c', mod.RUN_SCRIPT, 'x', *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, start_new_session=True, env=env)
+        got = {}
+        readers = [threading.Thread(target=lambda k=k, f=f: got.__setitem__(k, f.read()), daemon=True)
+                   for k, f in (('out', p.stdout), ('err', p.stderr))]
+        for t in readers:
+            t.start()
+        p.stdin.write(data)
+        p.stdin.flush()
+        if close_stdin:
+            p.stdin.close()
+
+        def result(timeout=40):
+            try:
+                p.wait(timeout=timeout)
+            finally:
+                if p.returncode is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
+                for t in readers:
+                    t.join(timeout=5)
+                for f in (p.stdin, p.stdout, p.stderr):
+                    with contextlib.suppress(OSError):
+                        f.close()
+            return p.returncode, got.get('out', b''), got.get('err', b'')
+        return p, result
+
+    def test_remote_round_script_in_each_shell(self):
+        # RUN_SCRIPT under each shell: a whole prompt runs the helper and cleans up (with both watchers running); a
+        # short one starts nothing; with its stdin silent past the heartbeat limit, it stops the group, TERM first,
+        # then KILL for what ignores TERM
+        rhome = self.tmp / 'rhome'
+        rhome.mkdir()
+        env = {**self.env, 'HOME': str(rhome)}
+        count = 0
+        for shell, sh in self.shells():
+            for case in ('whole', 'short', 'silent'):
+                with self.subTest(shell=shell, case=case):
+                    count += 1
+                    tid = '20260101-ask-%06x' % count
+                    helper = ['cat'] if case != 'silent' else ['sh', '-c', 'trap "" TERM; sleep 60']
+                    p, result = self.round_script(sh, [tid, 'n0nce', '5', {'whole': '60', 'short': '0', 'silent': '2'}[case],
+                                                       str(self.tmp), '', *helper], env,
+                                                  b'hello' if case != 'short' else b'he', close_stdin=case == 'short')
+                    rc, out, err = result()
+                    if case == 'whole':
+                        self.assertEqual((rc, out), (0, b'hello'), err)
+                        self.assertIn(b'alt-agent-remote n0nce: finished: exit code 0', err)
+                        self.assertNotIn(b'Interrupted', err)
+                        self.assertFalse((rhome / '.alt-agent-remote' / tid).exists())
+                    elif case == 'short':
+                        self.assertEqual(rc, 125, err)
+                        self.assertIn(b'the prompt arrived incomplete', err)
+                        self.assertFalse((rhome / '.alt-agent-remote' / tid).exists())
+                    else:
+                        self.assertEqual(rc, -signal.SIGKILL, err)   # its own group: KILL ends it too
+                    end = time.time() + 10                   # nothing is left in the group (zombies awaiting their
+                    while time.time() < end and group_members_alive(p.pid):   # reaper aside)
+                        time.sleep(0.1)
+                    self.assertEqual(group_members_alive(p.pid), [])
+
+    def test_remote_stop_races_the_round_script(self):
+        # STOP_SCRIPT against a live round script under each shell: it stops the round (also when two stops run at once,
+        # and when the round script cleans up while a stop is between its checks); a stop that comes before the round
+        # script registered keeps it from starting the helper
+        mod = load_module()
+        rhome = self.tmp / 'rhome'
+        rhome.mkdir()
+        env = {**self.env, 'HOME': str(rhome)}
+        count = 0
+        for shell, sh in self.shells():
+            def stop(tid):
+                return subprocess.Popen([*sh, '-c', mod.STOP_SCRIPT, 'x', tid], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, env=env, start_new_session=True)
+            for case in ('one', 'two'):
+                with self.subTest(shell=shell, case=case):
+                    count += 1
+                    tid = '20260103-ask-%06x' % count
+                    p, result = self.round_script(sh, [tid, 'n0nce', '5', '0', str(self.tmp), '', 'sleep', '60'], env,
+                                                  b'hello', close_stdin=False)
+                    end = time.time() + 10
+                    while time.time() < end and not (rhome / '.alt-agent-remote' / tid / 'claim').exists():
+                        time.sleep(0.05)
+                    time.sleep(0.3)
+                    stops = [stop(tid) for _ in range(1 if case == 'one' else 2)]
+                    for st in stops:
+                        out, err = st.communicate(timeout=60)
+                        self.assertEqual((st.returncode, out.strip()), (0, 'alt-agent-remote: stopped'), err)
+                    rc, _, err = result()
+                    self.assertNotEqual(rc, 0, err)
+                    self.assertEqual(group_members_alive(p.pid), [])
+                    self.assertFalse((rhome / '.alt-agent-remote' / tid).exists() and
+                                     not (rhome / '.alt-agent-remote' / tid / 'claim' / 'stopped').exists())
+            with self.subTest(shell=shell, case='stop first'):
+                count += 1
+                tid = '20260103-ask-%06x' % count
+                st = stop(tid)
+                out, _ = st.communicate(timeout=60)
+                self.assertEqual(out.strip(), 'alt-agent-remote: stopped')
+                p, result = self.round_script(sh, [tid, 'n0nce', '5', '0', str(self.tmp), '', 'touch', str(self.tmp / 'ran')],
+                                              env, b'hello', close_stdin=False)
+                rc, _, err = result()
+                self.assertEqual(rc, 125, err)
+                self.assertIn(b'stopped before it started', err)
+                self.assertFalse((self.tmp / 'ran').exists())
+
+    def test_remote_stop_script_in_each_shell(self):
+        # STOP_SCRIPT under each shell, with /proc and, as on macOS, with ps: it stops a group it identifies as the
+        # round's, and leaves alone one it cannot
+        mod = load_module()
+        rhome = self.tmp / 'rhome'
+        rhome.mkdir()
+        env = {**self.env, 'HOME': str(rhome)}
+        count = 0
+        for shell, sh in self.shells():
+            for listing in ('proc', 'ps') if Path('/proc/self').exists() else ('ps',):
+                if listing == 'ps' and shell == 'busybox':   # BusyBox's ps lacks -A and -p, and has /proc anyway
+                    continue
+                prefix = mod.REMOTE_COMMON + ('onproc() { return 1; }\n' if listing == 'ps' else '')
+
+                def run(script, *args):
+                    return subprocess.run([*sh, '-c', prefix + script, 'x', *args], capture_output=True, text=True,
+                                          env=env, timeout=60)
+                boot = run('bootid').stdout.strip()
+                cases = ('leader', 'stranger', 'unreadable') + (('rebooted', 'environment') if listing == 'proc' else ())
+                for case in cases:
+                    with self.subTest(shell=shell, listing=listing, case=case):
+                        count += 1
+                        tid = '20260102-ask-%06x' % count
+                        if case == 'environment':          # the leader gone, a member left with the round's id
+                            lead = subprocess.Popen(['sh', '-c', 'ALT_AGENT_TASK=%s sleep 60 & echo $!' % tid],
+                                                    stdout=subprocess.PIPE, start_new_session=True, text=True)
+                            member, pg = int(lead.stdout.readline()), lead.pid
+                            lead.wait()
+                            lead.stdout.close()
+                        else:
+                            proc = subprocess.Popen(['sleep', '60'], start_new_session=True)
+                            member = pg = proc.pid
+                        start = run('started "$1"', str(pg)).stdout.strip()
+                        d = rhome / '.alt-agent-remote' / tid
+                        (d / 'claim').mkdir(parents=True)          # its round script had claimed it
+                        (d / 'group').write_text({'leader': '%d %s %s\n' % (pg, start, boot),
+                                                  'stranger': '%d not-its-start %s\n' % (pg, boot),
+                                                  'rebooted': '%d %s another-boot\n' % (pg, start),
+                                                  'unreadable': '01 x %s\n' % boot,
+                                                  'environment': '%d gone %s\n' % (pg, boot)}[case])
+                        try:
+                            r = run(mod.STOP_SCRIPT.removeprefix(mod.REMOTE_COMMON), tid)
+                            if case in ('leader', 'environment'):
+                                self.assertEqual((r.returncode, r.stdout.strip()), (0, 'alt-agent-remote: stopped'), r.stderr)
+                                end = time.time() + 10
+                                while time.time() < end and proc_running(member):
+                                    time.sleep(0.1)
+                                self.assertFalse(proc_running(member))
+                                self.assertFalse(d.exists())
+                            elif case == 'rebooted':                 # the round went with the reboot; this group is not it
+                                self.assertEqual(r.returncode, 0, r.stdout)
+                                self.assertTrue(proc_running(member))
+                                self.assertFalse(d.exists())
+                            else:
+                                self.assertEqual(r.returncode, 3, r.stdout)
+                                self.assertIn('cannot be identified' if case == 'stranger' else 'unreadable', r.stdout)
+                                self.assertTrue(proc_running(member))
+                                self.assertTrue(d.exists())
+                        finally:
+                            with contextlib.suppress(OSError):
+                                os.killpg(pg, signal.SIGKILL)
+                            with contextlib.suppress(OSError):
+                                os.kill(member, signal.SIGKILL)
+                            if case != 'environment':
+                                proc.wait()
+
+    def test_remote_marks_and_retries(self):
+        env = self.remote_profile()
+        # the helper's own output that looks like the round script's does not count: an ordinary failure
+        r = self.run_tool('ask', 'FAKE_SPOOF', '--profile', 'rx', '--workdir', 'repo', '--label', 'sp', env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        tid = self.task_id(r.stdout)
+        self.assertNotIn('not_started', self.meta(tid))
+        self.assertIn('alt-agent had tried to launch the helper', r.stdout)
+        # status retries an unconfirmed stop at most once a minute; cancel always does
+        r = self.run_tool('ask', 'FAKE_SLEEP=60', '--profile', 'rx', '--workdir', 'repo', '--wait', '0', env=env)
+        tid, pid = self.task_id(r.stdout), self.wait_for_codex()
+        self.run_tool('cancel', tid, env={**env, 'FAKE_SSH_DOWN': '1'})
+        log = self.tmp / 'ssh-log'
+        self.run_tool('status', tid, env={**env, 'FAKE_SSH_LOG': str(log)})
+        self.assertFalse(log.exists())                          # within the minute: no new attempt
+        self.assertTrue(self.meta(tid).get('reap_pending'))
+        r = self.run_tool('cancel', tid, env={**env, 'FAKE_SSH_LOG': str(log)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(log.exists())
+        self.assertNotIn('reap_pending', self.meta(tid))
+
+    def test_remote_doctor_non_posix_login_shell(self):
+        env = {**self.remote_profile(), 'FAKE_SSH_LOGIN_SHELL': shutil.which('false')}
+        r = self.run_tool('doctor', '--profile', 'rx', env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('ran no checks (exit code 1; is the login shell there a POSIX shell?)', r.stdout)
+
+    def test_remote_workdir_paths(self):
+        mod = load_module()
+        prof = {'name': 'rx', 'transport': {'name': 'dev', 'host': 'devbox', 'workdir_root': None}}
+        self.assertEqual(mod.remote_workdir(prof, '~'), '~')
+        self.assertEqual(mod.remote_workdir(prof, '~/a/../b'), '~/b')
+        self.assertEqual(mod.remote_workdir(prof, '/srv//code/./x'), '/srv/code/x')
+        self.assertEqual(mod.remote_workdir(prof, '~///a'), '~/a')
+        for bad in ('~/..', '~/../etc', 'rel', ''):
+            with self.subTest(bad=bad), self.assertRaises(mod.Refuse):
+                mod.remote_workdir(prof, bad)
+        prof['transport']['workdir_root'] = '~/code'
+        self.assertEqual(mod.remote_workdir(prof, 'svc'), '~/code/svc')
+        with self.assertRaises(mod.Refuse):
+            mod.remote_workdir(prof, '~/other')
+        env = self.remote_profile()
+        (self.tmp / 'rhome' / 'proj').mkdir()
+        r = self.run_tool('ask', 'x', '--profile', 'rx', '--workdir', '~/proj', env=env)   # no workdir_root here
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('outside the transport dev workdir_root', r.stderr)
+        self.write_config((self.home / 'config.toml').read_text().replace('workdir_root = "%s"\n' % (self.tmp / 'remote'), ''))
+        r = self.run_tool('ask', 'x', '--profile', 'rx', '--workdir', '~/proj', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('cwd=%s' % (self.tmp / 'rhome' / 'proj'), r.stdout)
+
+    def test_remote_checks_before_and_at_start(self):
+        env = self.remote_profile()
+        r = self.run_tool('ask', 'x', '--profile', 'rx', '--workdir', 'repo', env={**env, 'FAKE_SSH_DOWN': '1'})
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('cannot reach devbox over ssh (transport dev): ssh: connect to host devbox port 22: Connection refused', r.stderr)
+        self.assertEqual(self.task_dirs(), [])
+        (self.tmp / 'codexhome' / 'work.config.toml').unlink()
+        r = self.run_tool('ask', 'x', '--profile', 'rx', '--workdir', 'repo', env=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('work.config.toml is missing or unreadable there', r.stderr)
+        # the round script checks again just before it starts codex
+        (self.tmp / 'codexhome' / 'work.config.toml').write_text('')
+        self.run_tool('ask', 'one', '--profile', 'rx', '--workdir', 'repo', '--label', 'rr', env=env)
+        r = self.run_tool('ask', 'two', '--resume', 'rr', env={**env, 'ALT_AGENT_FAULT': 'after-publish'})
+        self.assertEqual(r.returncode, 99)
+        [tid] = [d.name for d in self.task_dirs() if self.meta(d.name)['round'] == 2]
+        (self.tmp / 'codexhome' / 'work.config.toml').unlink()
+        self.run_tool('_run', str(self.home / 'tasks' / tid), env=env)
+        m = self.meta(tid)
+        self.assertEqual(m['status'], 'failed')
+        self.assertIn('on devbox: the codex profile file', m['error'])
+        self.assertIn('the helper was not started', m['error'])
+        self.assertTrue(m.get('not_started'))
+        self.assertNotIn('reap_pending', m)
+        self.assertIn('note: the helper was not started for this round, so it did not receive it', self.run_tool('wait', tid, env=env).stdout)
+        (self.tmp / 'codexhome' / 'work.config.toml').write_text('')
+        r = self.run_tool('ask', 'three', '--resume', 'rr', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('round 2 failed before alt-agent tried to launch you', (self.home / 'tasks' / self.task_id(r.stdout) / 'input.md').read_text())
+        self.assertEqual(len(self.codex_rounds()), 2)              # rounds 1 and 3: round 2 never started codex
+        self.assertFalse(self.remote_state(tid).exists())
+
+    def test_remote_profile_changes(self):
+        env = self.remote_profile()
+        self.run_tool('ask', 'one', '--profile', 'rx', '--workdir', 'repo', '--label', 'rr', env=env)
+        self.write_config((self.home / 'config.toml').read_text().replace('host = "devbox"', 'host = "otherbox"'))
+        r = self.run_tool('ask', 'two', '--resume', 'rr', env=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("the transport of profile 'rx' changed", r.stderr)
+        # renaming the transport (same host) is no change
+        text = (self.home / 'config.toml').read_text().replace('host = "otherbox"', 'host = "devbox"')
+        self.write_config(text.replace('[transports.dev]', '[transports.box]').replace('transport = "dev"', 'transport = "box"'))
+        r = self.run_tool('ask', 'two', '--resume', 'rr', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_remote_config_validated(self):
+        base = config(extra='\n[transports.dev]\ntype = "ssh"\nhost = "devbox"\n\n[profiles.rx]\nexecutor = "codex"\ntransport = "dev"\n')
+        for old, new, why in (('type = "ssh"', 'type = "mosh"', 'transports.dev.type must be "ssh"'),
+                              ('host = "devbox"', 'host = "-oProxyCommand=x"', 'transports.dev.host must be a host name'),
+                              ('host = "devbox"', 'host = "devbox"\nport = 22', "transports.dev has unknown field 'port'"),
+                              ('host = "devbox"', 'host = "devbox"\nworkdir_root = "code"', 'workdir_root must be an absolute path'),
+                              ('transport = "dev"', 'transport = "nope"', "refers to a nonexistent transport 'nope'"),
+                              ('transport = "dev"', 'transport = "dev"\nfiles = "none"', 'profiles.rx.files does not apply with a transport'),
+                              ('executor = "codex"\ntransport', 'executor = "agy"\ntransport', 'transport is supported for codex and claude'),
+                              ('host = "devbox"', 'host = "devbox"\nssh_options = ["-tt"]', 'must not ask for a terminal'),
+                              ('host = "devbox"', 'host = "devbox"\nssh_options = ["-o", "RequestTTY=force"]', 'must not ask for a terminal'),
+                              ('host = "devbox"', 'host = "devbox"\nworkdir_root = "~/../x"', 'workdir_root must be an absolute path'),
+                              ('host = "devbox"', 'host = "devbox"\nssh_options = ["-4t"]', 'must not ask for a terminal'),
+                              ('host = "devbox"', 'host = "devbox"\nssh_options = ["-o", "RequestTTY yes"]', 'must not ask for a terminal'),
+                              ('[transports.dev]', '[transports.""]', 'transport names must not be empty')):
+            self.write_config(base.replace(old, new))
+            r = self.run_tool('status')
+            self.assertEqual(r.returncode, 2, new)
+            self.assertIn(why, r.stderr)
+        for options in ('["-o", "RequestTTY = no"]', '["-i", "/tmp/test-key", "-l", "test-user", "-oPort=22"]'):   # no terminal asked
+            self.write_config(base.replace('host = "devbox"', 'host = "devbox"\nssh_options = %s' % options))
+            self.assertEqual(self.run_tool('status').returncode, 0, options)
+        self.write_config(base.replace('[profiles.hidden]\n', '[profiles.hidden]\ntransport = "dev"\n'))
+        self.assertIn('profiles.hidden.transport is not used by command profiles', self.run_tool('status').stderr)
+
+    def test_remote_doctor(self):
+        env = self.remote_profile()
+        r = self.run_tool('doctor', '--profile', 'rx', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout.split('profile rx')[1]
+        for want in ('✓ ssh to devbox (transport dev)', '✓ executable %s there' % FAKE_CODEX, '✓ version codex-cli 9.9.9',
+                     '✓ codex --profile work exec options complete', '✓ codex --profile work exec resume options complete',
+                     '✓ codex profile work', "✓ the session's own process group", '✓ directory %s' % (self.tmp / 'remote')):
+            self.assertIn(want, out)
+        self.assertNotIn('✗', out)
+        r = self.run_tool('doctor', '--profile', 'rx', env={**env, 'FAKE_SSH_DOWN': '1'})
+        self.assertIn('✗ cannot reach devbox over ssh (transport dev)', r.stdout)
+
+    def test_remote_claude_round_trip(self):
+        env = self.remote_profile()
+        fake = self.fake_claude()
+        text = (self.home / 'config.toml').read_text()
+        self.write_config(text.replace('executor = "codex"\ntransport = "dev"\ncommand = "%s"\ncodex_profile = "work"\n' % FAKE_CODEX,
+                                       'executor = "claude"\ntransport = "dev"\ncommand = "%s"\n' % fake))
+        r = self.run_tool('ask', 'one', '--profile', 'rx', '--workdir', 'repo', '--label', 'rc', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        sid = self.meta(self.task_id(r.stdout))['session_id']
+        self.assertIn('claude ok %s' % sid, r.stdout)
+        r = self.run_tool('ask', 'two', '--resume', 'rc', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('claude ok %s' % sid, r.stdout)
+        self.assertIn('-r %s' % sid, (self.state / 'claude-args').read_text())
+
+    def test_local_workdir_option(self):
+        other = self.tmp / 'other'
+        other.mkdir()
+        r = self.run_tool('ask', 'x', '--workdir', str(other))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('cwd=%s' % other, r.stdout)
+        self.assertEqual(self.meta(self.task_id(r.stdout))['workdir'], str(other))
+        r = self.run_tool('ask', 'x', '--workdir', str(self.tmp / 'nope'))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('is not a directory', r.stderr)
+        r = self.run_tool('ask', 'x', '--workdir', '')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('--workdir is empty', r.stderr)
 
     def test_agy_resume_refused_before_its_probe(self):
         # a resume that will be refused (changed profile, or a mode the profile does not allow) does not first run

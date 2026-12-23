@@ -559,12 +559,16 @@ class LookTest(unittest.TestCase):
 
     def test_every_commented_example_is_a_valid_profile(self):
         names = re.findall(r'^# \[profiles\.([\w-]+)\]', BUILTIN, re.M)
-        self.assertEqual(names, ['astra', 'sol', 'opus', 'hydrogen', 'deepseek', 'remote-opus', 'my-cli'])
+        self.assertEqual(names, ['astra', 'sol', 'opus', 'hydrogen', 'deepseek', 'remote-opus', 'sol-devbox', 'my-cli'])
         self.assertEqual(set(C.AGENTS.values()) - set(names), set())   # add profile starts from these examples
+        # the transport the remote example runs on, uncommented with it
+        transport = re.compile(r'^# (\[transports\.devbox\]\n)# (type .*\n)# (host .*\n)# (workdir_root .*\n)', re.M)
+        self.assertRegex(BUILTIN, transport)
         for name in names:
             with self.subTest(name=name):
-                ed = C.Editor(BUILTIN)
-                blk = C.example_block(BUILTIN, name)
+                text = transport.sub(r'\1\2\3\4', BUILTIN) if name == 'sol-devbox' else BUILTIN
+                ed = C.Editor(text)
+                blk = C.example_block(text, name)
                 ed.add_profile(name, blk[2], (blk[0], blk[1]))
                 ed.set(None, 'selectable', [name])
                 self.assertIsNone(AA.config_problem(ed.text()))
@@ -622,6 +626,16 @@ class LookTest(unittest.TestCase):
         before = ui.ed.text()
         ui.edit_field('codex', ui.ed.data()['profiles']['codex'], 'allowed_modes')
         self.assertEqual((ui.ed.text(), ui.msg), (before, 'keep at least one mode'))
+
+    def test_remote_profile_runs_nothing_here(self):
+        # a profile with a transport: its command is on another machine, so the editor asks it nothing here
+        ui = make_ui(DEFAULT)
+        self.assertEqual(ui.catalog('codex', None, {'transport': 'dev'})[:2], ([], None))
+        self.assertIn('runs on another machine', ui.catalog('codex', None, {'transport': 'dev'})[2])
+        ui.ask = lambda *a, **k: 'dev'
+        ui.edit_field('codex', ui.ed.data()['profiles']['codex'], 'transport')
+        self.assertEqual(ui.ed.data()['profiles']['codex']['transport'], 'dev')
+        self.assertIn('can no longer be resumed', ui.msg)
 
     def test_native_change_notes_old_conversations(self):
         # alt-agent refuses to resume a conversation after its profile's binary, model or args changed

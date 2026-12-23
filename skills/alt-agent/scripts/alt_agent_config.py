@@ -1044,7 +1044,7 @@ class UI:
                 if native:
                     cmd = os.path.expanduser(cmd) if isinstance(cmd, str) and cmd else None
                 out[name] = {'command': cmd, 'resume': p.get('resume'), 'model': p.get('model'),
-                             'codex_profile': p.get('codex_profile'), 'args': p.get('args', [])}
+                             'codex_profile': p.get('codex_profile'), 'transport': p.get('transport'), 'args': p.get('args', [])}
                 if not native:
                     out[name]['modes'] = p.get('modes')
         return out
@@ -1133,6 +1133,8 @@ class UI:
 
     def catalog(self, kind, binary, p=None):
         """(models, efforts or None (per model), error, source)."""
+        if (p or {}).get('transport'):   # its executor is on another machine: nothing here to ask
+            return [], None, 'it runs on another machine (transport %s): type the model by hand' % p['transport'], 'none'
         args = tuple(agy_dir_args(str_args(p or {}) or [])) if kind == 'agy' else ()   # agy: where it is signed in
         key = ('catalog', kind, binary, args)
         if key not in self.cache:
@@ -1245,27 +1247,33 @@ class UI:
             if not isinstance(p, dict):
                 return
             kind = kind_of(p)
-            binary = binary_of(p, kind)
+            remote = p.get('transport')
+            binary = None if remote else binary_of(p, kind)   # a remote command is not run here
             items = []
             if kind != 'other':
                 items += [('model', model_of(p, kind) or '(%s\'s own default)' % kind, 'model'),
                           ('effort', effort_of(p, kind) or '(default)', 'effort')]
             if kind == 'codex':
                 items.append(('codex profile', str(p.get('codex_profile') or '(none: codex\'s base config)'), 'codex_profile'))
+            if kind in ('codex', 'claude'):
+                items.append(('transport', str(p.get('transport') or '(none: runs on this machine)'), 'transport'))
             items.append(('note', str(p.get('note', '')), 'note'))
-            items.append(('files', 'none (cannot see local files)' if p.get('files') == 'none' else 'local', 'files'))
+            if not remote or 'files' in p:   # with a transport, the helper works on that machine's files (shown to clear it)
+                items.append(('files', 'none (cannot see local files)' if p.get('files') == 'none' else 'local', 'files'))
             if p.get('executor') in NATIVE:
                 modes = p.get('modes')
                 items += [('modes', ', '.join(map(str, modes)) if isinstance(modes, list) and modes else
                            'all (%s)' % ', '.join(MODES) if modes is None else toml_value(modes), 'allowed_modes'),
                           ('args', toml_value(p.get('args', [])), 'args'),
-                          ('binary', p.get('command') or '(%s on PATH)' % kind, 'binary')]
+                          ('binary', p.get('command') or '(%s on PATH%s)' % (kind, ' there' if remote else ''), 'binary')]
             else:
                 items += [('command', str(p.get('command', '')), 'command'),
                           ('resume', str(p.get('resume') or '(none: cannot resume)'), 'resume'),
                           ('modes', toml_value(p.get('modes', {})), 'modes')]
             items += [('', '', None), ('rename', '', 'rename'), ('remove profile', '', 'remove')]
-            if binary:
+            if remote:
+                where = 'runs on another machine (transport %s; alt-agent doctor checks it)' % remote
+            elif binary:
                 ok, ver = self.version(binary)
                 where = '%s %s' % (ver, 'ok' if ok else '(not usable here)')
             else:
@@ -1304,6 +1312,13 @@ class UI:
                          'its base config (e.g. another provider); empty: none', str(p.get('codex_profile') or ''))
             if v is not None and (v.strip() or None) != p.get('codex_profile'):   # also clears an invalid ""
                 self.set(name, 'codex_profile', v.strip() or None)
+        elif field == 'transport':
+            transports = self.ed.data().get('transports')
+            names = list(transports) if isinstance(transports, dict) else []
+            v = self.ask('transport: run on another machine, a [transports.<name>] of this file (%s); empty: this machine; '
+                         'define transports by hand' % (', '.join(names) or 'none defined yet'), str(p.get('transport') or ''))
+            if v is not None and (v.strip() or None) != p.get('transport'):
+                self.set(name, 'transport', v.strip() or None)
         elif field == 'allowed_modes':
             current = p.get('modes') if isinstance(p.get('modes'), list) else list(MODES)
             r = self.checklist('modes: the modes the AI may choose for %s with --mode' % name, list(MODES),

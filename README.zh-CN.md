@@ -125,6 +125,36 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
   再执行 `sudo apparmor_parser -r /etc/apparmor.d/agy`。`alt-agent doctor` 会报告沙箱是否可用。
 - **沿用你的 agy 配置**：与 Claude 协作 Agent 一样，agy 会加载你保存的设置、权限授权、MCP 服务器和插件，其中的授权同样作用于每一轮（例如放行某条命令后，`plan` 下它可在沙箱外运行）。需要干净的配置时，为 profile 指定单独的 `--gemini_dir` 并单独登录一次。
 
+### 在另一台机器上运行的协作 Agent（transport）
+
+codex 或 claude 协作 Agent 可以在另一台机器上处理那里的文件，例如能直接编译、跑测试的开发机。`[transports.<name>]` 说明如何连接（ssh），设置了 `transport = "<name>"` 的 profile 就在那台机器上运行：
+
+```toml
+[transports.devbox]
+type         = "ssh"
+host         = "devbox"              # ssh config 中的 Host（或 user@host）；启用了 BatchMode，需配置好密钥
+workdir_root = "/srv/code"           # 可选：--workdir 必须位于其下，相对路径以它为根
+
+[profiles.sol-devbox]
+executor  = "codex"
+transport = "devbox"
+command   = "~/.local/bin/codex"     # 那台机器上的执行器（非登录 shell 的 PATH 可能找不到它）
+model     = "gpt-6.2-sol"
+modes     = ["plan", "edit", "auto"]
+```
+
+```sh
+alt-agent ask --profile sol-devbox --workdir my-service --mode auto "Fix the failing test in pkg/billing and run the tests"
+alt-agent ask --resume last --mode auto "Also cover the retry path"   # 恢复对话沿用原来的机器和目录
+```
+
+- 新对话用 `--workdir` 指定那台机器上的工作目录（绝对路径、`~` 下的路径，或相对 `workdir_root` 的路径）；恢复对话沿用原目录。仅支持 `ask`（那边的 Agent 可以自己跑 `git diff`），`review` 会被拒绝。
+- 每轮开始前，`alt-agent` 会通过 ssh 检查目录、执行器以及（设置了 `codex_profile` 时）配置档文件是否存在，不满足则拒绝；该轮的远端脚本在启动 codex 前还会再检查一次配置档文件。
+- **停止可以确认。** prompt 通过 ssh 的 stdin 发送，之后每 15 秒发送一次心跳，该轮运行期间 stdin 一直保持打开。一旦关闭（取消，或本地进程被杀、崩溃），或连续 2 分钟没有心跳（例如本机休眠，或连接断开却未关闭），远端脚本会终止协作 Agent 在那台机器上的整个进程组（先 TERM 后 KILL）。随后 `alt-agent` 再通过 ssh 确认该进程组已经结束，且只会向能确认属于本轮的进程组发信号（组长进程的启动时间与记录一致，或在 Linux 上组内有进程带有本轮的任务 ID）。若无法确认（主机不可达，或那边的进程无法识别），该轮保持待回收状态：`cancel` 会说明原因，恢复对话会被拒绝，可再次执行 `alt-agent cancel <id>` 重试。
+- 主机、ssh 命令及其参数属于对话的一部分：修改后，进行中的对话即告结束（仅重命名 transport 不受影响）。`alt-agent doctor` 会通过 ssh 检查该主机（执行器、参数、codex 配置档文件、进程组以及下列工具）。
+- 主机需要 POSIX 登录 shell（sh、bash、zsh、ksh），以及 `awk`、`cat`、`date`、`find`、`grep`、`head`（支持 `-c`）、`mkdir`、`mv`、`rm`、`tr`、`wc`（没有 `/proc` 的主机还需要 `ps`），并要求 ssh 服务端为命令新建会话（OpenSSH 即是如此）。ssh 以无终端方式运行（`-T`），`ssh_options` 不能请求终端。每轮的状态保存在主机的 `~/.alt-agent-remote` 中。
+- 限制：远端用户看不到的进程（例如协作 Agent 通过 `sudo` 以其他用户身份启动的进程）不在跟踪范围内。按环境变量识别本轮进程、识别主机重启，仅在 Linux 主机上可用；在其他系统上，若本轮脚本已不在而其进程仍在，会报告为无法确认，需要手动检查。
+
 ### 在沙箱中执行命令的主 Agent
 
 alt-agent 将任务记录与锁文件存放在 `~/.alt-agent`（或 `$ALT_AGENT_HOME`），并通过检查进程状态监管后台进程。若主 Agent 在沙箱中执行 shell 命令（如 Codex、Trae），需同时满足两项条件：允许写入数据目录（或将 `ALT_AGENT_HOME` 指向可写目录，并将 `config.toml` 放在其中），以及允许查询进程；若沙箱禁止进程查询，则需批准 alt-agent 在沙箱外运行，否则将拒绝执行（退出码 2）并说明原因。alt-agent 启动的子进程通常会继承该沙箱，因此协作 Agent 仍需具备访问模型 API 所需的网络权限。
@@ -182,7 +212,7 @@ codex_profile = "<name>"     # codex --profile <name>
 python3 -m unittest discover -s tests -v
 ```
 
-测试通过 `command` profile 运行 `tests/fake-executor`（并分别通过 agy、codex profile 运行 `tests/fake-agy`、`tests/fake-codex`），不会调用真实模型；`PATH` 最前方的守卫 `codex` 与 `agy` 会拦截任何意外的真实调用。
+测试通过 `command` profile 运行 `tests/fake-executor`（并分别通过 agy、codex profile 运行 `tests/fake-agy`、`tests/fake-codex`，用 `tests/fake-ssh` 代替连接另一台机器的 ssh），不会调用真实模型；`PATH` 最前方的守卫 `codex` 与 `agy` 会拦截任何意外的真实调用。
 
 ## 许可证
 

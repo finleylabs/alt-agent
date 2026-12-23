@@ -15,9 +15,9 @@ context_warn = "100KB"       # for profiles with files = "none": a note when one
 # codex_profile = "<name>" (codex profiles only, beside model) runs codex with --profile <name>: $CODEX_HOME/<name>
 # .config.toml layered over codex's base config, e.g. another provider. alt-agent refuses a round while that file is
 # missing or unreadable, since codex would silently run with its base config instead.
-# Changing a profile's command, model, codex_profile or args (reasoning effort included) ends its open conversations:
-# alt-agent no longer resumes them, so a changed profile, which could reach another machine, account or provider,
-# never gets them.
+# Changing a profile's command, model, codex_profile, args (reasoning effort included) or transport host ends its
+# open conversations: alt-agent no longer resumes them, so a changed profile, which could reach another machine,
+# account or provider, never gets them.
 # files = "none" marks a helper that cannot see the caller's files (one on another machine without a shared mount,
 # or one run without tools): alt-agent tells the helper so, refuses review for it (review only says where the work
 # is), and notes large --context attachments. The default is files = "local".
@@ -87,6 +87,26 @@ context_warn = "100KB"       # for profiles with files = "none": a note when one
 # modes    = { plan = "" }
 # files    = "none"
 # note     = "Remote, no tools: cannot see local files or run commands; send what it needs in the question or with --context. Open-ended planning and writing. E.g. developing alternatives, comparing architecture trade-offs, turning rough notes into a reasoned brief. Speed: medium. Capability: high. Rule-following: highest. A different family from astra and sol."
+
+# A codex (or claude) helper on another machine, working on the files there: [transports.<name>] says how to reach
+# it (ssh to a host from your ssh config; BatchMode fails at once instead of asking for a password), and a profile
+# with transport = "<name>" runs there. A new conversation names its working directory there with --workdir (an
+# absolute path, one under ~, or one relative to workdir_root, which also limits it); only ask, no review. command is
+# the executor on that host (a non-login shell may not have it on PATH, so give its full path); codex_profile and
+# its file are looked up there. Cancelling, this side going away, or 2 minutes without a heartbeat (e.g. this machine
+# sleeps) stops the helper's whole process group there, and alt-agent confirms it over ssh; until it can, the round
+# stays pending and cannot be resumed. The host needs a POSIX login shell; see the README for the tools it needs.
+# [transports.devbox]
+# type         = "ssh"
+# host         = "devbox"              # a Host from your ssh config (or user@host)
+# workdir_root = "/srv/code"           # optional: --workdir must lie under it; a relative --workdir is resolved against it
+# [profiles.sol-devbox]
+# executor  = "codex"
+# transport = "devbox"
+# command   = "~/.local/bin/codex"
+# model     = "gpt-6.2-sol"
+# modes     = ["plan", "edit", "auto"]
+# note      = "Codex with GPT-6.2-Sol on devbox, where the code builds and its tests run: give --workdir there. Executing a clear spec. Speed: fastest. Capability: medium. Rule-following: low."
 
 # Any other CLI (your own script, ...): adapt this template.
 # [profiles.my-cli]
