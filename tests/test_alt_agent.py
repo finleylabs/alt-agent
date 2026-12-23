@@ -1576,7 +1576,9 @@ class AltAgentTest(unittest.TestCase):
                                        '\n[profiles.rx]\nexecutor = "codex"\ntransport = "dev"\ncommand = "%s"\n%s'
                                  % (FAKE_SSH, remote, transport, FAKE_CODEX, profile))
                           .replace('selectable = ["fake", "fake-review"]', 'selectable = ["fake", "rx"]'))
-        return {'CODEX_HOME': str(home), 'HOME': str(rhome)}
+        env = {'CODEX_HOME': str(home), 'HOME': str(rhome)}
+        self.env.update(env)   # for every call of the test, tearDown's cancel included: never the real home directory
+        return env
 
     def remote_state(self, tid):
         return self.tmp / 'rhome' / '.alt-agent-remote' / tid
@@ -2047,7 +2049,10 @@ class AltAgentTest(unittest.TestCase):
                               ('host = "devbox"', 'host = "devbox"\nworkdir_root = "code"', 'workdir_root must be an absolute path'),
                               ('transport = "dev"', 'transport = "nope"', "refers to a nonexistent transport 'nope'"),
                               ('transport = "dev"', 'transport = "dev"\nfiles = "none"', 'profiles.rx.files does not apply with a transport'),
-                              ('executor = "codex"\ntransport', 'executor = "agy"\ntransport', 'transport is supported for codex and claude'),
+                              ('executor = "codex"\ntransport', 'executor = "agy"\nmodes = ["plan", "edit"]\ntransport',
+                               'profiles.rx: modes: with a transport, agy profiles support plan and danger only (not edit)'),
+                              ('executor = "codex"\ntransport', 'executor = "agy"\nargs = ["--settings", "{}"]\ntransport',
+                               'profiles.rx: args: --settings cannot be used with a transport'),
                               ('host = "devbox"', 'host = "devbox"\nssh_options = ["-tt"]', 'must not ask for a terminal'),
                               ('host = "devbox"', 'host = "devbox"\nssh_options = ["-o", "RequestTTY=force"]', 'must not ask for a terminal'),
                               ('host = "devbox"', 'host = "devbox"\nworkdir_root = "~/../x"', 'workdir_root must be an absolute path'),
@@ -2091,6 +2096,98 @@ class AltAgentTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('claude ok %s' % sid, r.stdout)
         self.assertIn('-r %s' % sid, (self.state / 'claude-args').read_text())
+
+    def remote_agy(self, args='["--effort", "high"]'):
+        env = self.remote_profile()
+        text = (self.home / 'config.toml').read_text()
+        self.write_config(text.replace('executor = "codex"\ntransport = "dev"\ncommand = "%s"\ncodex_profile = "work"\n' % FAKE_CODEX,
+                                       'executor = "agy"\ntransport = "dev"\ncommand = "%s"\nargs = %s\n' % (FAKE_AGY, args)))
+        return env
+
+    def test_remote_agy_round_trip(self):
+        env, repo = self.remote_agy(), self.tmp / 'remote' / 'repo'
+        self.assertIn('  rx  modes: plan, danger; resume; runs on devbox', self.run_tool('status', env=env).stdout)
+        r = self.run_tool('ask', '第一个问题', '--profile', 'rx', '--workdir', 'repo', '--label', 'ra', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        tid = self.task_id(r.stdout)
+        self.assertIn('cwd=%s\n' % repo, r.stdout)
+        self.assertIn('第一个问题', r.stdout)                       # the message arrived whole
+        self.assertIn('your commands run in a sandbox', r.stdout)
+        self.assertEqual(json.loads((self.state / 'agy-probe').read_text())['cwd'], str(repo))   # asked there
+        a = self.agy_round(tid)
+        self.assertEqual((a[a.index('--effort') + 1], a[-2:]), ('high', ['-p', '']))
+        s = json.loads(a[a.index('--settings') + 1])               # with the command: no file to bring there
+        self.assertEqual((s['toolPermission'], s['permissions']), ('proceed-in-sandbox', {'deny': ['write_file(*)', 'edit_file(*)']}))
+        for name in ('input.jsonl', 'agy-settings.json'):
+            self.assertFalse((self.home / 'tasks' / tid / name).exists())
+        self.assertFalse(self.remote_state(tid).exists())
+        r = self.run_tool('ask', 'two', '--resume', 'ra', '--mode', 'danger', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('turn=2 conversation=%s' % self.meta(tid)['session_id'], r.stdout)
+        a = self.agy_round(self.task_id(r.stdout))
+        self.assertIn('--dangerously-skip-permissions', a)
+        self.assertEqual(json.loads(a[a.index('--settings') + 1])['toolPermission'], 'always-proceed')
+        for mode in ('edit', 'auto'):
+            r = self.run_tool('ask', 'x', '--resume', 'ra', '--mode', mode, env=env)
+            self.assertEqual(r.returncode, 2, r.stdout)
+            self.assertIn('does not support --mode %s (supported: plan, danger)' % mode, r.stderr)
+
+    def test_remote_agy_without_sandbox_and_failures(self):
+        env = self.remote_agy()
+        for extra in ({'FAKE_AGY_NO_SANDBOX': '1'}, {'FAKE_AGY_PROBE_FAIL': '1'}):   # unknown counts as none
+            r = self.run_tool('ask', 'x', '--profile', 'rx', '--workdir', 'repo', env={**env, **extra})
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('you cannot run commands on this machine', r.stdout)
+            self.assertEqual(self.agy_round(self.task_id(r.stdout), 'settings')['permissions'],
+                             {'deny': ['command(*)', 'write_file(*)', 'edit_file(*)']})
+        r = self.run_tool('ask', 'AGY_DENIED', '--profile', 'rx', '--workdir', 'repo', env=env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('needed an approval that a headless agy run cannot get', r.stdout)
+        self.assertNotIn('alt-agent-remote', r.stdout)
+
+    def test_remote_agy_doctor(self):
+        env = self.remote_agy('["--gemini_dir", "/srv/g"]')
+        r = self.run_tool('doctor', '--profile', 'rx', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for want in ('✓ executable %s there' % FAKE_AGY, '✓ version 9.1.0', '✓ agy options complete', '✓ signed in',
+                     '✓ terminal sandbox available: plan rounds run commands in it\n'):
+            self.assertIn(want, r.stdout)
+        probe = json.loads((self.state / 'agy-probe').read_text())
+        self.assertEqual((probe['args'][:2], probe['cwd']), (['--gemini_dir', '/srv/g'], str(self.tmp / 'rhome')))
+        r = self.run_tool('doctor', '--profile', 'rx', env={**env, 'FAKE_AGY_NO_SANDBOX': '1'})
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn('terminal sandbox unavailable there (no sandbox in this test): plan rounds run no commands', r.stdout)
+        r = self.run_tool('doctor', '--profile', 'rx', env={**env, 'FAKE_AGY_SIGNED_OUT': '1'})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('✗ not signed in: Error: Please sign in', r.stdout)
+        r = self.run_tool('doctor', '--profile', 'rx', '--live', env=env)   # fake-agy does not recall: both rounds ran
+        self.assertRegex(r.stdout, r'✗ rx \(mode plan\): first round \S+; resume \S+, but its reply does not name the code word')
+        text = (self.home / 'config.toml').read_text()                     # only what is wrong is reported
+        self.write_config(text.replace('workdir_root = "%s"' % (self.tmp / 'remote'), 'workdir_root = "/nonexistent"'))
+        r = self.run_tool('doctor', '--profile', 'rx', env=env)
+        self.assertEqual(re.findall(r'✗ (.*)', r.stdout), ['directory /nonexistent does not exist there'], r.stdout)
+        self.assertIn('✓ signed in', r.stdout)
+
+    def test_terminated_before_the_helper_is_released(self):
+        # SIGTERM while the round's files are written, when the worker has no child to pass it on to yet
+        env = self.remote_agy()
+        self.run_tool('ask', 'one', '--profile', 'rx', '--workdir', 'repo', '--label', 'rt', env=env)
+        r = self.run_tool('ask', 'two', '--resume', 'rt', env={**env, 'ALT_AGENT_FAULT': 'after-publish'})
+        self.assertEqual(r.returncode, 99)
+        [tid] = [d.name for d in self.task_dirs() if self.meta(d.name)['round'] == 2]
+        driver = ('import importlib.machinery, importlib.util, os, signal, sys\n'
+                  'loader = importlib.machinery.SourceFileLoader("alt_agent_mod", sys.argv[1])\n'
+                  'A = importlib.util.module_from_spec(importlib.util.spec_from_loader("alt_agent_mod", loader))\n'
+                  'loader.exec_module(A)\n'
+                  'prepare = A.AgyAdapter.prepare\n'
+                  'A.AgyAdapter.prepare = lambda *a: (os.kill(os.getpid(), signal.SIGTERM), prepare(*a))[1]\n'
+                  'A.cmd_run(sys.argv[2:])\n')
+        subprocess.run([sys.executable, '-c', driver, str(TOOL), str(self.home / 'tasks' / tid)], env=self.env, check=True, timeout=60)
+        m = self.meta(tid)
+        self.assertEqual((m['status'], m['error']), ('failed', 'the worker received a termination signal; the helper was not started'))
+        self.assertNotIn('child_pid', m)
+        self.assertNotIn('reap_pending', m)
+        self.assertEqual(len(list(self.state.glob('agy-args-*'))), 1)      # only round 1 reached agy
 
     def test_local_workdir_option(self):
         other = self.tmp / 'other'
@@ -3098,6 +3195,8 @@ class AgyAdapterTest(unittest.TestCase):
                              'usage_own': {'input': 200, 'cached': 160, 'output': 10}})      # each step once
         r = self.parse([self.INIT, self.result(status='ERROR', response='', error='boom', finished_reason='error')], rc=1)
         self.assertEqual((r['error'], r['session_id']), ('boom', 'C'))
+        r = self.parse([self.INIT], rc=2, log='why it failed\nalt-agent-remote 0123456789abcdef: finished: exit code 2\n')
+        self.assertEqual(r['error'], 'agy output has no result event (exit code 2): why it failed')   # not the round script's line
         r = self.parse([self.INIT, self.result(response='part', finished_reason='print_timeout')], rc=3, log='[agy] print timeout\n')
         self.assertEqual(r['error'], 'agy ended with status SUCCESS (exit code 3): [agy] print timeout (agy finished_reason: '
                                      'print_timeout)')   # the reason once

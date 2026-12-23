@@ -627,6 +627,26 @@ class LookTest(unittest.TestCase):
         ui.edit_field('codex', ui.ed.data()['profiles']['codex'], 'allowed_modes')
         self.assertEqual((ui.ed.text(), ui.msg), (before, 'keep at least one mode'))
 
+    def test_command_row_of_native_profiles(self):
+        # named as in the config file; for a remote profile it is a path on that machine
+        text = DEFAULT + '\n[transports.dev]\ntype = "ssh"\nhost = "devhost"\n'
+        for executor in C.NATIVE:
+            for remote in (False, True) if executor in C.REMOTE else (False,):
+                ui = make_ui(text + '\n[profiles.p]\nexecutor = "%s"\n%s' % (executor, 'transport = "dev"\n' if remote else ''))
+                ui.version = lambda b: (True, 'v1')
+                asked, shown = [], []
+                def choose(title, rows, *a, **k):
+                    shown.append({r[0]: r[1] for r in rows})
+                    return ('enter', [r[0] for r in rows].index('command')) if len(shown) == 1 else ('back', 0)
+                ui.choose = choose
+                ui.ask = lambda title, *a, **k: (asked.append(title), '~/bin/x')[1]
+                ui.profile('p')
+                self.assertEqual(shown[0]['command'], '(%s on PATH%s)' % (executor, ' there' if remote else ''))
+                self.assertEqual(shown[1]['command'], '~/bin/x')
+                self.assertEqual('on that machine' in asked[0], remote)
+                self.assertEqual(ui.ed.data()['profiles']['p']['command'], '~/bin/x')
+                self.assertIsNone(ui.problem)
+
     def test_remote_profile_runs_nothing_here(self):
         # a profile with a transport: its command is on another machine, so the editor asks it nothing here
         ui = make_ui(DEFAULT)
@@ -792,14 +812,14 @@ class TransportTest(unittest.TestCase):
             self.assertEqual((self.codex(ui).get('files'), self.codex(ui)['transport'], ui.problem), (None, 'dev', None))
         ui = make_ui(text + DEV)                                             # or in the files row, where Enter removes it
         rows = []
-        steps = [('enter', 5), ('back', 0)]
+        steps = [('enter', 6), ('back', 0)]
         ui.choose = lambda title, r, *a, **k: (rows.append(r), steps.pop(0))[1]
         ui.profile('codex')
-        self.assertIn('Enter removes it', rows[0][5][1])
+        self.assertIn('Enter removes it', rows[0][6][1])
         self.assertIsNone(ui.problem)
 
     def test_transport_where_it_is_refused_can_be_cleared(self):
-        for executor in ('executor = "agy"', 'executor = "command"\ncommand = "x"\nmodes = { plan = "" }'):
+        for executor in ('executor = "command"\ncommand = "x"\nmodes = { plan = "" }',):
             ui = make_ui(DEFAULT + DEV + '\n[profiles.other]\n%s\ntransport = "dev"\n' % executor)
             self.assertIsNotNone(ui.problem)
             rows = []
@@ -811,6 +831,58 @@ class TransportTest(unittest.TestCase):
             ui.pick_transport('other', ui.ed.data()['profiles']['other'])
             self.assertEqual(rows[1], ['(this machine)'])
             self.assertIsNone(ui.problem)
+
+    def test_agy_modes_on_a_transport(self):
+        # agy takes plan and danger only on another machine: modes that name others are cut down, never widened
+        for modes, want in (('', None), ('modes = ["plan", "edit", "danger"]\n', ['plan', 'danger']),
+                            ('modes = ["edit"]\n', ['plan']), ('modes = ["danger"]\n', ['danger'])):
+            ui = make_ui(DEFAULT + DEV + '\n[profiles.g]\nexecutor = "agy"\n' + modes)
+            profile = lambda: ui.ed.data()['profiles']['g']
+            self.answers(ui, choose=[('enter', 1)])
+            ui.pick_transport('g', profile())
+            self.assertEqual((profile()['transport'], profile().get('modes'), ui.problem), ('dev', want, None))
+            self.assertEqual('modes limited' in ui.done, want is not None and str(want).replace("'", '"') not in modes)
+        offered = []
+        ui.checklist = lambda title, options, chosen: (offered.append((options, chosen)), ['plan', 'danger'])[1]
+        ui.edit_field('g', profile(), 'allowed_modes')
+        self.assertEqual((offered, profile()['modes']), ([(['plan', 'danger'], ['danger'])], ['plan', 'danger']))
+        self.answers(ui, choose=[('enter', 0)])   # back on this machine it has the modes it was given, not all four
+        ui.pick_transport('g', profile())
+        self.assertEqual((profile().get('transport'), profile()['modes']), (None, ['plan', 'danger']))
+        ui = make_ui(DEFAULT + DEV + '\n[profiles.g]\nexecutor = "agy"\ntransport = "dev"\n')
+        ui.checklist = lambda title, options, chosen: chosen
+        ui.edit_field('g', profile(), 'allowed_modes')
+        self.assertNotIn('modes', profile())      # no list before, none now
+
+    def test_remote_effort_is_typed(self):
+        for executor, args in (('codex', ['-c', 'model_reasoning_effort="high"']), ('claude', ['--effort', 'high']),
+                               ('agy', ['--effort', 'high'])):
+            ui = make_ui(DEFAULT + DEV + '\n[profiles.r]\nexecutor = "%s"\ntransport = "dev"\n' % executor)
+            profile = lambda: ui.ed.data()['profiles']['r']
+            for typed, want in ((' high ', args), (None, args), ('', [])):
+                self.answers(ui, typed)
+                ui.pick_effort('r', profile(), executor, None)
+                self.assertEqual(profile().get('args', []), want, (executor, typed))
+            self.assertIsNone(ui.problem)
+
+    def test_effort_of_a_command_profile_with_a_transport(self):
+        # refused there anyway: its effort is part of the command, so args (which it has no row for) is never written
+        ui = make_ui(DEFAULT + DEV + '\n[profiles.p]\nexecutor = "command"\ncommand = "pi -p --model a/b"\ntransport = "dev"\n')
+        self.answers(ui)   # any question or list would fail
+        ui.pick_effort('p', ui.ed.data()['profiles']['p'], 'pi', 'pi')
+        self.assertNotIn('args', ui.ed.data()['profiles']['p'])
+        self.assertIn('could not list effort levels', ui.msg)
+
+    def test_remote_model_change_keeps_the_effort(self):
+        # which levels a model takes there is unknown: only a model that names its own effort clears it
+        for executor, args in (('codex', ['-c', 'model_reasoning_effort="high"']), ('agy', ['--effort', 'high'])):
+            for typed, kept in (('m-1', True), ('m-2', True), (None, True), ('m-2-low', executor == 'codex')):
+                ui = make_ui(DEFAULT + DEV + '\n[profiles.r]\nexecutor = "%s"\ntransport = "dev"\nmodel = "m-1"\nargs = %s\n'
+                             % (executor, json.dumps(args)))
+                self.answers(ui, *([typed] if typed else []), choose=[('enter', 1 if typed else 0)])
+                ui.pick_model('r', ui.ed.data()['profiles']['r'], executor, None)
+                p = ui.ed.data()['profiles']['r']
+                self.assertEqual((p.get('model'), p['args'], ui.problem), (typed, args if kept else [], None), (executor, typed))
 
     def test_values_of_the_wrong_type_are_shown(self):
         ui = make_ui(DEFAULT.replace('[profiles.codex]\n', '[profiles.codex]\ntransport = "dev"\ncommand = 123\nmodel = 5\n')
@@ -830,7 +902,7 @@ class TransportTest(unittest.TestCase):
         text = DEFAULT.replace('[profiles.codex]\n', '[profiles.codex]\ntransport = 123\ncodex_profile = 45\ncommand = 67\n')
         ui = make_ui(text + DEV.replace('dev]', '123]'))
         self.assertIsNotNone(ui.problem)
-        self.answers(ui, '45', '67', choose=[('enter', 2), ('enter', 3), ('enter', 1), ('enter', 7), ('back', 0)])
+        self.answers(ui, '45', '67', choose=[('enter', 2), ('enter', 3), ('enter', 1), ('enter', 4), ('back', 0)])
         ui.profile('codex')
         self.assertEqual([self.codex(ui)[k] for k in ('codex_profile', 'transport', 'command')], ['45', '123', '67'])
         self.assertIsNone(ui.problem)

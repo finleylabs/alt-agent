@@ -127,7 +127,7 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
 
 ### Peers on another machine (transports)
 
-A codex or claude peer can work on another machine, on the files there: for example a development server where the code builds and its tests run. A `[transports.<name>]` table says how to reach it (ssh), and a profile with `transport = "<name>"` runs there (set both by hand or in `alt-agent config edit`):
+A codex, claude or agy peer can work on another machine, on the files there: for example a development server where the code builds and its tests run. A `[transports.<name>]` table says how to reach it (ssh), and a profile with `transport = "<name>"` runs there (set both by hand or in `alt-agent config edit`):
 
 ```toml
 [transports.devbox]
@@ -149,11 +149,12 @@ alt-agent ask --resume last --mode auto "Also cover the retry path"   # a resume
 ```
 
 - A new conversation names its working directory there with `--workdir` (an absolute path, one under `~`, or one relative to `workdir_root`); a resume keeps it. Only `ask` (a peer there can run `git diff` itself); `review` is refused.
+- An agy peer there takes `plan` (read-only, as on this machine) and `danger` (everything, unattended) only; `edit` and `auto` are refused. Its session settings go on agy's command line there, so `--settings` in `args` is refused: put your own (e.g. a proxy) in agy's settings on that host.
 - Before a round, `alt-agent` checks over ssh that the directory, the executor and (with `codex_profile`) its file exist there, and refuses the round otherwise; the round script checks the profile file again just before it starts codex.
 - **Stopping is confirmed.** The prompt goes over ssh's stdin, followed by a heartbeat every 15 seconds, and stdin stays open while the round runs. When it closes (a cancel, or this side killed or crashed) or goes silent for 2 minutes (e.g. this machine sleeps, or the connection drops without closing), the round script stops the peer's whole process group there (TERM, then KILL). `alt-agent` then confirms over ssh that the group is gone, signalling only a group it can identify as the round's (its leader with the start time recorded, or on Linux a member carrying the round's id). If it cannot confirm (the host is unreachable, or processes there cannot be identified), the round stays pending: `cancel` reports why, a resume is refused, and `alt-agent cancel <id>` retries.
 - The host, its ssh command and options are part of the conversation: changing them ends its open conversations (renaming the transport does not). `alt-agent doctor` checks the host over ssh (the executor, its options, the codex profile file, process groups, the tools below).
 - The host needs a POSIX login shell (sh, bash, zsh, ksh), the tools `awk`, `cat`, `date`, `find`, `grep`, `head` (with `-c`), `mkdir`, `mv`, `rm`, `tr` and `wc` (`ps` too on hosts without `/proc`), and an ssh server that starts commands in a session of their own (OpenSSH does). ssh runs without a terminal (`-T`); `ssh_options` may not ask for one. Round state lives in `~/.alt-agent-remote` on the host.
-- Limits: processes the remote user cannot see (e.g. ones a helper started as another user through `sudo`) are not tracked. Identifying a round's processes by their environment, and recognising a reboot, work on Linux hosts; elsewhere a round whose script is gone but whose processes remain is reported as not confirmed, to check by hand.
+- Limits: processes the remote user cannot see (e.g. ones a helper started as another user through `sudo`), or that left the round's process group, are not tracked; agy runs its commands in groups of their own and ends them itself when it is stopped. Identifying a round's processes by their environment, and recognising a reboot, work on Linux hosts; elsewhere a round whose script is gone but whose processes remain is reported as not confirmed, to check by hand.
 
 ### Agents that sandbox shell commands
 
