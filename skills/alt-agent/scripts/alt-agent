@@ -18,11 +18,11 @@ A new conversation names its helper with --profile (one of the selectable profil
 status); a resume keeps the conversation's profile.
 --mode sets the helper's permission mode for this round: plan (read-only, the default), edit, auto or danger.
 Each round sets its own mode; a resume does not inherit it.
---async submits the round and returns its task id at once (unless --wait says otherwise); collect the result with
-wait. On another machine such a round then runs without a connection, and nothing here connects by itself: wait and
-status <id> do, and fetch what there is. It may run for as long as it needs, or for --time-limit (e.g. 30m, 6h; 0: none;
-by default the transport's time_limit, if it has one). Without --async, a round there is stopped when the connection is
-lost. Set per round, like --mode.
+--async submits the round and returns its task id at once; collect the result with wait. Together with --wait, it
+first waits that long for the result, and the round goes on if it takes longer. On another machine such a round then
+runs without a connection, and nothing here connects by itself: wait and status <id> do, and fetch what there is. It
+may run for as long as it needs, or for --time-limit (e.g. 30m, 6h; 0: none; by default the transport's time_limit, if
+it has one). Without --async, a round there is stopped when the connection is lost. Set per round, like --mode.
 The helper runs in the root of the git work tree containing the current directory, or else in the current
 directory, or in --workdir; a resume runs where its conversation started. A profile with a transport runs on another
 machine: a new conversation there names its working directory with --workdir (ask only).

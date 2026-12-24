@@ -91,7 +91,7 @@ alt-agent doctor --live    # also runs a real call (and resume test when support
 alt-agent doctor --live --profile astra   # only that profile (--profile is repeatable, also without --live)
 ```
 
-`ask`, `review`, and `wait` accept `--wait <seconds>`; `ask` and `review` accept `--async` (return the task id at once and collect the result with `wait`; for a peer on another machine, also [run without a connection](#peers-on-another-machine-transports)), `--mode plan|edit|auto|danger` (default `plan`, set per round) and `--context <file>` (repeatable). `ask -f q.md` reads the question from a file.
+`ask`, `review`, and `wait` accept `--wait <seconds>`; `ask` and `review` accept `--async` (return the task id at once and collect the result with `wait`; for a peer on another machine, also [run without a connection](#peers-on-another-machine-transports); with `--async --wait 300`, the call first waits up to 5 minutes for the result, and the round goes on if it takes longer), `--mode plan|edit|auto|danger` (default `plan`, set per round) and `--context <file>` (repeatable). `ask -f q.md` reads the question from a file.
 
 ### Allowing file edits
 

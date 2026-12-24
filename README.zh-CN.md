@@ -91,7 +91,7 @@ alt-agent doctor --live    # 额外对 selectable 中的每个 profile 发起真
 alt-agent doctor --live --profile astra   # 只检查该 profile（--profile 可重复，不带 --live 时同样适用）
 ```
 
-`ask`、`review`、`wait` 支持 `--wait <seconds>`；`ask`、`review` 支持 `--async`（立即返回任务 id，之后用 `wait` 取结果；协作 Agent 在另一台机器上时，[不需要保持连接](#在另一台机器上运行的协作-agenttransport)）、 `--mode plan|edit|auto|danger`（默认 `plan`，按轮指定）与 `--context <file>`（可重复）；`ask -f q.md` 从文件读取问题。
+`ask`、`review`、`wait` 支持 `--wait <seconds>`；`ask`、`review` 支持 `--async`（立即返回任务 id，之后用 `wait` 取结果；协作 Agent 在另一台机器上时，[不需要保持连接](#在另一台机器上运行的协作-agenttransport)；两者可以同时使用，如 `--async --wait 300` 会先等最多 5 分钟，期间完成则直接返回结果，否则返回任务 id，任务继续运行）、 `--mode plan|edit|auto|danger`（默认 `plan`，按轮指定）与 `--context <file>`（可重复）；`ask -f q.md` 从文件读取问题。
 
 ### 修改工作区文件
 
