@@ -1,7 +1,8 @@
 """alt-agent tasks: a read-only task browser in the terminal.
 
-Loaded only by `alt-agent tasks`; the rest of alt-agent never imports it. alt-agent passes in a source with what it
-needs (tasks()), so this file does not import alt-agent. It draws full screen on the terminal's alternate screen
+alt-agent loads this file only where it needs it: for `alt-agent tasks`, for `alt-agent stats` (the same statistics, as
+text or JSON) and to write a round's token use. It passes in what this file needs (for the browser a source with tasks()),
+so this file does not import alt-agent. The browser draws full screen on the terminal's alternate screen
 (restored on exit) and reads keys one at a time (cbreak mode). It only reads: it never writes a task record, never
 reaps and sends no signal. A running task whose worker is gone, or a task with leftover processes, is shown as
 needing attention; status or cancel settles it.
@@ -11,6 +12,7 @@ conversation's rounds (reply, prompt, log and details of each), and statistics p
 """
 import codecs
 import contextlib
+import json
 import math
 import os
 import select
@@ -110,10 +112,8 @@ def wrap_lines(text, w):
 
 
 def num(v):
-    try:
-        return float(v or 0)
-    except (TypeError, ValueError):
-        return 0.0
+    """A number from a record; anything else (a damaged record) counts as 0."""
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and -1e15 < v < 1e15 else 0.0
 
 
 def fmt_dur(sec):
@@ -150,12 +150,58 @@ def fmt_when(t, now):
 
 
 def tokens_text(u):
-    return 'input %s · cached %s (%s) · output %s' % (fmt_tokens(u.get('input')), fmt_tokens(u.get('cached')),
-                                                      cached_pct(u), fmt_tokens(u.get('output')))
+    return 'input %s · cached %s (%s) · output %s' % (fmt_tokens(num(u.get('input'))), fmt_tokens(num(u.get('cached'))),
+                                                      cached_pct(u), fmt_tokens(num(u.get('output'))))
+
+
+def add_use(a, b):
+    return {k: int(max(0, num((a or {}).get(k))) + max(0, num(b.get(k)))) for k in ('input', 'cached', 'output')}
 
 
 def cached_pct(u):
-    return '%.1f%%' % (100.0 * u['cached'] / u['input']) if u and u.get('input') else '–'
+    return '%.1f%%' % (100.0 * num(u.get('cached')) / num(u['input'])) if u and num(u.get('input')) else '–'
+
+
+def sound(m):
+    """A round's record without the fields that are not what they should be: a damaged one must not end the browser or the
+    statistics."""
+    out = {k: v for k, v in m.items() if v is None or (
+        isinstance(v, str) if k in ('id', 'profile', 'tier', 'mode', 'status', 'label', 'workdir', 'question_head', 'session_id',
+                                    'resume_session', 'preset_session', 'record', 'error')
+        else 0 <= num(v) < 1e11 if k in ('submitted_at', 'started_at', 'ended_at')   # what localtime() takes
+        else isinstance(v, dict) if k in ('exec', 'remote', 'usage', 'usage_total', 'models') else True)}
+    ran = out.get('exec') or {}
+    if any(not isinstance(ran.get(k), (str, type(None))) for k in ('executor', 'model')):
+        out.pop('exec')
+    return out
+
+
+def round_tokens(m):
+    """A round's token use, recorded in meta.json when it ended (None: not reported)."""
+    return m.get('usage') or None
+
+
+def round_models(m):
+    """{model: token use} of a round; the model is None where it is unknown. {} if the round reported no token use. A record
+    from before 0.7.0 has no models: the profile's model stands in, but not claude's, which may be an alias (claude may
+    serve another model for it)."""
+    m = sound(m)
+    u, models, ran, out = round_tokens(m), m.get('models') or {}, m.get('exec') or {}, {}
+    if not u:
+        return {}
+    if not models or not all(isinstance(x, dict) for x in models.values()):
+        models = {(ran.get('model') if ran.get('executor') != 'claude' else None) or '': u}
+    for name, x in models.items():
+        name = ' '.join(clean(name).split()) or None
+        out[name] = add_use(out.get(name), x)
+    return out
+
+
+def tokens_line(m):
+    """A round's token use as alt-agent prints it: per model, most input first."""
+    return '; '.join(' · '.join(([name] if name else []) + ['input ' + fmt_tokens(num(u.get('input'))), 'cached ' + cached_pct(u),
+                                                            'output ' + fmt_tokens(num(u.get('output')))])
+                     for name, u in sorted(round_models(m).items(), key=lambda kv: -num(kv[1].get('input'))))
 
 
 def read_file(path, tail=False):
@@ -263,6 +309,7 @@ def conversations(pairs):
     """[Conversation] from (task directory, meta) pairs, most recent activity first."""
     by_key = {}
     for d, m in pairs:
+        m = sound(m)
         if m.get('id'):
             by_key.setdefault(conversation_key(m), Conversation(conversation_key(m))).rounds.append((d, m))
     for c in by_key.values():
@@ -274,24 +321,27 @@ def percentile(sorted_values, p):
     return sorted_values[max(0, math.ceil(p * len(sorted_values)) - 1)]
 
 
-def stats(convs, days, now, usage):
-    """Statistics of the rounds submitted in the last days days (None: all). usage(tdir, meta) gives a round's token use."""
+def stats(convs, days, now):
+    """Statistics of the rounds submitted in the last days days (None: all)."""
     since = now - days * 86400 if days else None
     rounds = [(d, m) for c in convs for d, m in c.rounds if since is None or num(m.get('submitted_at')) >= since]
     profiles, per_day, tiers, modes = {}, {}, {}, {}
     for d, m in rounds:
         p = profiles.setdefault(m.get('profile') or '-', {'rounds': 0, 'done': 0, 'failed': 0, 'cancelled': 0,
-                                                          'durations': [], 'usage': None, 'with_usage': 0})
+                                                          'durations': [], 'usage': None, 'with_usage': 0, 'models': {}})
         p['rounds'] += 1
         st = m.get('status')
         if st in ('done', 'failed', 'cancelled'):
             p[st] += 1
         if st == 'done':
             p['durations'].append(num(m.get('ended_at')) - (num(m.get('started_at')) or num(m.get('submitted_at'))))
-        u = usage(d, m)
+        u = round_tokens(m)
         if u:
             p['with_usage'] += 1
-            p['usage'] = {k: (p['usage'] or {}).get(k, 0) + (u.get(k) or 0) for k in ('input', 'cached', 'output')}
+            p['usage'] = add_use(p['usage'], u)
+            for name, x in round_models(m).items():   # a round that used two models counts for both
+                p['models'][name] = {'rounds': p['models'].get(name, {}).get('rounds', 0) + 1,
+                                     **add_use(p['models'].get(name), x)}
         day = time.strftime('%m-%d', time.localtime(num(m.get('submitted_at'))))
         per_day[day] = per_day.get(day, 0) + 1
         tiers[m.get('tier') or '-'] = tiers.get(m.get('tier') or '-', 0) + 1
@@ -312,6 +362,71 @@ def stats(convs, days, now, usage):
         'tiers': tiers, 'modes': modes,
         'resumed': sum(1 for _, m in rounds if num(m.get('round')) > 1),
     }
+
+
+UNKNOWN = '(unknown)'
+
+
+def model_rows(s):
+    """(profile, model or a label, rounds, token use or None) for each profile's models, most input first, then its rounds
+    without token use."""
+    out = []
+    for name, p in s['profiles']:
+        out += [(name, model or UNKNOWN, x['rounds'], x)
+                for model, x in sorted(p['models'].items(), key=lambda kv: (-kv[1]['input'], kv[0] or ''))]
+        if p['with_usage'] < p['rounds']:
+            out.append((name, '(no token count)', p['rounds'] - p['with_usage'], None))
+    return out
+
+
+def stats_notes(s):
+    """What the numbers leave out."""
+    out = []
+    if s['with_usage'] < s['rounds']:
+        out.append('token use known for %d of %d rounds: command profiles report none, nor do rounds that are still running, '
+                   'were stopped before they reported it, or ended before alt-agent recorded it' % (s['with_usage'], s['rounds']))
+    if any(None in p['models'] for _, p in s['profiles']):
+        out.append('%s: the model is not in the record: one from before 0.7.0, of codex on another machine (set model in that '
+                   'profile to have it shown), or of a claude round whose models could not be told apart' % UNKNOWN)
+    return out
+
+
+def table(rows, left=1):
+    """Lines of aligned columns; the first left ones to the left, the others to the right."""
+    widths = [max(dwidth(r[i]) for r in rows) for i in range(len(rows[0]))]
+    return ['  '.join(pad(c, w, right=i >= left) for i, (c, w) in enumerate(zip(r, widths))).rstrip() for r in rows]
+
+
+def stats_text(pairs, days, now):
+    """alt-agent stats: token use per profile and model of the rounds in (task directory, meta) pairs."""
+    s = stats(conversations(pairs), days, now)
+    head = '%s: %d rounds in %d conversations' % ('last %g days' % days if days else 'all records', s['rounds'], s['conversations'])
+    if not s['rounds']:
+        return head
+    rows, last = [('profile', 'model', 'rounds', 'input', 'cached', 'output')], None
+    for profile, model, n, u in model_rows(s):
+        rows.append((clean(profile) if profile != last else '', model, str(n), fmt_tokens(u['input']) if u else '–',
+                     cached_pct(u), fmt_tokens(u['output']) if u else '–'))
+        last = profile
+    if len(rows) > 2 and s['with_usage']:
+        total = None
+        for _, p in s['profiles']:
+            total = add_use(total, p['usage'] or {})
+        rows.append(('total', '', str(s['rounds']), fmt_tokens(total['input']), cached_pct(total), fmt_tokens(total['output'])))
+    return '\n'.join([head] + table(rows, left=2) + ['note: ' + x for x in stats_notes(s)])
+
+
+def stats_json(pairs, days, now):
+    """alt-agent stats --json: the same, with exact numbers. input includes cached; a model that is unknown is null."""
+    s = stats(conversations(pairs), days, now)
+    return json.dumps({
+        'days': days or None, 'rounds': s['rounds'], 'conversations': s['conversations'], 'rounds_with_usage': s['with_usage'],
+        'profiles': [{
+            'profile': name, 'rounds': p['rounds'], 'done': p['done'], 'failed': p['failed'], 'cancelled': p['cancelled'],
+            'rounds_with_usage': p['with_usage'], 'usage': p['usage'],
+            'models': [{'model': model, **x} for model, x in sorted(p['models'].items(), key=lambda kv: (-kv[1]['input'], kv[0] or ''))],
+        } for name, p in s['profiles']],
+    }, ensure_ascii=False, indent=1)
 
 
 # --------------------------------------------------------------------------- terminal
@@ -461,11 +576,6 @@ class Browser:
 
     def reload(self):
         self.convs = conversations(self.src.tasks(lambda: self.t.stopping))
-
-    @staticmethod
-    def usage(d, m):
-        """A round's token use, recorded in meta.json when it ended (None: not reported)."""
-        return m.get('usage') if isinstance(m.get('usage'), dict) else None
 
     def shown(self):
         convs = [c for c in self.convs if not self.query or c.matches(self.query)]
@@ -650,7 +760,7 @@ class Browser:
         now = time.time()
         start = num(m.get('started_at')) or num(m.get('submitted_at'))
         end = num(m.get('ended_at')) or (now if m.get('status') == 'running' else start)
-        u = self.usage(d, m)
+        u = round_tokens(m)
         files = []
         for name in ('stdout.txt', log_name(d), 'reply.md', 'input.md'):
             with contextlib.suppress(OSError):
@@ -668,6 +778,12 @@ class Browser:
             [('Files', ' · '.join(files) or 'none')],
             [('Tokens', tokens_text(u) if u else '– (not reported)')],
         ]
+        models = round_models(m)
+        if len(models) > 1:
+            rows += [[('Model', '%s: %s' % (name or UNKNOWN, tokens_text(x)))]
+                     for name, x in sorted(models.items(), key=lambda kv: -num(kv[1].get('input')))]
+        elif models:
+            rows.append([('Model', next(iter(models)) or UNKNOWN)])
         if isinstance(m.get('usage_total'), dict):
             if (m.get('exec') or {}).get('executor') == 'codex':   # the one executor whose total continues the session
                 rows.append([('Session', 'total so far: ' + tokens_text(m['usage_total']))])
@@ -764,12 +880,12 @@ class Browser:
         self.scroll = max(0, min(self.scroll, bottom))
         shown = body[self.scroll:self.scroll + height]
         lines += [[('  ' + x, '')] for x in shown] + [[('', '')]] * (height - len(shown))
-        u = self.usage(d, m)
+        u = round_tokens(m)
         start = num(m.get('started_at')) or num(m.get('submitted_at'))
         end = num(m.get('ended_at')) or time.time()
         facts = [m.get('status') or '?', fmt_dur(end - start) if start else '–']
         if u:
-            facts += ['in ' + fmt_tokens(u.get('input')), 'cached ' + cached_pct(u), 'out ' + fmt_tokens(u.get('output'))]
+            facts += ['in ' + fmt_tokens(num(u.get('input'))), 'cached ' + cached_pct(u), 'out ' + fmt_tokens(num(u.get('output')))]
         pos = 'lines %d–%d / %d' % (self.scroll + 1 if body else 0, self.scroll + len(shown), len(body))
         lines += [rule(cols), spread([('  ' + '  ·  '.join(facts), 'dim')], [(pos, 'dim')], cols)]
         keys = '  ↑↓ scroll   g/G top/bottom   p print path   esc back   q quit'
@@ -816,7 +932,7 @@ class Browser:
 
     def stats_lines(self, cols, rows):
         name, days = RANGES[self.range_i]
-        s = stats(self.convs, days, time.time(), self.usage)
+        s = stats(self.convs, days, time.time())
         tabs = []
         for i, (n, _) in enumerate(RANGES):
             tabs += [('[%s]' % n if i == self.range_i else ' %s ' % n, 'focus' if i == self.range_i else 'dim'), ('  ', '')]
@@ -833,6 +949,8 @@ class Browser:
             body.append([('  no rounds in this range', 'dim')])
         else:
             body += self.stats_tables(s, cols) + [[('', '')]]
+            if s['with_usage']:
+                body += self.model_table(s, cols) + [[('', '')]]
             top = max(n for _, n in s['per_day'])
             bar_w = max(4, min(24, cols - 30))
             for i, (day, n) in enumerate(s['per_day']):
@@ -842,10 +960,8 @@ class Browser:
             facts = [' · '.join('%s %d' % kv for kv in sorted(s['tiers'].items())),
                      ' · '.join('%s %d' % kv for kv in sorted(s['modes'].items())), '%d resumed rounds' % s['resumed']]
             body.append([('  ' + '   ·   '.join(facts), 'dim')])
-            if s['with_usage'] < s['rounds']:
-                for line in wrap_lines('token use known for %d of %d rounds: command profiles report none, nor do rounds '
-                                       'that ended before alt-agent recorded it' % (s['with_usage'], s['rounds']), cols - 6):
-                    body.append([('  ' + line, 'dim')])
+            for note in stats_notes(s):
+                body += [[('  ' + line, 'dim')] for line in wrap_lines(note, cols - 6)]
         height = rows - 4
         self.stats_scroll = max(0, min(self.stats_scroll, len(body) - height))
         shown = body[self.stats_scroll:self.stats_scroll + height]
@@ -886,6 +1002,23 @@ class Browser:
             for pname, p in s['profiles']:
                 c = cells(p)
                 out.append([('  ' + pad(pname, pw), ''), (''.join(pad(c[h], 9, right=True) for h in heads), '')])
+        return out
+
+    @staticmethod
+    def model_table(s, cols):
+        """Token use per profile and model; the profile and model columns shrink to fit."""
+        rows = [r for r in model_rows(s) if r[3]]
+        w = 9 if cols >= 60 else 8   # of a number
+        room = cols - 3 - 7 - 3 * w
+        pw = max(8, min(14, room - 8, max(dwidth(r[0]) for r in rows) + 1))
+        mw = max(8, min(room - pw, max(dwidth(r[1]) for r in rows) + 1))
+
+        def line(profile, model, *numbers):
+            return '  ' + pad(profile, pw - 1) + ' ' + pad(model, mw - 1) + ' ' + ''.join(pad(x, 7 if i == 0 else w, right=True)
+                                                                      for i, x in enumerate(numbers))
+        out = [[(line('Profile', 'Model', 'Rounds', 'Input', 'Cached', 'Output'), 'head')]]
+        for profile, model, n, u in rows:
+            out.append([(line(profile, model, str(n), fmt_tokens(u['input']), cached_pct(u), fmt_tokens(u['output'])), '')])
         return out
 
     def stats_key(self, k):

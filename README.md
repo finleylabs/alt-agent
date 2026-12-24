@@ -58,6 +58,7 @@ Example:
 ● Bash(alt-agent ask "Why does the cache test fail only on CI? I suspect the TZ handling in src/clock.py." --profile astra --label cache-bug)
   ⎿ [20261201-ask-a1b2c3] done  48s  profile: astra  mode: plan  label: cache-bug
     <the peer's full reply>
+    tokens: gpt-6.3-astra · input 212k · cached 78.4% · output 2.1k
     rounds: 1/5
 ```
 
@@ -80,10 +81,12 @@ alt-agent review --profile astra --goal "Find correctness bugs"               # 
 alt-agent review --profile opus --goal "Find correctness bugs"   # another peer (alt-agent status lists them)
 
 alt-agent wait <id>        # keep waiting (bounded; repeatable); while running, shows output file paths, sizes, and last-write times
+alt-agent wait <id> <id>   # several tasks: each result is printed once it is there
 alt-agent status           # recent tasks in your scope and available profiles
 alt-agent status --all     # recent tasks across all scopes (--limit <n> for more, 0 for all)
 alt-agent cancel <id>      # cancels the task and reports whether alt-agent had tried to launch the peer (it may have received the round)
-alt-agent tasks           # read-only terminal task browser: conversations, replies, logs, and per-profile stats
+alt-agent stats            # token use per profile and model (last 30 days; --days <n>, --profile <profile>, --json)
+alt-agent tasks           # read-only terminal task browser: conversations, replies, logs, and stats per profile and model
 alt-agent config           # prints the effective config (--default: built-in default)
 alt-agent config edit      # interactive terminal config editor
 alt-agent doctor           # checks config and executors; makes no model call
@@ -206,9 +209,30 @@ An inline terminal config editor rendered directly below your prompt for managin
 
 ![alt-agent config edit](docs/config-edit.svg)
 
+### `alt-agent stats`
+
+Token use per profile and model, across all scopes:
+
+```text
+$ alt-agent stats
+last 30 days: 33 rounds in 19 conversations
+profile  model              rounds  input  cached  output
+astra    gpt-6.3-astra          18  12.4M   91.8%    140k
+neon     gemini-4-neon           9   6.9M   90.1%     95k
+opus     claude-opus-5-6         6   4.2M   88.5%     61k
+         claude-haiku-5-5        2   310k   72.0%    8.4k
+total                           33  23.8M   90.5%    304k
+```
+
+`input` includes the tokens served from the prompt cache (`cached`: their share). `--days <n>` sets the range (`0`: all records), `--profile <profile>` (repeatable) limits it to some profiles, and `--json` prints exact numbers. The same use is shown for each round in the results of `ask`, `review`, `wait`, and `status <id>` (`tokens: ...`), and in `alt-agent tasks`.
+
+- The numbers are computed from the task records (each round's `meta.json`, also with `record = "lean"`) on the machine that submitted the rounds, so they go back as far as `retention` keeps those (30 days by default).
+- The model is the one that ran, not the configured name: Claude reports the use of each model, subagents included, and agy its model; a round that used two models counts in both rows. Codex does not report it, so it is the profile's `model`, or else what Codex recorded for the session on this machine. For a Codex peer on another machine without `model` in its profile, it is shown as `(unknown)`; so are rounds from before 0.7.0, unless they ran Codex or agy with a `model` in the profile.
+- Some rounds have no token count: those of command profiles, and those that were stopped before the peer reported one. On a Claude follow-up round, subagents are only counted if the round before it ended normally and its record has the totals to compare with.
+
 ### `alt-agent tasks`
 
-A read-only, full-screen task browser for the terminal (run it over SSH like any other command; no port is opened). It lists conversations across all scopes, with running and failed ones pinned to the top and a preview of the selected one; opening a conversation shows each round's reply, prompt, log, and details. Press `t` for per-profile statistics: rounds, outcomes, median and p90 duration, and token use with the share served from the prompt cache. Token use is recorded in each task's `meta.json` (so it survives `record = "lean"`) for Codex, Claude, and agy peers (for a Claude follow-up round, only the main agent loop: its subagents are not counted); command profiles report none. The browser only reads: a running task whose background process is gone, or a task whose processes have not been confirmed to exit, is listed under needs attention, and `alt-agent status <id>` or `alt-agent cancel <id>` settles it.
+A read-only, full-screen task browser for the terminal (run it over SSH like any other command; no port is opened). It lists conversations across all scopes, with running and failed ones pinned to the top and a preview of the selected one; opening a conversation shows each round's reply, prompt, log, and details. Press `t` for statistics: per profile, rounds, outcomes, median and p90 duration, and token use with the share served from the prompt cache; and token use per model, as in [`alt-agent stats`](#alt-agent-stats). The browser only reads: a running task whose background process is gone, or a task whose processes have not been confirmed to exit, is listed under needs attention, and `alt-agent status <id>` or `alt-agent cancel <id>` settles it.
 
 ## Development
 

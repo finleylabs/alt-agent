@@ -2,6 +2,7 @@
 
 Run: python3 -m unittest discover -s tests -v
 """
+import io
 import importlib.machinery
 import importlib.util
 import contextlib
@@ -698,6 +699,97 @@ class AltAgentTest(unittest.TestCase):
             self.assertEqual(m['usage_total'], {'input': 2000, 'cached': 1800, 'output': 100})
             self.assertEqual(m['usage'], one)   # this round's own use: its total minus the first round's
 
+    def cx_profile(self, extra='', **over):
+        self.write_config(config(extra='\n[profiles.cx]\nexecutor = "codex"\ncommand = "%s"\n%s' % (FAKE_CODEX, extra), **over)
+                          .replace('selectable = ["fake", "fake-review"]', 'selectable = ["fake", "cx"]'))
+        self.env['CODEX_HOME'] = str(self.tmp / 'codexhome')
+        (self.tmp / 'codexhome').mkdir(exist_ok=True)
+
+    def test_codex_model(self):
+        # codex's events do not name the model: the profile's, or else that of the session's latest turn in codex's records
+        one = {'input': 10, 'cached': 0, 'output': 3}
+        self.cx_profile(record='"lean"')
+        r = self.run_tool('ask', 'q', '--label', 'c', profile='cx', env={'FAKE_CODEX_MODEL': 'gpt-a'})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.meta(self.task_id(r.stdout))['models'], {'gpt-a': one})
+        self.assertTrue(r.stdout.endswith('\ntokens: gpt-a · input 10 · cached 0.0% · output 3\nrounds: 1/3\n'), r.stdout)
+        r = self.run_tool('ask', 'q', '--resume', 'c', env={'FAKE_CODEX_MODEL': 'gpt-b'})   # its default changed meanwhile
+        tid = self.task_id(r.stdout)
+        self.assertEqual(self.meta(tid)['models'], {'gpt-b': one})
+        r = self.run_tool('status', tid)
+        self.assertRegex(r.stdout, r'(?s)r2/3.*\n      tokens: gpt-b · input 10 .*r1/3.*\n      tokens: gpt-a · input 10 ')
+        # no record of the session: unknown, and the rest is there all the same
+        r = self.run_tool('ask', 'q', profile='cx')
+        self.assertNotIn('models', self.meta(self.task_id(r.stdout)))
+        self.assertIn('\ntokens: input 10 · cached 0.0% · output 3\nrounds: ', r.stdout)
+        self.cx_profile('model = "gpt-c"\n')
+        r = self.run_tool('ask', 'q', profile='cx')
+        self.assertEqual(self.meta(self.task_id(r.stdout))['models'], {'gpt-c': one})
+        # a failed round without token use, and a command profile: no such line
+        for q, profile in (('FAKE_SPOOF', 'cx'), ('q', 'fake')):
+            self.assertNotIn('tokens:', self.run_tool('ask', q, profile=profile).stdout)
+
+    def test_remote_codex_model(self):
+        # codex's records are on the other machine then, so only the profile tells; ones here are not taken for them
+        env = {**self.remote_profile(), 'FAKE_CODEX_MODEL': 'gpt-a'}
+        r = self.run_tool('ask', 'q', '--profile', 'rx', '--workdir', 'repo', env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(list((self.tmp / 'codexhome').glob('sessions/*/*/*/*.jsonl')))
+        self.assertNotIn('models', self.meta(self.task_id(r.stdout)))
+        self.assertIn('\ntokens: input 10 · ', r.stdout)
+        self.assertRegex(self.run_tool('stats').stdout, r'(?s)\nrx +\(unknown\) +1 +10 .*\nnote: \(unknown\): the model is not in the record')
+        self.remote_profile('model = "gpt-c"\n')
+        r = self.run_tool('ask', 'q', '--profile', 'rx', '--workdir', 'repo', '--async', '--wait', '30', env=env)
+        self.assertIn('\ntokens: gpt-c · input 10 · ', r.stdout)
+
+    def test_claude_models_over_a_resume(self):
+        fake = self.tmp / 'claude-models'                       # the session's running totals per model, as claude reports them
+        fake.write_text('#!%s\nimport json, sys\nsys.stdin.read()\nr = "-r" in sys.argv\n'
+                        'use = lambda i, c, o: {"inputTokens": i, "cacheReadInputTokens": c, "outputTokens": o}\n'
+                        'print(json.dumps({"type": "result", "is_error": False, "result": "ok", '
+                        '"session_id": sys.argv[sys.argv.index("-r" if r else "--session-id") + 1], '
+                        '"usage": {"input_tokens": 10, "cache_read_input_tokens": 90, "output_tokens": 5}, '
+                        '"modelUsage": {"big": use(20, 180, 10) if r else use(10, 90, 5), **({"small": use(300, 0, 7)} if r else {})}}))\n'
+                        % sys.executable)
+        fake.chmod(0o755)
+        self.write_config(self.claude_config('command = "%s"\n' % fake))
+        r = self.run_tool('ask', 'x', '--label', 'c', profile='cl')
+        self.assertIn('\ntokens: big · input 100 · cached 90.0% · output 5\n', r.stdout)
+        r = self.run_tool('ask', 'x', '--resume', 'c')
+        m = self.meta(self.task_id(r.stdout))
+        self.assertEqual((m['usage'], m['models']), ({'input': 400, 'cached': 90, 'output': 12},
+                                                     {'big': {'input': 100, 'cached': 90, 'output': 5},
+                                                      'small': {'input': 300, 'cached': 0, 'output': 7}}))
+        self.assertIn('\ntokens: small · input 300 · cached 0.0% · output 7; big · input 100 · cached 90.0% · output 5\n', r.stdout)
+
+    def test_stats(self):
+        self.assertEqual(self.run_tool('stats').stdout, 'last 30 days: 0 rounds in 0 conversations\n')
+        self.cx_profile('model = "gpt-c"\n')
+        for q, args in (('one', ('--profile', 'cx', '--label', 'c')), ('two', ('--resume', 'c')), ('three', ('--profile', 'fake'))):
+            r = self.run_tool('ask', q, *args, env={'FAKE_CODEX_MODEL': 'x'})
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.run_tool('stats')
+        self.assertEqual((r.returncode, r.stdout.splitlines()[:5]), (0, [
+            'last 30 days: 3 rounds in 2 conversations',
+            'profile  model             rounds  input  cached  output',
+            'cx       gpt-c                  2     20    0.0%       6',
+            'fake     (no token count)       1      –       –       –',
+            'total                           3     20    0.0%       6']))
+        self.assertIn('note: token use known for 2 of 3 rounds', r.stdout)
+        got = json.loads(self.run_tool('stats', '--json', '--days', '7', '--profile', 'cx').stdout)
+        use = {'input': 20, 'cached': 0, 'output': 6}
+        self.assertEqual(got, {'days': 7, 'rounds': 2, 'conversations': 1, 'rounds_with_usage': 2, 'profiles': [
+            {'profile': 'cx', 'rounds': 2, 'done': 2, 'failed': 0, 'cancelled': 0, 'rounds_with_usage': 2, 'usage': use,
+             'models': [{'model': 'gpt-c', 'rounds': 2, **use}]}]})
+        for tid in [d.name for d in self.task_dirs()]:          # 40 days ago: only with a longer range
+            path = self.home / 'tasks' / tid / 'meta.json'
+            path.write_text(json.dumps({**self.meta(tid), 'submitted_at': time.time() - 40 * 86400}))
+        self.assertIn(': 0 rounds', self.run_tool('stats').stdout)
+        for days, head in (('45.5', 'last 45.5 days: 3 rounds'), ('0', 'all records: 3 rounds')):
+            self.assertIn(head, self.run_tool('stats', '--days', days).stdout)
+        for args in (('--days', 'x'), ('--days', '-1'), ('--days', 'nan'), ('--days', 'inf'), ('cx',), ('--json=1',)):
+            self.assertEqual(self.run_tool('stats', *args).returncode, 2, args)
+
     def agy_profile(self, args='[]'):
         self.write_config(config(extra='\n[profiles.gem]\nexecutor = "agy"\ncommand = "%s"\nmodel = "gemini-x"\nargs = %s\n'
                                  % (FAKE_AGY, args)).replace('selectable = ["fake", "fake-review"]', 'selectable = ["fake", "gem"]'))
@@ -727,6 +819,8 @@ class AltAgentTest(unittest.TestCase):
         self.assertIn('first question\nwith "quotes" and ünïcode', r.stdout)
         self.assertIn('only the working directory (and temporary directories) can be written', r.stdout)
         self.assertEqual(m['usage'], {'input': 1000, 'cached': 900, 'output': 10})
+        self.assertEqual(m['models'], {'gemini-x': m['usage']})
+        self.assertTrue(r.stdout.endswith('\ntokens: gemini-x · input 1.0k · cached 90.0% · output 10\nrounds: 1/3\n'), r.stdout)
         self.assertNotIn('note:', r.stdout)
         for name in ('input.jsonl', 'agy-settings.json'):   # alt-agent's own files for agy, removed
             self.assertFalse((self.home / 'tasks' / tid / name).exists(), name)
@@ -1091,6 +1185,57 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('wait', tid, '--wait', '15')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('turn=1', r.stdout)
+
+    def test_wait_for_several_tasks(self):
+        ids = {}
+        for name, q in (('slow', 'FAKE_SLEEP=5'), ('quick', 'FAKE_SLEEP=2'), ('long', 'FAKE_SLEEP=60')):
+            ids[name] = self.task_id(self.run_tool('ask', q, '--label', name, '--wait', '0').stdout)
+        # in the order they end; a task named twice is waited for once
+        t0 = time.time()
+        r = self.run_tool('wait', 'slow', ids['quick'], ids['slow'], '--wait', '30')
+        self.assertLess(time.time() - t0, 20)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(re.findall(r'(?m)^\[(\S+)\] (\w+)', r.stdout), [(ids['quick'], 'done'), (ids['slow'], 'done')])
+        self.assertIn('\nrounds: 1/3\n\n[%s] done' % ids['slow'], r.stdout)
+        # the time is for all of them together; one that still runs decides the exit code, then one that failed
+        failed = self.task_id(self.run_tool('ask', 'FAKE_FAIL', '--wait', '10').stdout)
+        t0 = time.time()
+        r = self.run_tool('wait', ids['long'], failed, ids['quick'], '--wait', '2')
+        self.assertLess(time.time() - t0, 10)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        got = re.findall(r'(?m)^\[(\S+)\] (\w+)', r.stdout)      # those that are over at once in any order
+        self.assertEqual((sorted(got), got[-1]), (sorted([(failed, 'failed'), (ids['quick'], 'done'), (ids['long'], 'running')]),
+                                                  (ids['long'], 'running')))
+        self.assertEqual(self.run_tool('wait', failed, ids['quick'], '--wait', '0').returncode, 1)
+        # one that is unknown: refused before any is waited for
+        r = self.run_tool('wait', ids['long'], '20260101-ask-000000')
+        self.assertEqual((r.returncode, r.stdout), (2, ''))
+        self.assertEqual(self.run_tool('wait').returncode, 2)
+
+    def test_wait_for_several_with_one_in_trouble(self):
+        # one that takes long to look at (e.g. ssh to a host that does not answer) and then turns out to be cleaned up:
+        # the other's result is there at once, and counts
+        mod = load_module()
+        a, b = [self.task_id(self.run_tool('ask', 'q').stdout) for _ in range(2)]
+
+        def refresh(d, real=mod.refresh):
+            if d.name != a:
+                return real(d)
+            time.sleep(2)
+            if gone_late:
+                return {}
+            os.unlink(d / 'lock')
+            return mod.task_lock(d)
+        for gone_late, why in ((True, 'the record of task %s is gone' % a), (False, 'task %s no longer exists' % a)):
+            out, at = io.StringIO(), []
+            out.flush = lambda: at.append((time.time() - t0, out.getvalue()))
+            t0 = time.time()
+            with mock.patch.object(mod, 'DATA', self.home), mock.patch.object(mod, 'refresh', refresh), \
+                    mock.patch.object(mod, 'load_config', lambda: {'wait': 1, 'max_rounds': 3}), contextlib.redirect_stdout(out):
+                self.assertEqual(mod.cmd_wait([a, b, '--wait', '0']), 1)
+            self.assertLess(at[0][0], 1.5)
+            self.assertIn('[%s] done' % b, at[0][1])
+            self.assertIn('\nrounds: 1/3\n\nerror: ' + why, out.getvalue())
 
     def test_submitter_killed_task_survives(self):
         """The host kills the foreground call (its whole process group); the task continues and the result is fetched by id from another directory."""
@@ -3740,7 +3885,8 @@ class ClaudeAdapterTest(unittest.TestCase):
         ok = json.dumps({'type': 'result', 'is_error': False, 'result': 'conclusion', 'session_id': 'S',
                          'usage': {'input_tokens': 10, 'output_tokens': 5}})
         self.assertEqual(self.parse(ok), {'reply': 'conclusion', 'session_id': 'S', 'error': None, 'warning': None,
-                                          'usage_total': None, 'usage_own': {'input': 10, 'cached': 0, 'output': 5}})
+                                          'usage_total': None, 'usage_own': {'input': 10, 'cached': 0, 'output': 5},
+                                          'model_totals': None})
         pretty = json.dumps(json.loads(ok), indent=2)                 # one document over several lines
         self.assertEqual(self.parse(pretty)['reply'], 'conclusion')
         self.assertEqual(self.parse(json.dumps([{'type': 'system'}, json.loads(ok)], indent=2))['reply'], 'conclusion')
@@ -3768,10 +3914,19 @@ class ClaudeAdapterTest(unittest.TestCase):
         r = self.parse(ok)
         self.assertEqual(r['usage_own'], {'input': 1005, 'cached': 900, 'output': 40})
         self.assertEqual(r['usage_total'], {'input': 2310, 'cached': 2200, 'output': 80})
+        self.assertEqual(r['model_totals'], {'claude-opus': {'input': 2007, 'cached': 1900, 'output': 60},
+                                             'claude-haiku': {'input': 303, 'cached': 300, 'output': 20}})
+        unnamed = json.loads(ok)
+        unnamed['modelUsage'][''] = unnamed['modelUsage'].pop('claude-haiku')
+        r = self.parse(json.dumps(unnamed))                           # not all of it can be told apart
+        self.assertEqual((r['usage_total']['input'], r['model_totals']), (2310, None))
         failed = json.dumps({'is_error': True, 'result': 'boom', 'usage': {'input_tokens': 3, 'output_tokens': 1}})
         self.assertEqual(self.parse(failed, rc=1)['usage_own'], {'input': 3, 'cached': 0, 'output': 1})   # a failed round used tokens too
-        r = self.parse(json.dumps({'type': 'result', 'is_error': False, 'result': 'x'}))
-        self.assertEqual((r['usage_own'], r['usage_total']), (None, None))
+        nothing = {'type': 'result', 'is_error': True, 'result': 'boom', 'usage': {'input_tokens': 0},
+                   'modelUsage': {'claude-opus': {'inputTokens': 0, 'outputTokens': 0}}}
+        for data in ({'type': 'result', 'is_error': False, 'result': 'x'}, nothing):
+            r = self.parse(json.dumps(data))
+            self.assertEqual((r['usage_own'], r['usage_total'], r['model_totals']), (None, None, None))
 
     def test_parse_message_array(self):
         arr = json.dumps([{'type': 'system'}, {'type': 'assistant'},
@@ -3786,7 +3941,7 @@ class ClaudeAdapterTest(unittest.TestCase):
                  {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'final answer', 'session_id': 'S'}]
         text = '\n'.join(json.dumps(x) for x in lines) + '\n'
         self.assertEqual(self.parse(text), {'reply': 'final answer', 'session_id': 'S', 'error': None, 'warning': None,
-                                            'usage_total': None, 'usage_own': None})
+                                            'usage_total': None, 'usage_own': None, 'model_totals': None})
         lost = text + json.dumps({'type': 'system', 'subtype': 'session_writes_lost', 'error_code': 'ENOSPC',
                                   'lost': ['transcript']}) + '\n'
         r = self.parse(lost)                                          # stream-json still exits 0: keep the reply, say so
@@ -3833,7 +3988,7 @@ class AgyAdapterTest(unittest.TestCase):
                 (t / 'meta.json').write_text(json.dumps(meta))
             return self.mod.AgyAdapter.parse(t, rc)
 
-    INIT = {'event': 'init', 'conversation_id': 'C', 'init': {'cwd': '/w'}}
+    INIT = {'event': 'init', 'conversation_id': 'C', 'init': {'cwd': '/w', 'model': 'gem-1'}}
     STEP = {'event': 'step_update', 'step_update': {'conversation_id': 'C', 'step_index': 1, 'state': 'DONE',
                                                      'usage': {'input_tokens': 20, 'cache_read_tokens': 80, 'output_tokens': 5}}}
 
@@ -3849,11 +4004,14 @@ class AgyAdapterTest(unittest.TestCase):
         r = self.parse([self.INIT, 'not json', '[1]', self.STEP, step2, self.STEP, self.result()])
         self.assertEqual(r, {'reply': 'the answer', 'session_id': 'C', 'error': None, 'warning': None,
                              'usage_total': {'input': 500, 'cached': 380, 'output': 15},     # cache reads added to input
-                             'usage_own': {'input': 200, 'cached': 160, 'output': 10}})      # each step once
+                             'usage_own': {'input': 200, 'cached': 160, 'output': 10},       # each step once
+                             'model': 'gem-1'})
         r = self.parse([self.INIT, self.result(status='ERROR', response='', error='boom', finished_reason='error')], rc=1)
         self.assertEqual((r['error'], r['session_id']), ('boom', 'C'))
         r = self.parse([self.INIT], rc=2, log='why it failed\nalt-agent-remote 0123456789abcdef: finished: exit code 2\n')
         self.assertEqual(r['error'], 'agy output has no result event (exit code 2): why it failed')   # not the round script's line
+        self.assertEqual(r['model'], 'gem-1')
+        self.assertIsNone(self.parse([{'event': 'init', 'init': {'model': ['gem-1']}}, self.result()])['model'])
         r = self.parse([self.INIT, self.result(response='part', finished_reason='print_timeout')], rc=3, log='[agy] print timeout\n')
         self.assertEqual(r['error'], 'agy ended with status SUCCESS (exit code 3): [agy] print timeout (agy finished_reason: '
                                      'print_timeout)')   # the reason once
@@ -4074,6 +4232,46 @@ class RoundUsageTest(unittest.TestCase):
         cx_resume = dict(resume, exec={'executor': 'codex'})
         self.assertIsNone(self.usage(cx_resume, self.u(500, 400, 30), None, [cx_first], session_id='OTHER'))
         self.assertEqual(self.usage(cx_resume, self.u(500, 400, 30), None, [cx_first], session_id='S'), self.u(400, 310, 26))
+
+    def test_claude_models(self):
+        claude = {'exec': {'executor': 'claude'}}
+        first = {'id': 'a', 'round': 1, 'session_id': 'S', 'status': 'done', **claude,
+                 'model_totals': {'opus': self.u(100, 90, 4), 'haiku': self.u(50, 0, 5)}}
+        resume = {'id': 'b', 'round': 2, 'resume_session': 'S', **claude}
+
+        def use(meta, totals, own, earlier=()):
+            whole = {k: sum(u[k] for u in totals.values()) for k in ('input', 'cached', 'output')}
+            with mock.patch.object(self.mod, 'list_tasks', lambda scope=None: [(Path('/x'), m) for m in earlier]):
+                return self.mod.round_use(meta, {'usage_total': whole, 'usage_own': own, 'model_totals': totals, 'session_id': 'S'})
+        # a first round: all of it, subagents included
+        self.assertEqual(use({'round': 1, **claude}, first['model_totals'], self.u(100, 90, 4)),
+                         (self.u(150, 90, 9), first['model_totals']))
+        # a resume that continues those totals: what they grew by, and only the models it used
+        later = {'opus': self.u(300, 280, 10), 'haiku': self.u(50, 0, 5)}
+        self.assertEqual(use(resume, later, self.u(200, 190, 6), [first]), (self.u(200, 190, 6), {'opus': self.u(200, 190, 6)}))
+        # its subagents count, also on a model that is new
+        later = {'opus': self.u(300, 280, 10), 'haiku': self.u(80, 10, 7), 'sonnet': self.u(40, 0, 1)}
+        self.assertEqual(use(resume, later, self.u(200, 190, 6), [first]),
+                         (self.u(270, 200, 9), {'opus': self.u(200, 190, 6), 'haiku': self.u(30, 10, 2), 'sonnet': self.u(40, 0, 1)}))
+        # totals that were not continued (an older claude, an earlier process that did not exit normally) are this call's:
+        # what it reports for itself counts, on its model if there is one only
+        for totals, models in (({'opus': self.u(200, 190, 6)}, {'opus': self.u(200, 190, 6)}),
+                               ({'opus': self.u(200, 190, 6), 'haiku': self.u(20, 0, 1)}, None)):
+            self.assertEqual(use(resume, totals, self.u(200, 190, 6), [first]), (self.u(200, 190, 6), models))
+            # nor is there anything to compare with
+            self.assertEqual(use(resume, totals, self.u(200, 190, 6)), (self.u(200, 190, 6), models))
+            for damaged in ({}, *({'model_totals': x} for x in ('x', [1], {}, {'opus': 'x'}, {'opus': {}},
+                                                                {'opus': {**self.u(100, 90, 4), 'input': 'x'}}, {'opus': self.u(-9, 0, 0)}))):
+                older = {**{k: v for k, v in first.items() if k != 'model_totals'}, **damaged}
+                self.assertEqual(use(resume, totals, self.u(200, 190, 6), [older]), (self.u(200, 190, 6), models))
+        # a round in between without totals, or on another session, is not what they grew from
+        gap = {'id': 'c', 'round': 3, 'resume_session': 'S', **claude}
+        self.assertEqual(use(gap, later, self.u(200, 190, 6), [first, resume]), (self.u(200, 190, 6), None))
+        self.assertEqual(use(resume, later, self.u(200, 190, 6), [dict(first, session_id='T')]), (self.u(200, 190, 6), None))
+        # nor is one that failed: claude may not have continued its totals, and then goes on from those before
+        failed = {**resume, 'session_id': 'S', 'status': 'failed', 'model_totals': {'opus': self.u(1, 0, 0)}}
+        self.assertEqual(use(gap, {'opus': self.u(300, 280, 10)}, self.u(200, 190, 6), [first, failed]),
+                         (self.u(200, 190, 6), {'opus': self.u(200, 190, 6)}))
 
 
 class TaskSourceTest(unittest.TestCase):

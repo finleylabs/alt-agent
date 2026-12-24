@@ -13,7 +13,7 @@ description: >-
 
 # alt-agent
 
-`alt-agent` sends a question, task, or review request to a separately configured peer agent. It does not forward your conversation with the user: the peer receives only what is sent in each round and whatever it accesses through its own tools and environment. On success, stdout holds a header line (`[<task id>] done ...`), the peer's reply verbatim, optional `note:` line(s) (e.g. the size of `--context` attachments, warnings, or unconfirmed process exit), and `rounds: k/N`.
+`alt-agent` sends a question, task, or review request to a separately configured peer agent. It does not forward your conversation with the user: the peer receives only what is sent in each round and whatever it accesses through its own tools and environment. On success, stdout holds a header line (`[<task id>] done ...`), the peer's reply verbatim, optional `note:` line(s) (e.g. the size of `--context` attachments, warnings, or unconfirmed process exit), a `tokens:` line with the round's token use per model (if the peer reported it; `cached` is the share of the input served from the prompt cache), and `rounds: k/N`.
 
 ## Invocation and environment
 
@@ -27,9 +27,10 @@ description: >-
 ```sh
 alt-agent ask ["question or task"] (--profile <profile> [--workdir <dir>] | --resume <id|label|last>) [-f q.md] [--context <file>]... [--mode <mode>] [--label <name>] [--async [--time-limit <time>]] [--wait <sec>]
 alt-agent review [--goal "goal and constraints"] [<path>...] (--profile <profile> [--workdir <dir>] | --resume <id|label|last>) [--base <ref>] [--context <file>]... [--mode <mode>] [--label <name>] [--async] [--wait <sec>]
-alt-agent wait <id|label|last> [--wait <sec>]             # wait for a task's result (no new model call, no extra round)
+alt-agent wait <id|label|last>... [--wait <sec>]          # wait for the result of one or more tasks (no new model call, no extra round)
 alt-agent status [id|label|last] [--all] [--limit <n>]    # recent tasks (20 by default; --limit 0 for all), selectable profiles (in list mode), rounds used
 alt-agent cancel <id|label|last>                          # stop a running task or retry reaping leftover processes
+alt-agent stats [--days <n>] [--profile <profile>]... [--json]   # token use per profile and model (last 30 days by default; 0 for all)
 ```
 
 - **`ask`:** sends any question, writing/analysis prompt, or task to a peer. `-f q.md` reads prompt text from a file (inline text, if any, comes first, and may be omitted when `-f` is given).
@@ -57,8 +58,8 @@ alt-agent cancel <id|label|last>                          # stop a running task 
 
 ## Execution, waiting, and exit codes
 
-- **Timing and concurrency:** rounds can take several minutes. Without `--wait`, a call waits 60s (configurable) and exits **3** if still running while the background process continues. `--wait <sec>` overrides that duration for one call (`0` checks once without waiting, exiting **3** if still running or returning the final result if already done). `--async` (on `ask` and `review`, per round, not inherited by a resume) returns the task id at once like `--wait 0` (also exit **3**) and, for a peer on another machine, lets the round run without a connection until you fetch it (see above). The two combine: `--async --wait 300` first waits up to 300s for the result and returns it if the round ends in that time; otherwise it exits **3** with the task id and the round goes on, as it does if the call is killed or the connection drops meanwhile. Use that when a task there may turn out short or long. Collect the result with `wait <id>`: note the id, since a label or `last` resolves only in this scope. Multiple tasks can run concurrently via separate `--async` or `--wait 0` calls.
-- **Exit codes:** `0` done (`status` also exits `0` for running tasks; `cancel` exits `0` once terminated or if already final with nothing to reap); `1` failed or cancelled (`wait` on a failed/cancelled task exits `1`; `cancel` exits `1` if processes remain alive); `2` refused (reason on stderr); `3` still running.
+- **Timing and concurrency:** rounds can take several minutes. Without `--wait`, a call waits 60s (configurable) and exits **3** if still running while the background process continues. `--wait <sec>` overrides that duration for one call (`0` checks once without waiting, exiting **3** if still running or returning the final result if already done). `--async` (on `ask` and `review`, per round, not inherited by a resume) returns the task id at once like `--wait 0` (also exit **3**) and, for a peer on another machine, lets the round run without a connection until you fetch it (see above). The two combine: `--async --wait 300` first waits up to 300s for the result and returns it if the round ends in that time; otherwise it exits **3** with the task id and the round goes on, as it does if the call is killed or the connection drops meanwhile. Use that when a task there may turn out short or long. Collect the result with `wait <id>`: note the id, since a label or `last` resolves only in this scope. Multiple tasks can run concurrently via separate `--async` or `--wait 0` calls; `wait <id> <id>...` then waits for all of them together, and prints each result once it is there.
+- **Exit codes:** `0` done (`status` also exits `0` for running tasks; `cancel` exits `0` once terminated or if already final with nothing to reap); `1` failed or cancelled (`wait` on a failed/cancelled task exits `1`; on several tasks, `3` if any still runs, else `1` if any failed or was cancelled; `cancel` exits `1` if processes remain alive); `2` refused (reason on stderr); `3` still running.
 - **Progress while running:** `wait` (when still running) and `status <id>` print `output so far (<task directory>): ...` with the sizes and last-write times (or `empty`) of `stdout.txt` and `log.txt`. Codex and agy stream JSON-lines progress to `stdout.txt`; Claude Code writes `stdout.txt` on completion by default (unless configured for streaming); `command` profiles write stdout to `stdout.txt` and stderr to `log.txt`; while an `--async` round runs on another machine, its stderr is in `remote.log`.
 - **Mid-round isolation:** there is no channel to send additional input to an active round (the first-round prompt informs the peer of this). A failed or cancelled first round creates no resumable conversation.
 
