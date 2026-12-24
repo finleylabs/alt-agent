@@ -2462,18 +2462,22 @@ class AltAgentTest(unittest.TestCase):
         env, ids = {**self.env, 'HOME': str(self.tmp)}, iter(range(1000))
         for shell, sh in self.shells():
             with self.subTest(shell=shell):
-                ps = [subprocess.Popen([*sh, '-c', script, 'x', '20260104-ask-%06x' % next(ids), 'n0nce', '0', '600', str(self.tmp),
+                ps = [subprocess.Popen([*sh, '-c', script, 'x', '20260104-ask-%06x' % next(ids), 'n0nce', '2', '600', str(self.tmp),
                                         '', how, 'true'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL, start_new_session=True, env=env) for how in ('async', '') * 6]
+                                       stderr=subprocess.PIPE, start_new_session=True, env=env) for how in ('async', '') * 6]
                 try:
+                    for p in ps:
+                        p.stdin.write(b'hi')
+                        p.stdin.flush()                             # and stays open, as the relay keeps it
                     self.assertTrue(wait_until(lambda: all(p.poll() is not None for p in ps), 40))
-                    self.assertEqual([p.returncode for p in ps], [0] * 12)
+                    self.assertEqual([(p.returncode, p.stderr.read()) for p in ps], [(0, b'')] * 12)
                 finally:
                     for p in ps:
                         if p.poll() is None:
                             os.killpg(p.pid, signal.SIGKILL)
                             p.wait()
                         p.stdin.close()
+                        p.stderr.close()
 
     def test_remote_marks_and_retries(self):
         env = self.remote_profile()
