@@ -1951,7 +1951,7 @@ class AltAgentTest(unittest.TestCase):
         """A round of rx submitted with --async whose fake codex holds until self.state/go exists: (task id, codex's pid,
         the env, with FAKE_SSH_CUT naming the file that cuts the network)."""
         full = {**self.remote_profile(transport=transport), 'FAKE_SSH_CUT': str(self.tmp / 'cut'),
-                'ALT_AGENT_HEARTBEAT_EVERY': '0.5', 'ALT_AGENT_SILENT_LIMIT': '4', 'ALT_AGENT_FOLLOW_RETRY': '0', **env}
+                'ALT_AGENT_HEARTBEAT_EVERY': '0.5', 'ALT_AGENT_SILENT_LIMIT': '4', **env}
         r = self.run_tool('ask', 'FAKE_HOLD', '--profile', 'rx', '--workdir', 'repo', '--async', '--label', 'as', *args, env=full)
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         return self.task_id(r.stdout), self.wait_for_codex(), full
@@ -1961,6 +1961,35 @@ class AltAgentTest(unittest.TestCase):
             return json.loads((self.home / 'tasks' / tid / 'remote.json').read_text())
         except (OSError, ValueError):
             return {}
+
+    def let_go(self, tid):
+        """Wait until an --async round there was started and nothing here is connected to it any more: its record."""
+        self.assertTrue(wait_until(lambda: self.far(tid).get('started') and not proc_running(self.meta(tid)['pid']), 40))
+        return self.meta(tid)
+
+    def over(self, tid):
+        """Let the helper there end, and wait until its result is there."""
+        self.go()
+        self.assertTrue(wait_until(lambda: (self.remote_state(tid) / 'rc').exists(), 30))
+
+    @contextlib.contextmanager
+    def waiting(self, tid, env):
+        """alt-agent wait in the background, connected: the process, whose output is read after the block."""
+        p = subprocess.Popen([sys.executable, str(TOOL), 'wait', tid, '--wait', '60'], env={**self.env, **env}, cwd=self.proj,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            self.assertTrue(wait_until(lambda: self.meta(tid).get('look') and self.connected(tid), 30))
+            yield p
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            p.stdout.close()
+
+    def connected(self, tid):
+        m, far = self.meta(tid), self.far(tid)
+        return bool(m.get('pid') and proc_running(m['pid']) and far.get('started') and not far.get('lost')
+                    and far.get('saved', 0) >= m.get('followed_at', 0))
 
     def cut(self, how=''):
         (self.tmp / 'cut').write_text(how)
@@ -1997,9 +2026,9 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('ask', 'y', '--async', '--wait', '20')   # --wait still decides how long this call waits
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.run_tool('ask', 'x', '--async=no').returncode, 2)
-        r = self.run_tool('ask', 'x', '--async', '--offline-limit', '6h')
+        r = self.run_tool('ask', 'x', '--async', '--time-limit', '6h')
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn('--offline-limit is for a round on another machine', r.stderr)
+        self.assertIn('--time-limit is for a round on another machine', r.stderr)
         target = self.proj / 'a.txt'
         target.write_text('x')
         self.assertEqual(self.run_tool('review', '--goal', 'g', str(target), '--async').returncode, 3)
@@ -2007,11 +2036,10 @@ class AltAgentTest(unittest.TestCase):
     def test_async_remote_round_trip(self):
         tid, _, env = self.async_round()
         m = self.meta(tid)
-        self.assertEqual((m['async'], m['remote']['host'], m['remote']['limit']), (True, 'devbox', 7200))
+        self.assertEqual((m['async'], m['remote']['host'], m['remote']['time_limit']), (True, 'devbox', 0))
         r = self.run_tool('status', tid, env=env)
-        self.assertIn('note: the round does not depend on the connection to devbox: the helper there goes on for up to 2h '
-                      'without contact, and a finished result is kept there for 7 days', r.stdout)
-        self.assertTrue(wait_until(lambda: b'progress' in (self.home / 'tasks' / tid / 'stdout.txt').read_bytes(), 20))
+        self.assertIn('note: the helper runs on devbox by itself; alt-agent wait or status %s connects and fetches what there is. '
+                      'A finished result is kept there for 7 days' % tid, r.stdout)
         self.go()
         self.check_result(tid, env)
         # per round, like --mode: a resume without it depends on the connection again
@@ -2024,50 +2052,73 @@ class AltAgentTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('resumed=yes', r.stdout)
 
-    def test_async_goes_on_while_the_connection_is_lost(self):
-        tid, pid, env = self.async_round(FAKE_SSH_BANNER='welcome to devbox\n')
-        for how in ('', 'freeze'):                                 # closed, then open but silent
-            self.assertTrue(wait_until(lambda: self.far(tid).get('started') and not self.far(tid).get('lost'), 40))
-            self.cut(how)
-            self.assertTrue(wait_until(lambda: self.far(tid).get('lost'), 20))
-            self.assertTrue(proc_running(pid))
-            r = self.run_tool('wait', tid, '--wait', '0', env=env)
-            self.assertEqual(r.returncode, 3)
-            self.assertRegex(r.stdout, r'note: no contact with devbox since \d{4}-\d\d-\d\d \d\d:\d\d \(\d+s\): .+; trying again')
-            if not how:
-                self.uncut()
-        self.go()                                                  # it ends while there is no contact
-        self.assertTrue(wait_until(lambda: (self.remote_state(tid) / 'rc').exists(), 20))
-        self.assertEqual(self.meta(tid)['status'], 'running')
+    def test_async_connects_only_when_asked(self):
+        log, d = self.tmp / 'ssh-log', self.home / 'tasks'
+        tid, pid, env = self.async_round(FAKE_SSH_LOG=str(log), FAKE_SSH_BANNER='welcome to devbox\n')
+        self.let_go(tid)
+        calls = lambda: len(log.read_text().splitlines())   # noqa: E731
+        n = calls()
+        time.sleep(3)
+        self.assertRegex(self.run_tool('status', env=env).stdout, r' running .*\(on devbox, as of \d+s ago\)')
+        self.run_tool('ask', 'x', env=env)                          # nor does another task, which looks after the records here
+        self.assertEqual((calls(), (d / tid / 'stdout.txt').read_bytes()), (n, b''))
+        for args, rc in ((('status', tid), 0), (('wait', tid, '--wait', '0'), 3)):   # one look each
+            r = self.run_tool(*args, env=env)
+            self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+            self.assertIn('the helper runs on devbox by itself', r.stdout)
+            n += 1
+            self.assertEqual(calls(), n)
+            self.assertIn(b'progress', (d / tid / 'stdout.txt').read_bytes())
+            self.assertFalse(proc_running(self.meta(tid)['pid']))
+        self.cut()
+        r = self.run_tool('wait', tid, '--wait', '0', env=env)
+        self.assertEqual((r.returncode, calls()), (3, n + 1), r.stdout)
+        self.assertRegex(r.stdout, r'note: no contact with devbox since \d{4}-\d\d-\d\d \d\d:\d\d \(\d+s\): .+\. Try again later: the helper runs')
+        self.over(tid)                                             # it ends while it cannot be reached
         self.uncut()
+        self.assertEqual(self.meta(tid)['status'], 'running')
         self.check_result(tid, env)
 
-    def test_async_worker_gone_is_replaced(self):
-        # this side ended (killed outright, then by TERM as at a shutdown): the next status or wait goes on with the round
+    def test_async_wait_reconnects(self):
+        # while wait waits it stays connected, again after the connection was closed, went silent, or its worker was killed
         tid, pid, env = self.async_round()
-        for sig in (signal.SIGKILL, signal.SIGTERM):
-            self.assertTrue(wait_until(lambda: self.far(tid).get('started') and self.meta(tid).get('pid'), 40))
+        self.let_go(tid)
+        with self.waiting(tid, env) as p:
+            for how in ('', 'freeze'):
+                self.cut(how)
+                self.assertTrue(wait_until(lambda: self.far(tid).get('lost'), 20))
+                self.uncut()
+                self.assertTrue(wait_until(lambda: self.connected(tid), 20))
             m = self.meta(tid)
-            for target in ((m['child_pid'], os.killpg), (m['pid'], os.kill)):
-                with contextlib.suppress(OSError):
-                    target[1](target[0], sig)
-            self.assertTrue(wait_until(lambda: not proc_running(m['pid']), 20))
-            self.assertEqual(self.meta(tid)['status'], 'running')
-            self.assertTrue(proc_running(pid))
-            r = self.run_tool('status', tid, env=env)
+            os.killpg(m['child_pid'], signal.SIGKILL)
+            self.assertTrue(wait_until(lambda: self.meta(tid).get('pid') not in (None, m['pid']) and self.connected(tid), 30))
+            self.go()
+            out = p.communicate(timeout=60)[0]
+            self.assertEqual(p.returncode, 0, out)
+        self.check_result(tid, env)
+
+    def test_async_wait_gone(self):
+        # the connection does not outlast the wait it was made for
+        tid, pid, env = self.async_round()
+        self.let_go(tid)
+        with self.waiting(tid, env) as p:
+            t0 = time.time()
+            r = self.run_tool('status', tid, env=env)               # another look meanwhile: what is here is fresh
             self.assertIn(' running ', r.stdout)
-            self.assertTrue(wait_until(lambda: self.meta(tid).get('pid') not in (None, m['pid']), 20))
+            self.assertLess(time.time() - t0, 15)
+            p.kill()
+            p.wait()
+            self.assertTrue(wait_until(lambda: not proc_running(self.meta(tid)['pid']), 15))
+        self.assertEqual((self.meta(tid)['status'], proc_running(pid)), ('running', True))
         self.go()
         self.check_result(tid, env)
 
     def interrupted_at(self, point, status):
         """An --async round whose side here ends at a fault point: (task id, env); its status is then as given."""
-        tid, pid, env = self.async_round(ALT_AGENT_FAULT=point)
-        env.pop('ALT_AGENT_FAULT')
-        self.assertTrue(wait_until(lambda: self.far(tid).get('started'), 40))
-        self.go()
-        worker = self.meta(tid)['pid']
-        self.assertTrue(wait_until(lambda: not proc_running(worker), 40))
+        tid, pid, env = self.async_round()
+        self.without_worker(tid)
+        self.over(tid)
+        self.run_tool('_run', str(self.home / 'tasks' / tid), env={**env, 'ALT_AGENT_FAULT': point})
         self.assertEqual(self.meta(tid)['status'], status)
         return tid, env
 
@@ -2098,25 +2149,55 @@ class AltAgentTest(unittest.TestCase):
         shutil.rmtree(self.remote_state(tid))
         self.check_result(tid, env)
 
-    def worker(self, tid, patch):
-        """Run the worker of a task here, with the tool (A) patched first."""
+    def worker(self, tid, patch, call='A.cmd_run([sys.argv[2]])'):
+        """Run the worker of a task here (or another call), with the tool (A) patched first."""
         code = ('import importlib.machinery, importlib.util, os, signal, sys, time\n'
                 'loader = importlib.machinery.SourceFileLoader("alt_agent_mod", sys.argv[1])\n'
                 'A = importlib.util.module_from_spec(importlib.util.spec_from_loader("alt_agent_mod", loader))\n'
-                'loader.exec_module(A)\n' + patch + '\nA.cmd_run([sys.argv[2]])\n')
+                'loader.exec_module(A)\n' + patch + '\n%s\n' % call)
         r = subprocess.run([sys.executable, '-c', code, str(TOOL), str(self.home / 'tasks' / tid)], env=self.env,
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
     def without_worker(self, tid):
-        """End this side of an --async round, and leave its record as take_over() does: its last record."""
-        self.assertTrue(wait_until(lambda: self.far(tid).get('started'), 40))
-        m = self.meta(tid)
-        os.killpg(m['child_pid'], signal.SIGKILL)
-        self.assertTrue(wait_until(lambda: not proc_running(m['pid']), 20))
+        """Leave the record of an --async round as look() does for its next worker: its last record."""
+        m = self.let_go(tid)
         (self.home / 'tasks' / tid / 'meta.json').write_text(json.dumps({k: v for k, v in m.items() if k not in ('pid', 'pid_start')}))
         return m
+
+    def test_async_look_ends_with_its_caller(self):
+        # also in the middle of something that does not end, before it has all there is
+        tid, pid, env = self.async_round()
+        self.without_worker(tid)
+        d = self.home / 'tasks' / tid
+        self.env.update(ALT_AGENT_HEARTBEAT_EVERY='0.5')
+        (d / 'meta.json').write_text(json.dumps({**self.meta(tid), 'look': {'until': 0, 'by': 2 ** 22 + 1, 'by_start': 'x'}}))
+        t0 = time.time()
+        self.worker(tid, "A.FOLLOW_SCRIPT = 'echo alt-agent-remote $2 out 1000000; while :; do echo x; sleep 0.1; done'",
+                    call='A.follow([sys.argv[2], "--"])')
+        self.assertLess(time.time() - t0, 15)
+        self.assertTrue((d / 'stdout.txt').read_bytes().startswith(b'x'))
+        self.go()
+
+    def test_wait_gives_extra_time_to_its_own_look_only(self):
+        mod, clock, worker = load_module(), [1000.0], {}
+
+        def look(tdir, until):
+            worker.update(by=os.getpid(), end=until if taken_over else 1e9)
+            return True
+
+        def refresh(tdir):
+            if clock[0] >= worker.get('end', 1e9):                  # it is over, and somebody else looks at once
+                worker.update(by=1, end=1e9)
+            return {'status': 'running', 'async': True, 'remote': {'host': 'h'}, 'look': {'by': worker.get('by')}}
+        with mock.patch.multiple(mod, look=look, refresh=refresh, now=lambda: clock[0], worker_gone=lambda meta: not worker), \
+                mock.patch.object(mod.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s)):
+            for taken_over, took in ((True, 10), (False, 10 + mod.LOOK_LIMIT)):
+                worker.clear()
+                t0 = clock[0]
+                mod.wait_for(self.tmp, 10)
+                self.assertAlmostEqual(clock[0] - t0, took, delta=1)
 
     def test_async_new_worker_without_an_identity(self):
         # a passing failure to read its own start time says nothing about the round there: a later worker goes on with it
@@ -2134,7 +2215,7 @@ class AltAgentTest(unittest.TestCase):
         # this machine may go down at any time: each record a round there needs is synced, the last one included
         tid, pid, env = self.async_round()
         self.without_worker(tid)
-        self.go()
+        self.over(tid)
         out = self.worker(tid, 'write = A.write_text\n'
                                'def noted(path, text, sync=False):\n'
                                '    if str(path).endswith("meta.json"): print("untidy" in text, sync)\n'
@@ -2198,10 +2279,9 @@ class AltAgentTest(unittest.TestCase):
         # a merge of the fetched log into log.txt that was interrupted before it was recorded is done again, not twice
         tid, pid, env = self.async_round()
         d = self.home / 'tasks' / tid
-        self.assertTrue(wait_until(lambda: (d / 'remote.log').exists() and b'stderr' in (d / 'remote.log').read_bytes(), 40))
-        m = self.meta(tid)
-        os.killpg(m['child_pid'], signal.SIGKILL)
-        self.assertTrue(wait_until(lambda: not proc_running(m['pid']), 20))
+        self.let_go(tid)
+        self.run_tool('status', tid, env=env)
+        self.assertIn(b'stderr', (d / 'remote.log').read_bytes())
         (d / 'remote.json').write_text(json.dumps({**self.far(tid), 'log_at': (d / 'log.txt').stat().st_size}))
         with open(d / 'log.txt', 'ab') as f:
             f.write((d / 'remote.log').read_bytes())
@@ -2209,46 +2289,48 @@ class AltAgentTest(unittest.TestCase):
         self.run_tool('status', tid, env=env)
         self.check_result(tid, env)
 
-    def test_async_worker_replaced_at_most_once_a_minute(self):
-        tid, pid, env = self.async_round(ALT_AGENT_FOLLOW_RETRY='60')
-        self.assertTrue(wait_until(lambda: self.far(tid).get('started'), 40))
-        for expected in (True, False):
-            m = self.meta(tid)
-            os.killpg(m['child_pid'], signal.SIGKILL)
-            self.assertTrue(wait_until(lambda: not proc_running(m['pid']), 20))   # it leaves the round running
-            self.run_tool('status', tid, env=env)
-            self.assertEqual(wait_until(lambda: self.meta(tid).get('pid') not in (None, m['pid']), 20 if expected else 1), expected)
-            self.assertEqual(self.meta(tid)['status'], 'running')
-            self.assertTrue(wait_until(lambda: self.meta(tid).get('child_pid') != m['child_pid'] or not expected, 20))
-        r = self.run_tool('cancel', tid, env=env)                  # with no worker at all
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertFalse(proc_running(pid))
-
-    def test_async_limit_without_contact(self):
-        tid, pid, env = self.async_round(ALT_AGENT_OFFLINE_LIMIT='6')
-        self.assertTrue(wait_until(lambda: self.far(tid).get('started'), 40))
-        time.sleep(7)                                              # in contact, the limit does not count
+    def test_async_time_limit(self):
+        # counted from its start, whether or not somebody looks meanwhile
+        tid, pid, env = self.async_round(ALT_AGENT_TIME_LIMIT='8')
+        self.let_go(tid)
+        r = self.run_tool('status', tid, env=env)
+        self.assertIn('the helper runs on devbox by itself, for at most 8s; ', r.stdout)
         self.assertTrue(proc_running(pid))
-        self.cut()
-        self.assertTrue(wait_until(lambda: not proc_running(pid), 40))
-        self.assertTrue(wait_until(lambda: not group_members_alive(int((self.remote_state(tid) / 'group').read_text().split()[0])), 20))
-        self.uncut()
-        r = self.run_tool('wait', tid, '--wait', '60', env=env)
+        end = time.time() + 40
+        while proc_running(pid) and time.time() < end:
+            time.sleep(1)
+            self.run_tool('status', tid, env=env)
+        r = self.run_tool('wait', tid, '--wait', '30', env=env)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn('error: the helper on devbox was stopped after 6s without contact with this machine (offline_limit)', r.stdout)
+        self.assertIn('error: the helper on devbox was stopped: it had run for its time limit (8s)', r.stdout)
         self.assertNotIn('reap_pending', self.meta(tid))
+        self.assertFalse(proc_running(pid))
         self.assertFalse(self.remote_state(tid).exists())
 
     def test_async_result_fetched_long_after(self):
-        # the worker gave up; the result waits there and is fetched by a later wait
-        tid, pid, env = self.async_round(ALT_AGENT_OFFLINE_LIMIT='8')
-        self.assertTrue(wait_until(lambda: self.far(tid).get('started'), 40))
-        self.cut()
-        self.go()
-        self.assertTrue(wait_until(lambda: not proc_running(self.meta(tid)['pid']), 60))
-        self.assertEqual(self.meta(tid)['status'], 'running')
-        self.uncut()
+        # however long ago the last look was, nothing here gives such a round up: only a look tells how it is
+        log = self.tmp / 'ssh-log'
+        tid, pid, env = self.async_round(FAKE_SSH_LOG=str(log))
+        self.let_go(tid)
+
+        def age(tid, days):
+            path, far = self.home / 'tasks' / tid / 'remote.json', self.far(tid)
+            path.write_text(json.dumps({**far, 'contact': far['contact'] - days * 86400}))
+        age(tid, 30)
+        calls = log.read_text()
+        self.assertRegex(self.run_tool('status', env=env).stdout, r' running .*\(on devbox, as of 43200m\d\ds ago\)')
+        self.assertEqual(log.read_text(), calls)
+        self.over(tid)
         self.check_result(tid, env)
+        # and it says so when its result is no longer there
+        r = self.run_tool('ask', 'x', '--resume', 'as', '--async', env=env)
+        tid = self.task_id(r.stdout)
+        self.let_go(tid)
+        self.over(tid)
+        shutil.rmtree(self.remote_state(tid))
+        r = self.run_tool('wait', tid, '--wait', '0', env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('there is no trace of it there (a finished result is kept for 7 days)', r.stdout)
 
     def test_async_cancel(self):
         tid, pid, env = self.async_round()
@@ -2264,7 +2346,7 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('cancel', tid, env=env)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn('not confirmed that the helper on devbox stopped', r.stdout)
-        self.assertIn('it stops by itself after 2h without contact', r.stdout)
+        self.assertIn('; until then it goes on there', r.stdout)
         self.assertTrue(proc_running(pid))
         self.go()                                                  # it may as well finish: then there is nothing to stop
         self.assertTrue(wait_until(lambda: (self.remote_state(tid) / 'rc').exists(), 20))
@@ -2313,7 +2395,7 @@ class AltAgentTest(unittest.TestCase):
         self.assertFalse(self.remote_state(tid).exists())
 
     def test_async_not_allowed(self):
-        env = self.remote_profile(transport='offline_limit = "0"\n')
+        env = self.remote_profile(transport='async = false\n')
         self.assertIn('ask only; no --async)', self.run_tool('status', env=env).stdout)
         r = self.run_tool('ask', 'x', '--profile', 'rx', '--workdir', 'repo', '--async', env=env)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
@@ -2325,49 +2407,49 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('ask', 'FAKE_SLEEP=3', '--resume', 'k', '--wait', '0', env=env)
         self.assertIn('note: the round depends on the connection to devbox: the helper there is stopped if it is lost\n', r.stdout)
         self.assertEqual(self.run_tool('wait', self.task_id(r.stdout), '--wait', '30', env=env).returncode, 0)
-        for value, why in (('"1m"', 'offline_limit must be at least 2m'), ('"x"', 'not a valid duration')):
-            self.remote_profile(transport='offline_limit = %s\n' % value)
+        for line, why in (('time_limit = "30s"', 'time_limit must be at least 1m'), ('time_limit = "x"', 'not a valid duration'),
+                          ('async = "no"', 'async must be true or false'), ('offline_limit = "2h"', 'is no longer supported')):
+            self.remote_profile(transport=line + '\n')
             self.assertIn(why, self.run_tool('status', env=env).stderr)
-        self.remote_profile(transport='offline_limit = "30m"\n')     # no part of where a conversation lives
+        self.remote_profile(transport='time_limit = "30m"\n')        # no part of where a conversation lives
         r = self.run_tool('ask', 'x', '--resume', 'k', '--async', '--wait', '30', env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.meta(self.task_id(r.stdout))['remote']['limit'], 1800)
+        self.assertEqual(self.meta(self.task_id(r.stdout))['remote']['time_limit'], 1800)
 
     def test_async_limit_for_one_round(self):
-        env = self.remote_profile(transport='offline_limit = "30m"\n')
+        env = self.remote_profile(transport='time_limit = "30m"\n')
         new = ('ask', 'x', '--profile', 'rx', '--workdir', 'repo')
-        for args, why in (((*new, '--offline-limit', '6h'), 'applies only to a round submitted with --async'),
-                          ((*new, '--async', '--offline-limit', '1m'), 'must be at least 2m'),
-                          ((*new, '--async', '--offline-limit', '0'), 'must be at least 2m'),
-                          ((*new, '--async', '--offline-limit', 'long'), "--offline-limit is not a valid duration: 'long'")):
+        for args, why in (((*new, '--time-limit', '6h'), 'applies only to a round submitted with --async'),
+                          ((*new, '--async', '--time-limit', '30s'), 'must be at least 1m'),
+                          ((*new, '--async', '--time-limit', 'long'), "--time-limit is not a valid duration: 'long'")):
             r = self.run_tool(*args, env=env)
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
             self.assertIn(why, r.stderr)
         self.assertEqual(self.task_dirs(), [])
-        # it may be above the transport's limit or below it, and the next round is back at the transport's
-        tid, pid, held = self.async_round('--offline-limit', '6h', transport='offline_limit = "30m"\n')
-        self.assertEqual(self.meta(tid)['remote']['limit'], 6 * 3600)
-        self.assertIn('goes on for up to 6h without contact', self.run_tool('status', tid, env=held).stdout)
+        self.assertIn('ask only; --async: at most 30m)', self.run_tool('status', env=env).stdout)
+        # it may be above the transport's limit or below it, or lift it, and the next round is back at the transport's
+        tid, pid, held = self.async_round('--time-limit', '6h', transport='time_limit = "30m"\n')
+        self.assertEqual(self.meta(tid)['remote']['time_limit'], 6 * 3600)
+        self.assertIn('by itself, for at most 6h; ', self.run_tool('status', tid, env=held).stdout)
+        m = self.let_go(tid)                                    # one of 0.6.0: its limit was one of time without contact
+        (self.home / 'tasks' / tid / 'meta.json').write_text(json.dumps({**m, 'remote': {**{k: v for k, v in m['remote'].items() if k != 'time_limit'}, 'limit': 7200}}))
+        self.assertIn('by itself; ', self.run_tool('status', tid, env=held).stdout)
         self.go()
         self.check_result(tid, held)
-        for args, limit in ((('--offline-limit=5m',), 300), ((), 1800)):
+        for args, limit in ((('--time-limit=0',), 0), ((), 1800)):
             r = self.run_tool('ask', 'x', '--resume', 'as', '--async', '--wait', '30', *args, env=env)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertEqual(self.meta(self.task_id(r.stdout))['remote']['limit'], limit)
-        self.remote_profile(transport='offline_limit = "0"\n')       # the user's refusal stands
-        r = self.run_tool(*new, '--async', '--offline-limit', '6h', env=env)
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn('transport dev allows no --async rounds', r.stderr)
+            self.assertEqual(self.meta(self.task_id(r.stdout))['remote']['time_limit'], limit)
 
     def test_async_doctor(self):
         env = self.remote_profile()
         r = self.run_tool('doctor', '--profile', 'rx', env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('✓ --async rounds go on there when the connection is lost (offline_limit 2h)', r.stdout)
+        self.assertIn('✓ --async rounds go on there without a connection', r.stdout)
         r = self.run_tool('doctor', '--profile', 'rx', env={**env, 'FAKE_SSH_KILLS': '1'})
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn('✗ --async rounds would not work there: processes there end with the connection that started them', r.stdout)
-        self.remote_profile(transport='offline_limit = "0"\n')        # not offered: not checked
+        self.remote_profile(transport='async = false\n')               # not offered: not checked
         self.assertNotIn('--async', self.run_tool('doctor', '--profile', 'rx', env=env).stdout)
 
     def test_async_where_sessions_end_with_the_connection(self):
@@ -2376,11 +2458,8 @@ class AltAgentTest(unittest.TestCase):
         ask = ('ask', 'x', '--profile', 'rx', '--workdir', 'repo', '--wait', '40')
         r = self.run_tool(*ask, env={**env, 'FAKE_SSH_KILLS': '1'})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        tid, pid, env = self.async_round(FAKE_SSH_KILLS='1')
-        self.cut()
-        self.assertTrue(wait_until(lambda: not proc_running(pid), 20))
-        self.uncut()
-        r = self.run_tool('wait', tid, '--wait', '40', env=env)
+        r = self.run_tool('ask', 'FAKE_HOLD', *ask[2:], '--async', env={**env, 'FAKE_SSH_KILLS': '1'})
+        tid = self.task_id(r.stdout)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn('the round on devbox ended without a result: its script there ended early', r.stdout)
         self.assertNotIn('reap_pending', self.meta(tid))
@@ -2398,7 +2477,7 @@ class AltAgentTest(unittest.TestCase):
                 self.assertEqual(nonce, 'n0nce')
                 if kind in got:
                     got[kind] += p.stdout.read(int(arg[0]))
-                elif kind != 'beat':
+                elif kind not in ('beat', 'now'):
                     last = ' '.join([kind, *arg]).strip()
                     if kind == 'end' and confirm:
                         p.stdin.write(b'\ngot\n')
@@ -2414,6 +2493,12 @@ class AltAgentTest(unittest.TestCase):
                 with contextlib.suppress(OSError):
                     f.close()
         return got, last
+
+    def sleeps(self, pg, seconds):
+        """The sleep processes of a process group that sleep for that long."""
+        out = subprocess.run(['ps', '-Ao', 'pid=,pgid=,args='], capture_output=True, text=True).stdout
+        rows = [ln.split(None, 2) for ln in out.splitlines()]
+        return [int(r[0]) for r in rows if len(r) == 3 and int(r[1]) == pg and r[2].endswith('sleep %d' % seconds)]
 
     def test_async_scripts_in_each_shell(self):
         rhome = self.tmp / 'rhome'
@@ -2459,8 +2544,15 @@ class AltAgentTest(unittest.TestCase):
                 self.assertRegex(self.follow_script(sh, [tid, 'n0nce', 0, 0, 1], env)[1], 'gone .*/group is unreadable')
             with self.subTest(shell=shell, case='silent'):
                 tid, d, p, result = start(2, 'sh', '-c', 'echo hi; trap "" TERM; sleep 60')
+                if shell != 'busybox':                              # its sleep is a shell that nobody takes for one
+                    self.assertTrue(wait_until(lambda: self.sleeps(p.pid, 1), 10))
+                for _ in range(5):                                  # by the helper, say, again and again: the limit holds all the same
+                    for pid in self.sleeps(p.pid, 1):
+                        with contextlib.suppress(OSError):
+                            os.kill(pid, signal.SIGTERM)
+                    time.sleep(0.1)
                 result()
-                self.assertEqual(self.follow_script(sh, [tid, 'n0nce', 0, 0, 1], env), ({'out': b'hi\n', 'log': mock.ANY}, 'gone silent'))
+                self.assertEqual(self.follow_script(sh, [tid, 'n0nce', 0, 0, 1], env), ({'out': b'hi\n', 'log': mock.ANY}, 'gone late'))
             with self.subTest(shell=shell, case='killed'):
                 tid, d, p, result = start(60, 'sleep', '60')
                 self.assertTrue(wait_until(lambda: (d / 'log').exists() and b'started' in (d / 'log').read_bytes(), 10))
@@ -4000,6 +4092,16 @@ class TaskSourceTest(unittest.TestCase):
         out = self.run_tasks(5, lambda m: seen.append(m['id']) or True, should_stop=lambda: len(seen) >= 1)
         self.assertEqual(seen, ['t0'])
         self.assertEqual([m.get('worker_gone') for _, m in out], [True, None, None, None, None])
+
+    def test_rounds_that_need_no_worker(self):
+        # an --async round on another machine goes on without one; the same on this machine is lost with it
+        far = {'async': True, 'submitted_at': time.time(), 'child_pid': 2, 'remote': {'nonce': 'n'}}
+        records = [(Path('/x'), {'id': 'a', 'status': 'running', 'pid': 1, **far}),
+                   (Path('/x'), {'id': 'b', 'status': 'running', 'pid': 1, **far, 'remote': None})]
+        self.mod.TaskSource.checked = {}
+        with mock.patch.object(self.mod, 'list_tasks', lambda scope=None: records), \
+                mock.patch.object(self.mod, 'worker_gone', lambda m: True):
+            self.assertEqual([m.get('worker_gone') for _, m in self.mod.TaskSource.tasks()], [None, True])
 
     def test_time_budget_and_rotation(self):
         seen = []

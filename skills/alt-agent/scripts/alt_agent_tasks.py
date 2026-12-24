@@ -184,13 +184,8 @@ def first_line(path):
     return next((ln.strip() for ln in (text or '').split('\n') if ln.strip()), '')
 
 
-def settles(m):
-    """What alt-agent status does about a running task whose worker is gone."""
-    return 'follows it again (it may be going on there)' if m.get('async') and m.get('remote') else 'records it as failed'
-
-
 def log_name(tdir):
-    """The log to show: that of a round being followed on another machine is in a file of its own until it is over."""
+    """The log to show: that of an --async round on another machine is in a file of its own until it is over."""
     return 'remote.log' if (tdir / 'remote.log').exists() else 'log.txt'
 
 
@@ -552,7 +547,7 @@ class Browser:
         head = ' · '.join(x for x in (conv.label or '(no label)', m.get('tier'), m.get('profile'), m.get('mode') or 'plan') if x)
         st = m.get('status')
         if m.get('worker_gone'):
-            answer, style = 'its worker process is gone; alt-agent status %s %s' % (m.get('id'), settles(m)), 'red'
+            answer, style = 'its worker process is gone; alt-agent status %s records it as failed' % m.get('id'), 'red'
         elif m.get('reap_pending'):
             answer, style = ('%s, but processes are not confirmed to have exited; alt-agent cancel %s retries'
                              % (st, m.get('id'))), 'red'
@@ -677,8 +672,11 @@ class Browser:
             if (m.get('exec') or {}).get('executor') == 'codex':   # the one executor whose total continues the session
                 rows.append([('Session', 'total so far: ' + tokens_text(m['usage_total']))])
         if m.get('worker_gone'):
-            rows.append([('Note', 'recorded as running, but its worker process is gone; alt-agent status %s %s'
-                                  % (m.get('id'), settles(m)))])
+            rows.append([('Note', 'recorded as running, but its worker process is gone; alt-agent status %s records it as failed'
+                                  % m.get('id'))])
+        elif m.get('status') == 'running' and m.get('async') and m.get('remote'):
+            rows.append([('Note', 'runs on %s by itself; what is shown is as of the last look: alt-agent status %s takes another'
+                                  % (clean(str(m['remote'].get('host'))), m.get('id')))])
         for key in ('error', 'warning', 'reap_error'):
             if m.get(key):
                 rows.append([({'error': 'Error', 'warning': 'Note', 'reap_error': 'Reaping'}[key], clean(str(m[key])))])

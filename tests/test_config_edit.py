@@ -948,8 +948,8 @@ class TransportTest(unittest.TestCase):
         # what alt-agent compares before a resume: where the transport leads, not its name or workdir_root
         ui.set(table, 'workdir_root', '~/code')
         self.assertEqual((ui.done, ui.msg), ('changed: transports.dev.workdir_root = "~/code"', ''))
-        ui.set(table, 'offline_limit', '4h')
-        self.assertEqual((ui.done, ui.msg), ('changed: transports.dev.offline_limit = "4h"', ''))
+        ui.set(table, 'time_limit', '4h')
+        self.assertEqual((ui.done, ui.msg), ('changed: transports.dev.time_limit = "4h"', ''))
         self.answers(ui, 'build')
         self.assertEqual(ui.rename_transport('dev', ui.transport_users('dev')), 'build')
         self.assertEqual((self.codex(ui)['transport'], ui.msg, ui.problem), ('build', '', None))
@@ -968,17 +968,17 @@ class TransportTest(unittest.TestCase):
     def test_screen(self):
         ui = make_ui(DEFAULT + DEV)
         steps = [(('enter', 0), 'other'), (('enter', 1), '/srv/code'), (('enter', 3), '["-p", "2222"]'), (('enter', 3), 'nope'),
-                 (('enter', 3), '[1]'), (('enter', 0), ' '), (('enter', 4), '~/bin/ssh'), (('enter', 2), ' 30m '), (('enter', 1), None), (('back', 0), None)]
-        self.answers(ui, *[a for c, a in steps if c[0] == 'enter'], choose=[c for c, _ in steps])
+                 (('enter', 3), '[1]'), (('enter', 0), ' '), (('enter', 4), '~/bin/ssh'), (('enter', 2), ' 30m '), (('enter', 1), None)]
+        self.answers(ui, *[a for c, a in steps], choose=[*[c for c, _ in steps], ('enter', 5), ('back', 0)])   # the last: no --async
         ui.transport('dev')
         self.assertEqual(ui.ed.data()['transports']['dev'], {'type': 'ssh', 'host': 'other', 'workdir_root': '/srv/code',
                                                              'ssh_options': ['-p', '2222'], 'ssh': '~/bin/ssh',
-                                                             'offline_limit': '30m'})
+                                                             'time_limit': '30m', 'async': False})
         self.assertIsNone(ui.problem)
-        self.answers(ui, '1m', choose=[('enter', 2), ('back', 0)])      # too short: said so, and still to be corrected
+        self.answers(ui, '30s', choose=[('enter', 2), ('back', 0)])      # too short: said so, and still to be corrected
         ui.transport('dev')
-        self.assertIn('offline_limit must be at least 2m', ui.problem)
-        self.answers(ui, '', '', '', '', choose=[('enter', 1), ('enter', 2), ('enter', 3), ('enter', 4), ('back', 0)])   # emptied: the defaults
+        self.assertIn('time_limit must be at least 1m', ui.problem)
+        self.answers(ui, '', '', '', '', choose=[('enter', 1), ('enter', 2), ('enter', 3), ('enter', 4), ('enter', 5), ('back', 0)])   # emptied: the defaults
         ui.transport('dev')
         self.assertEqual(ui.ed.data()['transports']['dev'], {'type': 'ssh', 'host': 'other'})
 
