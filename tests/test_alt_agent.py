@@ -712,7 +712,7 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('ask', 'q', '--label', 'c', profile='cx', env={'FAKE_CODEX_MODEL': 'gpt-a'})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.meta(self.task_id(r.stdout))['models'], {'gpt-a': one})
-        self.assertTrue(r.stdout.endswith('\ntokens: gpt-a · input 10 · cached 0.0% · output 3\nrounds: 1/3\n'), r.stdout)
+        self.assertTrue(r.stdout.endswith('\ntokens: gpt-a · input 10 · output 3 · cached 0 (0.0%)\nrounds: 1/3\n'), r.stdout)
         r = self.run_tool('ask', 'q', '--resume', 'c', env={'FAKE_CODEX_MODEL': 'gpt-b'})   # its default changed meanwhile
         tid = self.task_id(r.stdout)
         self.assertEqual(self.meta(tid)['models'], {'gpt-b': one})
@@ -721,7 +721,7 @@ class AltAgentTest(unittest.TestCase):
         # no record of the session: unknown, and the rest is there all the same
         r = self.run_tool('ask', 'q', profile='cx')
         self.assertNotIn('models', self.meta(self.task_id(r.stdout)))
-        self.assertIn('\ntokens: input 10 · cached 0.0% · output 3\nrounds: ', r.stdout)
+        self.assertIn('\ntokens: input 10 · output 3 · cached 0 (0.0%)\nrounds: ', r.stdout)
         self.cx_profile('model = "gpt-c"\n')
         r = self.run_tool('ask', 'q', profile='cx')
         self.assertEqual(self.meta(self.task_id(r.stdout))['models'], {'gpt-c': one})
@@ -754,13 +754,13 @@ class AltAgentTest(unittest.TestCase):
         fake.chmod(0o755)
         self.write_config(self.claude_config('command = "%s"\n' % fake))
         r = self.run_tool('ask', 'x', '--label', 'c', profile='cl')
-        self.assertIn('\ntokens: big · input 100 · cached 90.0% · output 5\n', r.stdout)
+        self.assertIn('\ntokens: big · input 100 · output 5 · cached 90 (90.0%)\n', r.stdout)
         r = self.run_tool('ask', 'x', '--resume', 'c')
         m = self.meta(self.task_id(r.stdout))
         self.assertEqual((m['usage'], m['models']), ({'input': 400, 'cached': 90, 'output': 12},
                                                      {'big': {'input': 100, 'cached': 90, 'output': 5},
                                                       'small': {'input': 300, 'cached': 0, 'output': 7}}))
-        self.assertIn('\ntokens: small · input 300 · cached 0.0% · output 7; big · input 100 · cached 90.0% · output 5\n', r.stdout)
+        self.assertIn('\ntokens: small · input 300 · output 7 · cached 0 (0.0%); big · input 100 · output 5 · cached 90 (90.0%)\n', r.stdout)
 
     def test_stats(self):
         self.assertEqual(self.run_tool('stats').stdout, 'last 30 days: 0 rounds in 0 conversations\n')
@@ -771,10 +771,10 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('stats')
         self.assertEqual((r.returncode, r.stdout.splitlines()[:5]), (0, [
             'last 30 days: 3 rounds in 2 conversations',
-            'profile  model             rounds  input  cached  output',
-            'cx       gpt-c                  2     20    0.0%       6',
-            'fake     (no token count)       1      –       –       –',
-            'total                           3     20    0.0%       6']))
+            'profile  model             rounds  input  output  cached  hit rate',
+            'cx       gpt-c                  2     20       6       0      0.0%',
+            'fake     (no token count)       1      –       –       –         –',
+            'total                           3     20       6       0      0.0%']))
         self.assertIn('note: token use known for 2 of 3 rounds', r.stdout)
         got = json.loads(self.run_tool('stats', '--json', '--days', '7', '--profile', 'cx').stdout)
         use = {'input': 20, 'cached': 0, 'output': 6}
@@ -820,7 +820,7 @@ class AltAgentTest(unittest.TestCase):
         self.assertIn('only the working directory (and temporary directories) can be written', r.stdout)
         self.assertEqual(m['usage'], {'input': 1000, 'cached': 900, 'output': 10})
         self.assertEqual(m['models'], {'gemini-x': m['usage']})
-        self.assertTrue(r.stdout.endswith('\ntokens: gemini-x · input 1.0k · cached 90.0% · output 10\nrounds: 1/3\n'), r.stdout)
+        self.assertTrue(r.stdout.endswith('\ntokens: gemini-x · input 1.0k · output 10 · cached 900 (90.0%)\nrounds: 1/3\n'), r.stdout)
         self.assertNotIn('note:', r.stdout)
         for name in ('input.jsonl', 'agy-settings.json'):   # alt-agent's own files for agy, removed
             self.assertFalse((self.home / 'tasks' / tid / name).exists(), name)
@@ -3868,6 +3868,53 @@ class GroupAliveTest(unittest.TestCase):
             self.assertFalse(self.mod.group_alive(p.pid, 'other-boot:' + ticks))
         finally:
             os.killpg(p.pid, signal.SIGKILL)
+
+
+class HelpTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+
+    def run_help(self, *args):
+        with tempfile.TemporaryDirectory() as t:
+            home = Path(t) / 'data'
+            env = {k: v for k, v in os.environ.items() if k not in TEST_CLEAR}
+            r = subprocess.run([sys.executable, str(TOOL), *args], env={**env, 'ALT_AGENT_HOME': str(home)},
+                               capture_output=True, text=True, timeout=60)
+            self.assertFalse(home.exists())
+        self.assertEqual(r.stderr, '')
+        self.assertNotIn('\x1b', r.stdout)   # styled in a terminal only
+        self.assertLess(max(map(len, r.stdout.splitlines())), 81)
+        return r.returncode, r.stdout
+
+    def test_overview(self):
+        code, out = self.run_help()
+        self.assertEqual(code, 2)
+        self.assertLess(len(out.splitlines()), 25)   # fits one screen
+        for command in self.mod.COMMANDS:
+            self.assertRegex(out, r'(?m)^  %s  +[A-Z]' % command)
+        for args in (['--help'], ['-h'], ['help'], ['help', 'nothing']):
+            self.assertEqual(self.run_help(*args), (0, out))
+
+    def test_command_help(self):
+        # every command describes exactly the options it takes
+        class Parsed(Exception):
+            pass
+
+        def parsed(argv, spec):
+            raise Parsed(set(spec))
+        self.assertEqual(set(self.mod.HELP), set(self.mod.COMMANDS))
+        for command, fn in self.mod.COMMANDS.items():
+            with self.subTest(command=command):
+                with mock.patch.object(self.mod, 'parse_args', parsed), self.assertRaises(Parsed) as e:
+                    fn([])
+                code, out = self.run_help(command, '--help')
+                self.assertEqual(code, 0)
+                self.assertIn('\nUsage: alt-agent %s' % command, out)
+                self.assertIn('\n  -h, --help ', out)
+                self.assertEqual(set(re.findall(r'(?m)^ +(--?[a-z-]+)(?! *,)', out)) - {'-h'}, e.exception.args[0])
+                self.assertEqual(self.run_help(command, '-h'), (0, out))
+                self.assertEqual(self.run_help('help', command), (0, out))
 
 
 class ClaudeAdapterTest(unittest.TestCase):

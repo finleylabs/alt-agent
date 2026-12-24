@@ -13,7 +13,7 @@ description: >-
 
 # alt-agent
 
-`alt-agent` sends a question, task, or review request to a separately configured peer agent. It does not forward your conversation with the user: the peer receives only what is sent in each round and whatever it accesses through its own tools and environment. On success, stdout holds a header line (`[<task id>] done ...`), the peer's reply verbatim, optional `note:` line(s) (e.g. the size of `--context` attachments, warnings, or unconfirmed process exit), a `tokens:` line with the round's token use per model (if the peer reported it; `cached` is the share of the input served from the prompt cache), and `rounds: k/N`.
+`alt-agent` sends a question, task, or review request to a separately configured peer agent. It does not forward your conversation with the user: the peer receives only what is sent in each round and whatever it accesses through its own tools and environment. On success, stdout holds a header line (`[<task id>] done ...`), the peer's reply verbatim, optional `note:` line(s) (e.g. the size of `--context` attachments, warnings, or unconfirmed process exit), a `tokens:` line with the round's token use per model (if the peer reported it; `cached` is the part of the input served from the prompt cache), and `rounds: k/N`.
 
 ## Invocation and environment
 

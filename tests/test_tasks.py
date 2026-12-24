@@ -150,8 +150,8 @@ class ModelTest(unittest.TestCase):
             ('codex', 'small', 1, {'rounds': 1, 'input': 500, 'cached': 0, 'output': 5}),      # for both
             ('opus', '(no token count)', 1, None)])
         text = T.stats_text(pairs, 30, NOW)
-        self.assertRegex(text, r'\ncodex +big +2 +3\.5k +68\.6% +35\n +small +1 +500 +0\.0% +5\nopus ')
-        self.assertRegex(text, r'\ntotal +3 +4\.0k +60\.0% +40\n')
+        self.assertRegex(text, r'\ncodex +big +2 +3\.5k +35 +2\.4k +68\.6%\n +small +1 +500 +5 +0 +0\.0%\nopus ')
+        self.assertRegex(text, r'\ntotal +3 +4\.0k +40 +2\.4k +60\.0%\n')
         self.assertNotIn('(unknown)', text)
         self.assertEqual(T.percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.9), 9)
 
@@ -167,9 +167,9 @@ class ModelTest(unittest.TestCase):
                         (meta('g', usage='x'), {}),
                         (meta('h', usage=u, models={'x\n': u, 'x': u, '\x1b': u}), {'x': {k: 2 * n for k, n in u.items()}, None: u})):
             self.assertEqual(T.round_models(m), want, m['id'])
-        self.assertEqual(T.tokens_line(meta('h', usage=u)), 'input 10 · cached 50.0% · output 1')
+        self.assertEqual(T.tokens_line(meta('h', usage=u)), 'input 10 · output 1 · cached 5 (50.0%)')
         odd = meta('i', usage={'input': 'x'}, models={'\x1b[2Jm': {'input': None}})
-        self.assertEqual(T.tokens_line(odd), '[2Jm · input 0 · cached – · output 0')
+        self.assertEqual(T.tokens_line(odd), '[2Jm · input 0 · output 0 · cached 0 (–)')
 
     def test_damaged_records(self):
         # a field that is not what it should be is left out; the other records, and the rest of this one, still count
@@ -225,11 +225,11 @@ class InfoTest(unittest.TestCase):
         self.assertRegex(info(models={'small': {'input': 1}, 'big': u}), r'(?s)\nModel +big: input 140 .*\nModel +small: input 1 ')
         b.convs = T.conversations([(Path('/x'), meta('x', profile='a-profile-with-a-long-name', usage=u,
                                                       models={'a-model-with-a-long-name-2026': u}, ago=0))])
-        for cols in (50, 100):                                  # the narrowest terminal: the name is cut, not the numbers
+        for cols, cached in ((50, ''), (63, ''), (64, ' +100'), (100, ' +100')):   # the name is cut, not the numbers
             with unittest.mock.patch.object(T.time, 'time', lambda: NOW):
                 lines = [''.join(t for t, _ in ln) for ln in b.stats_lines(cols, 40)]
             [row] = [ln for ln in lines if 'a-mod' in ln]
-            self.assertRegex(row, r' 1 +140 +71\.4% +9$')
+            self.assertRegex(row, r' 1 +140 +9%s +71\.4%%$' % cached)
             self.assertLessEqual(T.dwidth(row), cols)
 
     def test_round_that_runs_elsewhere_by_itself(self):
@@ -571,7 +571,7 @@ class ObservedStateTest(BrowserTest):
         code, raw, screens = self.drive(['t'], cols=50, rows=20)   # the narrowest size: every column still shown
         self.assertEqual(code, 0, raw[-1500:])
         stats = screens[1]
-        for col in ('Rounds', 'Cancel', 'Median', 'p90', 'Input', 'Cached', 'Output'):
+        for col in ('Rounds', 'Cancel', 'Median', 'p90', 'Input', 'Output', 'Cached', 'Hit rate'):
             self.assertIn(col, stats)
 
     def test_print_path(self):

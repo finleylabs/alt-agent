@@ -58,7 +58,7 @@
 ● Bash(alt-agent ask "Why does the cache test fail only on CI? I suspect the TZ handling in src/clock.py." --profile astra --label cache-bug)
   ⎿ [20261201-ask-a1b2c3] done  48s  profile: astra  mode: plan  label: cache-bug
     <协作 Agent 的完整回复>
-    tokens: gpt-6.3-astra · input 212k · cached 78.4% · output 2.1k
+    tokens: gpt-6.3-astra · input 212k · output 2.1k · cached 166k (78.4%)
     rounds: 1/5
 ```
 
@@ -92,6 +92,7 @@ alt-agent config edit      # 在终端中交互式编辑配置
 alt-agent doctor           # 检查配置和执行器，不调用模型
 alt-agent doctor --live    # 额外对 selectable 中的每个 profile 发起真实调用（支持时含恢复对话测试）
 alt-agent doctor --live --profile astra   # 只检查该 profile（--profile 可重复，不带 --live 时同样适用）
+alt-agent <command> --help                # 查看某个命令的选项
 ```
 
 `ask`、`review`、`wait` 支持 `--wait <seconds>`；`ask`、`review` 支持 `--async`（立即返回任务 id，之后用 `wait` 取结果；协作 Agent 在另一台机器上时，[不需要保持连接](#在另一台机器上运行的协作-agenttransport)；两者可以同时使用，如 `--async --wait 300` 会先等最多 5 分钟，期间完成则直接返回结果，否则返回任务 id，任务继续运行）、 `--mode plan|edit|auto|danger`（默认 `plan`，按轮指定）与 `--context <file>`（可重复）；`ask -f q.md` 从文件读取问题。
@@ -216,15 +217,15 @@ codex_profile = "<name>"     # codex --profile <name>
 ```text
 $ alt-agent stats
 last 30 days: 33 rounds in 19 conversations
-profile  model              rounds  input  cached  output
-astra    gpt-6.3-astra          18  12.4M   91.8%    140k
-neon     gemini-4-neon           9   6.9M   90.1%     95k
-opus     claude-opus-5-6         6   4.2M   88.5%     61k
-         claude-haiku-5-5        2   310k   72.0%    8.4k
-total                           33  23.8M   90.5%    304k
+profile  model              rounds  input  output  cached  hit rate
+astra    gpt-6.3-astra          18  12.4M    140k   11.4M     91.8%
+neon     gemini-4-neon           9   6.9M     95k    6.2M     90.1%
+opus     claude-opus-5-6         6   4.2M     61k    3.7M     88.5%
+         claude-haiku-5-5        2   310k    8.4k    223k     72.0%
+total                           33  23.8M    304k   21.5M     90.5%
 ```
 
-`input` 包含命中提示缓存的部分，`cached` 是其中的比例。`--days <n>` 设置时间范围（`0` 为全部记录），`--profile <profile>`（可重复）只看指定的 profile，`--json` 输出精确数字。每一轮的用量也会显示在 `ask`、`review`、`wait`、`status <id>` 的结果中（`tokens: ...`），以及 `alt-agent tasks` 里。
+`cached` 是 `input` 中命中提示缓存的 token 数，`hit rate` 是命中率（`cached` 占 `input` 的比例）。`--days <n>` 设置时间范围（`0` 为全部记录），`--profile <profile>`（可重复）只看指定的 profile，`--json` 输出精确数字。每一轮的用量也会显示在 `ask`、`review`、`wait`、`status <id>` 的结果中（`tokens: ...`），以及 `alt-agent tasks` 里。
 
 - 数字直接由任务记录（每轮的 `meta.json`，`record = "lean"` 下也会保留）计算得出，记录在发起任务的机器上，因此能查到多久以前取决于 `retention` 的保留时间（默认 30 天）。
 - 统计的是实际运行的模型，而不是配置里的名字：Claude 会报告每个模型各自的用量（含子 Agent），agy 会报告所用模型；一轮用了两个模型时，两行各计一轮。Codex 不报告模型名，因此取 profile 的 `model`，未设置时取 Codex 在本机的会话记录。Codex 在另一台机器上运行且 profile 未设置 `model` 时，显示为 `(unknown)`；0.7.0 之前的轮次也是如此，除非是 profile 设置了 `model` 的 Codex 或 agy。
@@ -232,7 +233,7 @@ total                           33  23.8M   90.5%    304k
 
 ### `alt-agent tasks`
 
-只读的全屏终端任务浏览器（和其他命令一样经 SSH 运行即可，不开放任何端口）。列出所有范围的对话，运行中与失败的置顶，下方预览选中的对话；打开对话可查看每一轮的回复、提示、日志与详细信息。按 `t` 查看统计：各 profile 的轮数、结果、耗时中位数与 p90、token 用量和其中命中提示缓存的比例，以及各模型的 token 用量（同 [`alt-agent stats`](#alt-agent-stats)）。浏览器只读：后台进程已不在的运行中任务、进程未确认退出的任务会列在 needs attention 中，由 `alt-agent status <id>` 或 `alt-agent cancel <id>` 处理。
+只读的全屏终端任务浏览器（和其他命令一样经 SSH 运行即可，不开放任何端口）。列出所有范围的对话，运行中与失败的置顶，下方预览选中的对话；打开对话可查看每一轮的回复、提示、日志与详细信息。按 `t` 查看统计：各 profile 的轮数、结果、耗时中位数与 p90、token 用量和缓存命中率，以及各模型的 token 用量（同 [`alt-agent stats`](#alt-agent-stats)）。浏览器只读：后台进程已不在的运行中任务、进程未确认退出的任务会列在 needs attention 中，由 `alt-agent status <id>` 或 `alt-agent cancel <id>` 处理。
 
 ## 开发与测试
 

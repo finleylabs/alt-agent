@@ -150,8 +150,13 @@ def fmt_when(t, now):
 
 
 def tokens_text(u):
-    return 'input %s · cached %s (%s) · output %s' % (fmt_tokens(num(u.get('input'))), fmt_tokens(num(u.get('cached'))),
-                                                      cached_pct(u), fmt_tokens(num(u.get('output'))))
+    return 'input %s · output %s · cached %s (%s)' % (*(fmt_tokens(num(u.get(k))) for k in ('input', 'output', 'cached')),
+                                                      cached_pct(u))
+
+
+def use_cells(u):
+    """Input, output, cached and the cache hit rate, for a table."""
+    return [fmt_tokens(u[k]) if u else '–' for k in ('input', 'output', 'cached')] + [cached_pct(u)]
 
 
 def add_use(a, b):
@@ -159,6 +164,7 @@ def add_use(a, b):
 
 
 def cached_pct(u):
+    """The cache hit rate: how much of the input was read from the prompt cache."""
     return '%.1f%%' % (100.0 * num(u.get('cached')) / num(u['input'])) if u and num(u.get('input')) else '–'
 
 
@@ -199,8 +205,7 @@ def round_models(m):
 
 def tokens_line(m):
     """A round's token use as alt-agent prints it: per model, most input first."""
-    return '; '.join(' · '.join(([name] if name else []) + ['input ' + fmt_tokens(num(u.get('input'))), 'cached ' + cached_pct(u),
-                                                            'output ' + fmt_tokens(num(u.get('output')))])
+    return '; '.join(' · '.join(([name] if name else []) + [tokens_text(u)])
                      for name, u in sorted(round_models(m).items(), key=lambda kv: -num(kv[1].get('input'))))
 
 
@@ -403,16 +408,15 @@ def stats_text(pairs, days, now):
     head = '%s: %d rounds in %d conversations' % ('last %g days' % days if days else 'all records', s['rounds'], s['conversations'])
     if not s['rounds']:
         return head
-    rows, last = [('profile', 'model', 'rounds', 'input', 'cached', 'output')], None
+    rows, last = [('profile', 'model', 'rounds', 'input', 'output', 'cached', 'hit rate')], None
     for profile, model, n, u in model_rows(s):
-        rows.append((clean(profile) if profile != last else '', model, str(n), fmt_tokens(u['input']) if u else '–',
-                     cached_pct(u), fmt_tokens(u['output']) if u else '–'))
+        rows.append((clean(profile) if profile != last else '', model, str(n), *use_cells(u)))
         last = profile
     if len(rows) > 2 and s['with_usage']:
         total = None
         for _, p in s['profiles']:
             total = add_use(total, p['usage'] or {})
-        rows.append(('total', '', str(s['rounds']), fmt_tokens(total['input']), cached_pct(total), fmt_tokens(total['output'])))
+        rows.append(('total', '', str(s['rounds']), *use_cells(total)))
     return '\n'.join([head] + table(rows, left=2) + ['note: ' + x for x in stats_notes(s)])
 
 
@@ -974,7 +978,7 @@ class Browser:
     def stats_tables(s, cols):
         """The per-profile table, split into several (outcomes, durations, tokens) when the terminal is too narrow
         for one, and a group into pieces when even it does not fit."""
-        groups = [('Rounds', 'Done', 'Failed', 'Cancel'), ('Median', 'p90'), ('Input', 'Cached', 'Output')]
+        groups = [('Rounds', 'Done', 'Failed', 'Cancel'), ('Median', 'p90'), ('Input', 'Output', 'Cached', 'Hit rate')]
         pw = max(8, min(14, max(dwidth(p) for p, _ in s['profiles']) + 1))
         fits = max(1, (cols - 5 - pw) // 9)   # columns of 9 per table
         tables, cur = [], []
@@ -992,8 +996,8 @@ class Browser:
             durs, u = p['durations'], p['usage']
             return {'Rounds': str(p['rounds']), 'Done': str(p['done']), 'Failed': str(p['failed']),
                     'Cancel': str(p['cancelled']), 'Median': fmt_dur(statistics.median(durs)) if durs else '–',
-                    'p90': fmt_dur(percentile(durs, 0.9)) if durs else '–', 'Input': fmt_tokens(u['input']) if u else '–',
-                    'Cached': cached_pct(u), 'Output': fmt_tokens(u['output']) if u else '–'}
+                    'p90': fmt_dur(percentile(durs, 0.9)) if durs else '–',
+                    **dict(zip(groups[-1], use_cells(u)))}
 
         out = []
         for i, heads in enumerate(tables):
@@ -1006,19 +1010,22 @@ class Browser:
 
     @staticmethod
     def model_table(s, cols):
-        """Token use per profile and model; the profile and model columns shrink to fit."""
+        """Token use per profile and model; the profile and model columns shrink to fit. A narrow terminal has no room
+        for the cached tokens: the hit rate tells them."""
         rows = [r for r in model_rows(s) if r[3]]
-        w = 9 if cols >= 60 else 8   # of a number
-        room = cols - 3 - 7 - 3 * w
+        columns = [(0, 'Input', 9), (1, 'Output', 9), (2, 'Cached', 9), (3, 'Hit rate', 9)] if cols >= 64 else [
+            (0, 'Input', 8), (1, 'Output', 7), (3, 'Hit rate', 9)]
+        room = cols - 3 - 7 - sum(w for _, _, w in columns)
         pw = max(8, min(14, room - 8, max(dwidth(r[0]) for r in rows) + 1))
         mw = max(8, min(room - pw, max(dwidth(r[1]) for r in rows) + 1))
 
-        def line(profile, model, *numbers):
-            return '  ' + pad(profile, pw - 1) + ' ' + pad(model, mw - 1) + ' ' + ''.join(pad(x, 7 if i == 0 else w, right=True)
-                                                                      for i, x in enumerate(numbers))
-        out = [[(line('Profile', 'Model', 'Rounds', 'Input', 'Cached', 'Output'), 'head')]]
+        def line(profile, model, n, cells):
+            return '  ' + pad(profile, pw - 1) + ' ' + pad(model, mw - 1) + ' ' + pad(n, 7, right=True) + ''.join(
+                pad(x, w, right=True) for x, (_, _, w) in zip(cells, columns))
+        out = [[(line('Profile', 'Model', 'Rounds', [head for _, head, _ in columns]), 'head')]]
         for profile, model, n, u in rows:
-            out.append([(line(profile, model, str(n), fmt_tokens(u['input']), cached_pct(u), fmt_tokens(u['output'])), '')])
+            cells = use_cells(u)
+            out.append([(line(profile, model, str(n), [cells[i] for i, _, _ in columns]), '')])
         return out
 
     def stats_key(self, k):
