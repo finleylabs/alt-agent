@@ -1340,7 +1340,7 @@ class AltAgentTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [conv] = list((self.home / 'conversations').glob('*.json'))
         before = conv.read_text()
-        for field, changed in (('command', base.replace(str(fake), str(other))), ('model', base.replace('m1', 'm2')),
+        for field, changed in (('command', base.replace(str(fake), str(other))), ('model', base.replace('"m1"', '"m2"')),
                                ('args', base.replace('["--a"]', '["--a", "--b"]')),
                                ('model, args', 'command = "%s"\n' % fake)):
             self.write_config(self.claude_config(changed))
