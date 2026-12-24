@@ -892,7 +892,7 @@ HOST_HELP = ('host: a Host from your ssh config, or user@host (ssh runs without 
 ROOT_HELP = ('workdir_root: the directory there that holds your projects and worktrees, e.g. /srv/code; --workdir must lie '
              'under it and may be relative to it (empty: any directory)')
 OFFLINE_HELP = ('offline limit: how long a round submitted with --async goes on there without contact with this machine, '
-                'e.g. 30m or 2h; at least 2m (0: no --async rounds there; empty: 2h)')
+                'e.g. 30m or 2h; at least 2m (0: no --async rounds there; empty: 2h). ask --offline-limit sets it for one round')
 
 
 def modes_there(p):

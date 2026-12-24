@@ -102,7 +102,8 @@ context_warn = "100KB"       # for profiles with files = "none": a note when one
 # type         = "ssh"
 # host         = "devbox"              # a Host from your ssh config (or user@host)
 # workdir_root = "/srv/code"           # optional: --workdir must lie under it; a relative --workdir is resolved against it
-# offline_limit = "2h"                 # optional: how long an --async round goes on there without contact ("0": no --async)
+# offline_limit = "2h"                 # optional: how long an --async round goes on there without contact ("0": no --async);
+#                                      # ask --offline-limit sets another limit for one round
 # [profiles.sol-devbox]
 # executor  = "codex"
 # transport = "devbox"

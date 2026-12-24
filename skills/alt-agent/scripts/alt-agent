@@ -3,7 +3,7 @@
 
 Usage:
   alt-agent ask "<question>" (--profile <profile> [--workdir <dir>] | --resume <id|label|last>) [-f q.md]
-                [--context <file>]... [--mode <mode>] [--label <name>] [--async] [--wait <sec>]
+                [--context <file>]... [--mode <mode>] [--label <name>] [--async [--offline-limit <time>]] [--wait <sec>]
   alt-agent review --goal "<goal>" [<path>...] (--profile <profile> [--workdir <dir>] | --resume <id|label|last>)
                    [--base <ref>] [--context <file>]... [--mode <mode>] [--label <name>] [--async] [--wait <sec>]
   alt-agent wait <id|label|last> [--wait <sec>]
@@ -20,7 +20,8 @@ status); a resume keeps the conversation's profile.
 Each round sets its own mode; a resume does not inherit it.
 --async submits the round and returns its task id at once (unless --wait says otherwise); collect the result with
 wait. On another machine such a round also goes on when the connection is lost, for up to the transport's
-offline_limit (default 2h) without contact; without --async it is stopped there. Set per round, like --mode.
+offline_limit (default 2h) without contact, or --offline-limit (e.g. 30m, 6h; at least 2m) for this round; without
+--async it is stopped there. Set per round, like --mode.
 The helper runs in the root of the git work tree containing the current directory, or else in the current
 directory, or in --workdir; a resume runs where its conversation started. A profile with a transport runs on another
 machine: a new conversation there names its working directory with --workdir (ask only).
@@ -245,7 +246,8 @@ context_warn = "100KB"       # for profiles with files = "none": a note when one
 # type         = "ssh"
 # host         = "devbox"              # a Host from your ssh config (or user@host)
 # workdir_root = "/srv/code"           # optional: --workdir must lie under it; a relative --workdir is resolved against it
-# offline_limit = "2h"                 # optional: how long an --async round goes on there without contact ("0": no --async)
+# offline_limit = "2h"                 # optional: how long an --async round goes on there without contact ("0": no --async);
+#                                      # ask --offline-limit sets another limit for one round
 # [profiles.sol-devbox]
 # executor  = "codex"
 # transport = "devbox"
@@ -895,11 +897,25 @@ def check_files(prof, tier):
 
 
 def check_async(prof, opts):
-    """--async on another machine is the user's to allow: offline_limit = "0" refuses it."""
-    t = prof.get('transport')
+    """How long an --async round on another machine goes on without contact: --offline-limit, else the transport's
+    offline_limit. --async there is the user's to allow: offline_limit = "0" refuses it, whatever the round asks for."""
+    t, own = prof.get('transport'), opts.get('--offline-limit')
+    if own is not None and not opts.get('--async'):
+        raise Refuse('--offline-limit applies only to a round submitted with --async')
     if opts.get('--async') and t and not t['offline_limit']:
         raise Refuse('transport %s allows no --async rounds (offline_limit = "0" in the config): leave --async out; the '
                      'round then depends on the connection to %s' % (t['name'], t['host']))
+    if own is None:
+        return t['offline_limit'] if t else None
+    if not t:
+        raise Refuse('--offline-limit is for a round on another machine, and profile %r runs on this one: leave it out' % prof['name'])
+    try:
+        limit = parse_duration(own, '')
+    except Refuse:
+        raise Refuse('--offline-limit is not a valid duration: %r (e.g. 30m, 6h)' % own)
+    if limit < 120:
+        raise Refuse('--offline-limit must be at least 2m')
+    return limit
 
 
 def pick_profile(cfg, requested):
@@ -3348,11 +3364,11 @@ def check_encodable(text):
         raise Refuse('the request contains text that is not valid UTF-8 (for example a file name with invalid bytes)')
 
 
-def remote_record(prof, workdir, meta):
-    """meta's remote: where a round runs, and for an --async one how long it goes on without contact."""
+def remote_record(prof, workdir, meta, limit):
+    """meta's remote: where a round runs, and for an --async one how long it goes on without contact (see check_async)."""
     t = prof['transport']
     return {'host': t['host'], 'workdir': workdir,
-            **({'limit': OFFLINE_LIMIT or t['offline_limit'] or 7200} if meta.get('async') else {})}
+            **({'limit': OFFLINE_LIMIT or limit} if meta.get('async') else {})}
 
 
 def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, contexts=()):
@@ -3378,7 +3394,7 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
         prof = pick_profile(cfg, opts.get('--profile'))
         check_mode(prof, mode)
         check_files(prof, tier)
-        check_async(prof, opts)
+        limit = check_async(prof, opts)
         workdir, remote = task_workdir(ctx, prof, opts.get('--workdir'))
         check_encodable(str(workdir))
         preflight(prof, workdir)   # early, before the slow work; again just before publication
@@ -3396,7 +3412,7 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
         if prof['files'] == 'none':
             meta['files'] = 'none'
         if remote:
-            meta['remote'] = remote_record(prof, workdir, meta)
+            meta['remote'] = remote_record(prof, workdir, meta, limit)
         if state is not None:
             meta['executor_state'] = state
         with state_lock():   # the id is unique once the task is published
@@ -3431,7 +3447,7 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
     # early, before the slow work (the review target, the executor's probe with the profile as it is now); checked
     # again under the lock
     now_prof = check_resume_profile(cfg, tier, base['mode'], prev, resume_snapshot(prev, last_round_meta(key)))
-    check_async(now_prof, opts)
+    limit = check_async(now_prof, opts)
     prepared = prepare(workdir) if prepare else None   # slow work, outside the lock
     state = executor_state(now_prof, base['mode'], workdir)
     # Potentially slow death detection and reaping happen outside the state lock; inside it only a quick
@@ -3449,16 +3465,17 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
             if conv and conv.get('last_task') and conv['last_task'] not in refreshed:
                 continue
             tdir, log = _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, sid, executor, key, conv,
-                                              state)
+                                              state, limit)
         dispatch(tdir, log)
         return tdir
     raise Refuse('this conversation\'s state keeps changing; try again later')
 
 
-def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, sid, executor, key, conv, state=None):
+def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, sid, executor, key, conv, state=None,
+                          limit=None):
     """The caller holds the state lock, and the conversation's last round was refreshed outside the lock. The
     final check, the round reservation and the publication happen under that one lock; returns (task dir, log).
-    state: executor_state, worked out before the lock."""
+    state: executor_state, worked out before the lock. limit: see check_async."""
     if not conv:
         raise Refuse('this conversation\'s record is missing or past retention; start a new conversation')
     if not isinstance(conv.get('rounds'), int) or not TASK_ID_RE.match(str(conv.get('last_task') or '')):
@@ -3498,7 +3515,7 @@ def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, s
     if prof['files'] == 'none':
         meta['files'] = 'none'
     if prev.get('remote'):
-        meta['remote'] = remote_record(prof, prev['remote']['workdir'], meta)
+        meta['remote'] = remote_record(prof, prev['remote']['workdir'], meta, limit)
     if state is not None:
         meta['executor_state'] = state
     tdir, log = publish_task(tid, tier, meta, prompt)
@@ -3520,7 +3537,8 @@ def check_label(label):
 
 def cmd_ask(argv):
     opts, rest = parse_args(argv, {'-f': 'value', '--context': 'multi', '--profile': 'value', '--label': 'value',
-                                   '--mode': 'value', '--resume': 'value', '--wait': 'value', '--workdir': 'value', '--async': 'flag'})
+                                   '--mode': 'value', '--resume': 'value', '--wait': 'value', '--workdir': 'value', '--async': 'flag',
+                                   '--offline-limit': 'value'})
     cfg = load_config()
     check_mode_name(opts)
     wait_s = wait_seconds(opts, cfg)

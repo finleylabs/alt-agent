@@ -1997,6 +1997,9 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('ask', 'y', '--async', '--wait', '20')   # --wait still decides how long this call waits
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.run_tool('ask', 'x', '--async=no').returncode, 2)
+        r = self.run_tool('ask', 'x', '--async', '--offline-limit', '6h')
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('--offline-limit is for a round on another machine', r.stderr)
         target = self.proj / 'a.txt'
         target.write_text('x')
         self.assertEqual(self.run_tool('review', '--goal', 'g', str(target), '--async').returncode, 3)
@@ -2329,6 +2332,32 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('ask', 'x', '--resume', 'k', '--async', '--wait', '30', env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.meta(self.task_id(r.stdout))['remote']['limit'], 1800)
+
+    def test_async_limit_for_one_round(self):
+        env = self.remote_profile(transport='offline_limit = "30m"\n')
+        new = ('ask', 'x', '--profile', 'rx', '--workdir', 'repo')
+        for args, why in (((*new, '--offline-limit', '6h'), 'applies only to a round submitted with --async'),
+                          ((*new, '--async', '--offline-limit', '1m'), 'must be at least 2m'),
+                          ((*new, '--async', '--offline-limit', '0'), 'must be at least 2m'),
+                          ((*new, '--async', '--offline-limit', 'long'), "--offline-limit is not a valid duration: 'long'")):
+            r = self.run_tool(*args, env=env)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(why, r.stderr)
+        self.assertEqual(self.task_dirs(), [])
+        # it may be above the transport's limit or below it, and the next round is back at the transport's
+        tid, pid, held = self.async_round('--offline-limit', '6h', transport='offline_limit = "30m"\n')
+        self.assertEqual(self.meta(tid)['remote']['limit'], 6 * 3600)
+        self.assertIn('goes on for up to 6h without contact', self.run_tool('status', tid, env=held).stdout)
+        self.go()
+        self.check_result(tid, held)
+        for args, limit in ((('--offline-limit=5m',), 300), ((), 1800)):
+            r = self.run_tool('ask', 'x', '--resume', 'as', '--async', '--wait', '30', *args, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(self.meta(self.task_id(r.stdout))['remote']['limit'], limit)
+        self.remote_profile(transport='offline_limit = "0"\n')       # the user's refusal stands
+        r = self.run_tool(*new, '--async', '--offline-limit', '6h', env=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('transport dev allows no --async rounds', r.stderr)
 
     def test_async_doctor(self):
         env = self.remote_profile()
