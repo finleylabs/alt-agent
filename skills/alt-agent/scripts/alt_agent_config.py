@@ -40,7 +40,8 @@ COMMENT = re.compile(r'^(\s*)#\s?')
 # agent -> the example profile in the default config it starts from
 AGENTS = {'codex': 'astra', 'claude': 'opus', 'agy': 'hydrogen', 'pi': 'deepseek', 'other': 'my-cli'}
 NATIVE = ('codex', 'claude', 'agy')   # agents with their own executor (model and args fields)
-REMOTE = ('codex', 'claude')          # agents that can run through a transport
+REMOTE = NATIVE                       # agents that can run through a transport
+REMOTE_MODES = {'agy': ('plan', 'danger')}   # those that take only some modes there
 TEXT_FIELDS = ('command', 'resume', 'model', 'codex_profile', 'transport', 'note')
 MODES = ('plan', 'edit', 'auto', 'danger')
 RESUMED_NOTE = 'note: conversations started before this change can no longer be resumed'
@@ -892,6 +893,11 @@ ROOT_HELP = ('workdir_root: the directory there that holds your projects and wor
              'under it and may be relative to it (empty: any directory)')
 
 
+def modes_there(p):
+    """The modes a profile may take where it runs."""
+    return REMOTE_MODES.get(p.get('executor'), MODES) if p.get('transport') else MODES
+
+
 def unused(base, names):
     """base, or base-2, base-3, ... when taken."""
     name, n = base, 2
@@ -1224,7 +1230,7 @@ class UI:
             adding = len(rows) - 1
             transports = list(self.transports())
             rows += [('', '', False)] + [(n, self.transport_text(n), True) for n in transports]
-            rows.append(('+ add transport', 'another machine for codex and claude profiles to run on, over ssh', True))
+            rows.append(('+ add transport', 'another machine for codex, claude and agy profiles to run on, over ssh', True))
             title = 'alt-agent config  %s%s' % (self.path, '  (modified)' if self.dirty() else '')
             k, cur = self.choose(title, rows, cur, buttons=('Save', 'Exit'))
             if k == 'exit':
@@ -1320,6 +1326,8 @@ class UI:
                 items.append(('codex profile', str(p.get('codex_profile') or '(none: codex\'s base config)'), 'codex_profile'))
             if kind in REMOTE or 'transport' in p:   # where it is refused, shown to clear it
                 items.append(('transport', str(p.get('transport') or '(none: runs on this machine)'), 'transport'))
+            if kind in NATIVE:
+                items.append(('command', p.get('command') or '(%s on PATH%s)' % (kind, ' there' if remote else ''), 'executable'))
             items.append(('note', str(p.get('note', '')), 'note'))
             if not remote:
                 items.append(('files', 'none (cannot see local files)' if p.get('files') == 'none' else 'local', 'files'))
@@ -1328,9 +1336,8 @@ class UI:
             if p.get('executor') in NATIVE:
                 modes = p.get('modes')
                 items += [('modes', ', '.join(map(str, modes)) if isinstance(modes, list) and modes else
-                           'all (%s)' % ', '.join(MODES) if modes is None else show_value(modes), 'allowed_modes'),
-                          ('args', show_value(p.get('args', [])), 'args'),
-                          ('binary', p.get('command') or '(%s on PATH%s)' % (kind, ' there' if remote else ''), 'binary')]
+                           'all (%s)' % ', '.join(modes_there(p)) if modes is None else show_value(modes), 'allowed_modes'),
+                          ('args', show_value(p.get('args', [])), 'args')]
             else:
                 items += [('command', str(p.get('command', '')), 'command'),
                           ('resume', str(p.get('resume') or '(none: cannot resume)'), 'resume'),
@@ -1382,16 +1389,22 @@ class UI:
             if v is not None and (v.strip() or None) != p.get('codex_profile'):   # also clears an invalid ""
                 self.set(name, 'codex_profile', v.strip() or None)
         elif field == 'allowed_modes':
-            current = p.get('modes') if isinstance(p.get('modes'), list) else list(MODES)
-            r = self.checklist('modes: the modes the AI may choose for %s with --mode' % name, list(MODES),
-                               [m for m in MODES if m in current])
+            offered = modes_there(p)
+            current = p.get('modes') if isinstance(p.get('modes'), list) else offered
+            r = self.checklist('modes: the modes the AI may choose for %s with --mode' % name, list(offered),
+                               [m for m in offered if m in current])
             if r is not None:
                 if not r:
                     self.msg = 'keep at least one mode'
                 else:
-                    self.set(name, 'modes', None if set(r) == set(MODES) else [m for m in MODES if m in r])
-        elif field == 'binary':
-            v = self.ask('binary: the executable to run (empty: %s on PATH)' % p['executor'], str(p.get('command') or ''))
+                    # all of them needs no list, except where fewer than all are offered: a list there keeps
+                    # limiting the profile when it moves to this machine
+                    every = set(r) == set(offered) and (offered == MODES or p.get('modes') is None)
+                    self.set(name, 'modes', None if every else [m for m in offered if m in r])
+        elif field == 'executable':
+            v = self.ask('command: the %s executable to run%s' % (p['executor'], (
+                ' on that machine, best its full path there, e.g. ~/.local/bin/%s (empty: %s on its PATH)' if p.get('transport') else
+                ', a path or a name on PATH (empty: %s)').replace('%s', p['executor'])), str(p.get('command') or ''))
             if v is not None:
                 self.set(name, 'command', v.strip() or None)
         elif field in ('args', 'modes'):
@@ -1482,7 +1495,10 @@ class UI:
         effort = codex_effort(args or []) if kind == 'codex' else flag_value(args or [], '--effort', kind) if kind == 'agy' else None
         allowed = effort_levels(models, value) if kind in ('codex', 'agy') else []
         # agy refuses --effort with a model that takes none or names its own (typed in): cleared then too
-        if effort and (allowed or not value or kind == 'agy') and effort not in allowed:
+        refused = (allowed or not value or kind == 'agy') and effort not in allowed
+        if p.get('transport'):   # the levels there are unknown, which is no reason to drop one: only a sure conflict
+            refused = kind == 'agy' and agy_effort_suffix(value)
+        if effort and refused:
             # the override would be rejected with this model (or, with no model and no catalog, cannot be checked):
             # clear it in the same edit, and say so
             def both():
@@ -1502,6 +1518,16 @@ class UI:
     def pick_effort(self, name, p, kind, binary):
         if kind == 'agy' and agy_effort_suffix(model_of(p, kind)):
             self.msg = ('the model %s names its own effort; pick its base model to set one' % model_of(p, kind))
+            return
+        if kind in NATIVE and p.get('transport'):   # nothing here knows that machine's levels
+            v = self.ask('effort: the reasoning effort for %s, e.g. low, medium, high (its levels depend on the model on that '
+                         'machine; empty: the default)' % name, effort_of(p, kind) or '')
+            if v is not None and (v.strip() or None) != effort_of(p, kind):
+                if str_args(p) is None:
+                    self.msg = 'args must be an array of strings before an effort can be set'
+                else:
+                    self.set(name, 'args', codex_with_effort(str_args(p), v.strip() or None) if kind == 'codex' else
+                             with_flag(str_args(p), '--effort', v.strip() or None, kind))
             return
         models, efforts, err, source = self.catalog(kind, binary, p)
         default = None
@@ -1618,7 +1644,7 @@ class UI:
                      ('', '', None), ('rename', '', 'rename'), ('remove transport', '', 'remove')]
             title = 'transport %s  -  %s  -  %s' % (
                 name, t.get('type'), 'used by %s (alt-agent doctor checks it)' % ', '.join(users) if users else
-                'not used yet: choose it as the transport of a codex or claude profile')
+                'not used yet: choose it as the transport of a codex, claude or agy profile')
             k, cur = self.choose(title, [(a, b, c is not None) for a, b, c in items], cur)
             if k != 'enter':
                 return
@@ -1690,7 +1716,7 @@ class UI:
         if able:
             rows += [(n, self.transport_text(n), True) for n in names] + [('+ add transport', '', True)]
         title = 'transport: where %s runs' % name if able else \
-            'transport: only codex and claude profiles can have one; choose (this machine) to remove it from %s' % name
+            'transport: only codex, claude and agy profiles can have one; choose (this machine) to remove it from %s' % name
         k, i = self.choose(title, rows, names.index(current) + 1 if current in names else 0)
         if k != 'enter':
             return
@@ -1699,7 +1725,9 @@ class UI:
             return
         new = added[0] if added else names[i - 1] if i else None
         drop = bool(new) and 'files' in p   # it says whether the helper sees this machine's files: refused with a transport
-        if new == current and not added and not drop:
+        modes, there = p.get('modes'), modes_there({**p, 'transport': new})
+        cap = isinstance(modes, list) and any(m not in there for m in modes)   # e.g. edit for agy: refused there
+        if new == current and not added and not drop and not cap:
             return
         def change():   # everything, or nothing
             staged = Editor(self.ed.text())
@@ -1711,11 +1739,14 @@ class UI:
                 staged.set(name, 'transport', new)
             if drop:
                 staged.unset(name, 'files')
+            if cap:   # never more than it had: plan alone if nothing is left
+                staged.set(name, 'modes', [m for m in there if m in modes] or ['plan'])
             self.ed.lines = staged.lines
-        label = '%sprofiles.%s.transport %s%s' % ('added transport %s, ' % new if added else '', name,
-                                                  '= ' + toml_str(new) if new else 'removed', ', files removed' if drop else '')
+        label = '%sprofiles.%s.transport %s%s%s' % (
+            'added transport %s, ' % new if added else '', name, '= ' + toml_str(new) if new else 'removed',
+            ', files removed' if drop else '', ', modes limited to what %s takes there' % kind_of(p) if cap else '')
         if self.do(label, change) and able and bool(new) != bool(current):
-            self.msg = '; '.join(filter(None, ['check binary: it is now looked up on %s' % (
+            self.msg = '; '.join(filter(None, ['check command: it is now looked up on %s' % (
                 'that machine (best its full path there)' if new else 'this machine'), self.msg]))
 
     def remove_transport(self, name, users):

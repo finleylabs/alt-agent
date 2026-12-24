@@ -76,7 +76,7 @@ if sys.version_info < (3, 11):
     sys.exit('alt-agent requires Python 3.11 or later (it uses the standard library tomllib)')
 import tomllib  # noqa: E402
 
-VERSION = '0.5.1'
+VERSION = '0.5.2'
 SELF = os.path.abspath(__file__)
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_RUNNING = 0, 1, 2, 3
 FINAL = ('done', 'failed', 'cancelled')
@@ -226,14 +226,15 @@ context_warn = "100KB"       # for profiles with files = "none": a note when one
 # files    = "none"
 # note     = "Remote, no tools: cannot see local files or run commands; send what it needs in the question or with --context. Open-ended planning and writing. E.g. developing alternatives, comparing architecture trade-offs, turning rough notes into a reasoned brief. Speed: medium. Capability: high. Rule-following: highest. A different family from astra and sol."
 
-# A codex (or claude) helper on another machine, working on the files there: [transports.<name>] says how to reach
+# A codex (or claude or agy) helper on another machine, working on the files there: [transports.<name>] says how to reach
 # it (ssh to a host from your ssh config; BatchMode fails at once instead of asking for a password), and a profile
 # with transport = "<name>" runs there. A new conversation names its working directory there with --workdir (an
 # absolute path, one under ~, or one relative to workdir_root, which also limits it); only ask, no review. command is
 # the executor on that host (a non-login shell may not have it on PATH, so give its full path); codex_profile and
 # its file are looked up there. Cancelling, this side going away, or 2 minutes without a heartbeat (e.g. this machine
 # sleeps) stops the helper's whole process group there, and alt-agent confirms it over ssh; until it can, the round
-# stays pending and cannot be resumed. The host needs a POSIX login shell; see the README for the tools it needs.
+# stays pending and cannot be resumed. The host needs a POSIX login shell; see the README for the tools it needs. An
+# agy helper there takes --mode plan and danger only.
 # [transports.devbox]
 # type         = "ssh"
 # host         = "devbox"              # a Host from your ssh config (or user@host)
@@ -759,8 +760,8 @@ def validate_config(raw, source):
             if 'codex_profile' in p and p['executor'] != 'codex':
                 bad('profiles.%s.codex_profile applies only to codex profiles' % name)
             if 'transport' in p:
-                if p['executor'] not in ('codex', 'claude'):
-                    bad('profiles.%s.transport is supported for codex and claude profiles only' % name)
+                if p['executor'] not in ('codex', 'claude', 'agy'):
+                    bad('profiles.%s.transport is supported for codex, claude and agy profiles only' % name)
                 if p['transport'] not in transports:
                     bad('profiles.%s.transport refers to a nonexistent transport %r (define [transports.%s])'
                         % (name, p['transport'], p['transport']))
@@ -793,6 +794,8 @@ def validate_config(raw, source):
                 'model': p.get('model'), 'codex_profile': p.get('codex_profile'), 'args': args, 'transport': transport,
                 'files': 'remote' if transport else p.get('files', 'local'),
                 'version': p.get('version', ''), 'note': p.get('note', '')}
+        if transport and not prof['modes'] and hasattr(ADAPTERS[p['executor']], 'REMOTE_MODES'):
+            prof['modes'] = list(ADAPTERS[p['executor']].REMOTE_MODES)   # not all four there
         err = ADAPTERS[p['executor']].validate(prof)
         if err:
             bad('profiles.%s: %s' % (name, err))
@@ -1068,6 +1071,10 @@ leader || { echo "the remote shell does not lead its own process group, so stopp
 [ -L "$base" ] && { echo "$base is a symbolic link"; exit 3; }
 echo ok
 """
+QUERY_SCRIPT = REMOTE_COMMON + r"""
+wd=$(home "$1") b=$(home "$2"); shift 2
+cd -- "$wd" && exec "$b" "$@"
+"""
 DOCTOR_SCRIPT = REMOTE_COMMON + r"""
 b=$(home "$1") ex=$2 cp=$3 root=$(home "$4")
 ok() { echo "ok $*"; }
@@ -1218,6 +1225,9 @@ def remote_doctor(prof):
     if rc is None or rc == 255:
         return [(False, ssh_failure(t, err or out))]
     res = [(ln.startswith('ok '), ln.split(' ', 1)[1]) for ln in out.splitlines() if ln.startswith(('ok ', 'fail '))]
+    checks = getattr(ADAPTERS[prof['executor']], 'checks', None)
+    if checks and any(ok and what.startswith('executable ') for ok, what in res):   # what the executor's own output says
+        res += checks(prof)
     if not res:
         return [(False, 'ssh to %s (transport %s) ran no checks (exit code %s; is the login shell there a POSIX shell?): %s'
                  % (t['host'], t['name'], rc, (err or out or 'no output')[-300:]))]
@@ -1960,8 +1970,13 @@ class AgyAdapter:
     working directory in edit and /tmp; without it they deny commands, as proceed-in-sandbox would ask for each one.
     A request to leave the sandbox needs approval, so it ends the round (no rule denies only that). Whether the
     sandbox is available is probed when the round is submitted (round_state) and recorded in it, so the prompt and
-    the settings agree. agy's own plan mode is not read-only and accept-edits writes anywhere: neither is used."""
+    the settings agree. agy's own plan mode is not read-only and accept-edits writes anywhere: neither is used.
 
+    On another machine (transport) a round takes plan, which is the same there, or danger. Its settings go on agy's
+    command line, as that machine has no task directory: they are the adapter's own and hold nothing secret, since a
+    profile's --settings is refused with a transport."""
+
+    REMOTE_MODES = ('plan', 'danger')
     REVIEW = {'agentMode': '', 'toolPermission': 'request-review', 'allowNonWorkspaceAccess': True}
     SANDBOX = {'agentMode': '', 'toolPermission': 'proceed-in-sandbox', 'allowNonWorkspaceAccess': True,
                'enableTerminalSandbox': True}
@@ -2052,19 +2067,28 @@ class AgyAdapter:
         return flags, out
 
     @classmethod
+    def query(cls, prof, args, timeout=30, cwd=None):
+        """(exit code, stdout, stderr) of an agy command that calls no model, run where the profile's rounds run (without
+        cwd: here, or in the home directory there, as doctor reports a missing workdir_root by itself)."""
+        argv = [prof.get('command') or 'agy', *args]
+        t = prof.get('transport')
+        if t:
+            return remote_capture(t, QUERY_SCRIPT, [cwd or '~', *argv], timeout=timeout + 15)
+        return run_capture(argv, timeout=timeout, cwd=cwd)
+
+    @classmethod
     def sandbox_available(cls, prof, cwd=None):
         """(available, the reason it is not or None), as agy decides whether Auto mode can run: /config with --mode
         auto (slash commands enabled, as a saved disableSlashCommands would send it to the model), the reply checked
         to be the config report. A failed probe counts as unavailable."""
-        rc, out, err = run_capture([prof.get('command') or 'agy', *cls.dir_args(prof.get('args') or []), '--mode', 'auto',
-                                    '--settings', '{"disableSlashCommands": false}', '--output-format', 'json', '-p',
-                                    '/config'], timeout=30, cwd=cwd)
+        rc, out, err = cls.query(prof, [*cls.dir_args(prof.get('args') or []), '--mode', 'auto', '--settings',
+                                        '{"disableSlashCommands": false}', '--output-format', 'json', '-p', '/config'], cwd=cwd)
         if rc != 0:
             lines = (err or out).strip().splitlines()
             return False, 'the probe failed: %s%s' % ('agy did not run' if rc is None else 'agy exit code %s' % rc,
                                                       ': ' + lines[-1][:300] if lines else '')
         try:
-            data = json.loads(out)
+            data = json.loads(out[max(0, out.find('{')):])   # a login shell elsewhere may print something first
         except ValueError:
             data = None
         if not (isinstance(data, dict) and data.get('status') == 'SUCCESS'
@@ -2102,6 +2126,13 @@ class AgyAdapter:
     @classmethod
     def validate(cls, prof):
         value, rest = cls.split_settings(prof.get('args') or [])
+        if prof.get('transport'):
+            other = [m for m in prof.get('modes') or () if m not in cls.REMOTE_MODES]
+            if other:
+                return 'modes: with a transport, agy profiles support %s only (not %s)' % (' and '.join(cls.REMOTE_MODES), ', '.join(other))
+            if value is not None:
+                return ('args: --settings cannot be used with a transport (it would show on the command line there, and may '
+                        'hold e.g. a proxy password); put it in agy\'s own settings on that machine')
         if '--' in rest:
             return 'args: a bare -- would make the arguments the adapter adds after it no options; remove it'
         owned = sorted({'-' * min(len(n), 2) + n for n in map(cls.flag_name, rest) if n in cls.OWNED})
@@ -2142,19 +2173,23 @@ class AgyAdapter:
 
     @classmethod
     def doctor(cls, prof):
-        """Returns [(passed, description)]. No model call: the sign-in is checked with agy usage, the terminal
-        sandbox (which plan, edit and auto depend on) with /config."""
-        out, binary, found = doctor_executable(prof, 'agy')
-        if not found:
-            return out
-        rc, text, help_err = run_capture([binary, '--help'])
-        text += help_err   # agy prints its usage to stderr
+        """Returns [(passed, description)]."""
+        out, _, found = doctor_executable(prof, 'agy')
+        return out + cls.checks(prof) if found else out
+
+    @classmethod
+    def checks(cls, prof):
+        """doctor's checks that agy answers itself, here or on the profile's transport. No model call: the sign-in is
+        checked with agy usage, the terminal sandbox (which plan, edit and auto depend on) with /config."""
+        out, binary, remote = [], prof.get('command') or 'agy', prof.get('transport')
+        rc, text, help_err = cls.query(prof, ['--help'], timeout=20)
+        text += '\n' + help_err   # agy prints its usage to stderr
         missing = [f for f in cls.NEED if not re.search(r'(?m)^\s*%s(?:\s|$)' % re.escape(f), text)]
         out.append((rc == 0 and not missing, 'agy options %s' % (
             'complete' if rc == 0 and not missing else 'missing: %s' % ', '.join(missing) if rc == 0 else
             'unknown: %s --help failed (%s)' % (binary, 'did not run' if rc is None else 'exit code %s' % rc))))
         dirs = cls.dir_args(prof.get('args') or [])
-        rc, usage_out, usage_err = run_capture([binary, *dirs, 'usage', '--json'], timeout=30)
+        rc, usage_out, usage_err = cls.query(prof, [*dirs, 'usage', '--json'])
         why = (usage_err or usage_out).strip().splitlines()
         out.append((rc == 0, 'signed in' if rc == 0 else 'not signed in: %s%s' % (
             why[-1][:200] if why else 'agy usage exit code %s' % rc,
@@ -2162,10 +2197,12 @@ class AgyAdapter:
         if rc == 0:
             ok, reason = cls.sandbox_available(prof)
             if ok:
-                out.append((True, 'terminal sandbox available: plan and edit rounds run commands in it, auto rounds '
-                                  'use agy\'s Auto mode'))
+                out.append((True, 'terminal sandbox available: ' + ('plan rounds run commands in it' if remote else
+                                  'plan and edit rounds run commands in it, auto rounds use agy\'s Auto mode')))
             elif reason.startswith('the probe failed'):
                 out.append((False, 'could not check the terminal sandbox: %s' % reason))
+            elif remote:   # informational, as below
+                out.append((True, 'terminal sandbox unavailable there (%s): plan rounds run no commands' % reason))
             else:   # informational: rounds still keep to their mode, with fewer means
                 out.append((True, 'terminal sandbox unavailable here (%s): plan and edit rounds run no commands, and '
                                   'auto rounds run in agy\'s default mode, where a command that needs approval ends '
@@ -2175,13 +2212,15 @@ class AgyAdapter:
     @classmethod
     def prepare(cls, prof, meta, tdir):
         """The round's input files, written by the worker under the task lock (finalize_files removes them): the
-        prompt as one stream-json user message, which is the helper's stdin, and the round's settings, in a file
-        rather than on the command line, where other processes could read a proxy password they may hold."""
+        prompt as one stream-json user message, which is the helper's stdin, and (unless it runs on another machine)
+        the round's settings, in a file rather than on the command line, where other processes could read a proxy
+        password they may hold."""
         msg = {'event': 'user', 'message': {'role': 'user', 'content': read_text(tdir / 'input.md')}}
         with open(tdir / 'input.jsonl', 'w', encoding='utf-8') as f:   # in place: no temporary file to leave behind
             f.write(json.dumps(msg, ensure_ascii=False) + '\n')
-        with open(tdir / 'agy-settings.json', 'w', encoding='utf-8') as f:
-            json.dump(cls.round_config(prof, meta)[1], f)
+        if not prof.get('transport'):
+            with open(tdir / 'agy-settings.json', 'w', encoding='utf-8') as f:
+                json.dump(cls.round_config(prof, meta)[1], f)
         return tdir / 'input.jsonl'
 
     @classmethod
@@ -2195,8 +2234,9 @@ class AgyAdapter:
     def command(cls, prof, meta, tdir):
         """The adapter's arguments first and the profile's last, so that a profile argument missing its value can
         only take -p, never the settings."""
-        flags, _, rest = cls.round_config(prof, meta)
-        cmd = [prof.get('command') or 'agy', *flags, '--settings', str(tdir / 'agy-settings.json'),
+        flags, settings, rest = cls.round_config(prof, meta)
+        cmd = [prof.get('command') or 'agy', *flags, '--settings',
+               json.dumps(settings) if prof.get('transport') else str(tdir / 'agy-settings.json'),
                '--input-format', 'stream-json', '--output-format', 'stream-json']
         if prof.get('model'):
             cmd += ['--model', prof['model']]
@@ -2242,7 +2282,7 @@ class AgyAdapter:
             head = f.read(16000).decode('utf-8', 'replace')
             f.seek(max(0, f.seek(0, os.SEEK_END) - 16000))
             tail = f.read().decode('utf-8', 'replace')
-        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+        lines = [ln.strip() for ln in tail.splitlines() if ln.strip() and not ln.startswith('alt-agent-remote ')]
         resumed = (read_json(tdir / 'meta.json', {}) or {}).get('resume_session')
         warnings = []
         m = cls.AUTO_FALLBACK.search(head) or cls.AUTO_FALLBACK.search(tail)
@@ -2356,7 +2396,7 @@ def mode_note(mode, hint=''):
 
 
 def executor_state(prof, mode, workdir):
-    """What the round depends on about this machine (agy: its sandbox), worked out at submission outside any lock
+    """What the round depends on about the machine it runs on (agy: its sandbox), worked out at submission outside any lock
     and recorded in the round's meta (executor_state); None for executors that need nothing."""
     fn = getattr(ADAPTERS[prof['executor']], 'round_state', None)
     return fn(prof, mode, str(workdir)) if fn else None
@@ -2443,12 +2483,7 @@ def cmd_run(argv):
             if not shutil.which(ssh):
                 result = {'error': 'cannot reach %s: %s not found' % (transport['host'], ssh)}
                 return
-            size = (tdir / 'input.md').stat().st_size
             nonce = secrets.token_hex(8)   # marks the round script's own lines in log.txt
-            cmd = [sys.executable, SELF, '_relay', '--',
-                   *remote_argv(transport, RUN_SCRIPT, [meta['id'], nonce, str(size), str(HEARTBEAT_LIMIT),
-                                                        meta['remote']['workdir'], prof.get('codex_profile') or '', *cmd],
-                                env=[('ALT_AGENT_TASK', meta['id'])])]
         elif not shutil.which(cmd[0]):
             result = {'error': 'cannot start executor %s: executable not found' % cmd[0]}
             return
@@ -2467,6 +2502,11 @@ def cmd_run(argv):
                 # an executor's own input files are written here too (prepare), under the lock like the others
                 prepare = getattr(adapter, 'prepare', None)
                 stdin = prepare(prof, meta, tdir) if prepare else tdir / 'input.md'
+                if transport:
+                    cmd = [sys.executable, SELF, '_relay', '--', *remote_argv(
+                        transport, RUN_SCRIPT, [meta['id'], nonce, str(stdin.stat().st_size), str(HEARTBEAT_LIMIT),
+                                                meta['remote']['workdir'], prof.get('codex_profile') or '', *cmd],
+                        env=[('ALT_AGENT_TASK', meta['id'])])]
                 with open(stdin, 'rb') as fin, open(tdir / 'stdout.txt', 'wb') as fout, \
                         open(tdir / 'log.txt', 'ab') as ferr:
                     child = subprocess.Popen([sys.executable, SELF, '_gate', str(rfd), *cmd],
@@ -2474,12 +2514,14 @@ def cmd_run(argv):
                                              env=helper_env(), start_new_session=True, pass_fds=(rfd,))
                 state['child'] = child
                 child_start = proc_start(child.pid)
-                if not child_start or child_start == UNKNOWN:
+                unknown = not child_start or child_start == UNKNOWN
+                if unknown or state['terminated']:   # terminated: perhaps before on_term had a child to pass it on to
                     # no identity, no release: closing the write end makes the gate read EOF and exit without running the real command
                     os.close(wfd)
                     wfd = None
                     child.wait()
-                    result = {'error': 'could not determine the helper process identity; the helper was not started (%s)' % INSPECTION_HINT}
+                    result = {'error': 'the worker received a termination signal; the helper was not started' if state['terminated'] else
+                              'could not determine the helper process identity; the helper was not started (%s)' % INSPECTION_HINT}
                     return
                 cur.update(child_pid=child.pid, child_start=child_start)
                 write_json(tdir / 'meta.json', cur)

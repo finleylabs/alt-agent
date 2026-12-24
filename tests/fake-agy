@@ -80,8 +80,9 @@ turns = json.loads(conv.read_text()) if conv.exists() else []
 turns.append(prompt)
 conv.write_text(json.dumps(turns))
 (state / ('agy-args-%s-%d' % (cid, len(turns)))).write_text(json.dumps(args))
-settings = flag('--settings')   # a file, which alt-agent removes when the round is finalized: keep what it said
-(state / ('agy-settings-%s-%d' % (cid, len(turns)))).write_text(Path(settings).read_text() if settings else 'null')
+settings = flag('--settings')   # JSON, or a file, which alt-agent removes when the round is finalized: keep what it said
+(state / ('agy-settings-%s-%d' % (cid, len(turns)))).write_text(
+    settings if (settings or '').startswith('{') else Path(settings).read_text() if settings else 'null')
 if flag('--mode') == 'auto' and os.environ.get('FAKE_AGY_NO_SANDBOX'):
     sys.stderr.write(FALLBACK)
 

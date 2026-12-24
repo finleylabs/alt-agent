@@ -127,7 +127,7 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
 
 ### 在另一台机器上运行的协作 Agent（transport）
 
-codex 或 claude 协作 Agent 可以在另一台机器上处理那里的文件，例如能直接编译、跑测试的开发机。`[transports.<name>]` 说明如何连接（ssh），设置了 `transport = "<name>"` 的 profile 就在那台机器上运行（两者都可以在 `alt-agent config edit` 中设置）：
+codex、claude 或 agy 协作 Agent 可以在另一台机器上处理那里的文件，例如能直接编译、跑测试的开发机。`[transports.<name>]` 说明如何连接（ssh），设置了 `transport = "<name>"` 的 profile 就在那台机器上运行（两者都可以在 `alt-agent config edit` 中设置）：
 
 ```toml
 [transports.devbox]
@@ -149,11 +149,12 @@ alt-agent ask --resume last --mode auto "Also cover the retry path"   # 恢复�
 ```
 
 - 新对话用 `--workdir` 指定那台机器上的工作目录（绝对路径、`~` 下的路径，或相对 `workdir_root` 的路径）；恢复对话沿用原目录。仅支持 `ask`（那边的 Agent 可以自己跑 `git diff`），`review` 会被拒绝。
+- agy 协作 Agent 在那边只支持 `plan`（只读，与本机相同）和 `danger`（全部放行，无人值守），`edit` 和 `auto` 会被拒绝。它的会话设置直接写在那边的 agy 命令行上，因此 `args` 中不能使用 `--settings`：自己的设置（例如代理）请放在那台主机的 agy 配置中。
 - 每轮开始前，`alt-agent` 会通过 ssh 检查目录、执行器以及（设置了 `codex_profile` 时）配置档文件是否存在，不满足则拒绝；该轮的远端脚本在启动 codex 前还会再检查一次配置档文件。
 - **停止可以确认。** prompt 通过 ssh 的 stdin 发送，之后每 15 秒发送一次心跳，该轮运行期间 stdin 一直保持打开。一旦关闭（取消，或本地进程被杀、崩溃），或连续 2 分钟没有心跳（例如本机休眠，或连接断开却未关闭），远端脚本会终止协作 Agent 在那台机器上的整个进程组（先 TERM 后 KILL）。随后 `alt-agent` 再通过 ssh 确认该进程组已经结束，且只会向能确认属于本轮的进程组发信号（组长进程的启动时间与记录一致，或在 Linux 上组内有进程带有本轮的任务 ID）。若无法确认（主机不可达，或那边的进程无法识别），该轮保持待回收状态：`cancel` 会说明原因，恢复对话会被拒绝，可再次执行 `alt-agent cancel <id>` 重试。
 - 主机、ssh 命令及其参数属于对话的一部分：修改后，进行中的对话即告结束（仅重命名 transport 不受影响）。`alt-agent doctor` 会通过 ssh 检查该主机（执行器、参数、codex 配置档文件、进程组以及下列工具）。
 - 主机需要 POSIX 登录 shell（sh、bash、zsh、ksh），以及 `awk`、`cat`、`date`、`find`、`grep`、`head`（支持 `-c`）、`mkdir`、`mv`、`rm`、`tr`、`wc`（没有 `/proc` 的主机还需要 `ps`），并要求 ssh 服务端为命令新建会话（OpenSSH 即是如此）。ssh 以无终端方式运行（`-T`），`ssh_options` 不能请求终端。每轮的状态保存在主机的 `~/.alt-agent-remote` 中。
-- 限制：远端用户看不到的进程（例如协作 Agent 通过 `sudo` 以其他用户身份启动的进程）不在跟踪范围内。按环境变量识别本轮进程、识别主机重启，仅在 Linux 主机上可用；在其他系统上，若本轮脚本已不在而其进程仍在，会报告为无法确认，需要手动检查。
+- 限制：远端用户看不到的进程（例如协作 Agent 通过 `sudo` 以其他用户身份启动的进程），以及脱离该轮进程组的进程，不在跟踪范围内；agy 的命令在各自的进程组中运行，agy 被终止时会自行结束它们。按环境变量识别本轮进程、识别主机重启，仅在 Linux 主机上可用；在其他系统上，若本轮脚本已不在而其进程仍在，会报告为无法确认，需要手动检查。
 
 ### 在沙箱中执行命令的主 Agent
 
