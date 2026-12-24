@@ -95,12 +95,15 @@ context_warn = "100KB"       # for profiles with files = "none": a note when one
 # the executor on that host (a non-login shell may not have it on PATH, so give its full path); codex_profile and
 # its file are looked up there. Cancelling, this side going away, or 2 minutes without a heartbeat (e.g. this machine
 # sleeps) stops the helper's whole process group there, and alt-agent confirms it over ssh; until it can, the round
-# stays pending and cannot be resumed. The host needs a POSIX login shell; see the README for the tools it needs. An
-# agy helper there takes --mode plan and danger only.
+# stays pending and cannot be resumed. A round submitted with --async goes on there instead, for up to offline_limit
+# without contact, and its result is fetched once the connection is back. The host needs a POSIX login shell; see the
+# README for the tools it needs. An agy helper there takes --mode plan and danger only.
 # [transports.devbox]
 # type         = "ssh"
 # host         = "devbox"              # a Host from your ssh config (or user@host)
 # workdir_root = "/srv/code"           # optional: --workdir must lie under it; a relative --workdir is resolved against it
+# offline_limit = "2h"                 # optional: how long an --async round goes on there without contact ("0": no --async);
+#                                      # ask --offline-limit sets another limit for one round
 # [profiles.sol-devbox]
 # executor  = "codex"
 # transport = "devbox"

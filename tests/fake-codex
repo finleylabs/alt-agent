@@ -5,7 +5,8 @@ prompt on stdin, JSON events on stdout (thread.started with the session id, the 
 turn.completed with usage), the reply also in the -o file. Like codex, it refuses --profile after `exec resume`
 and silently ignores a profile whose $CODEX_HOME/<name>.config.toml is missing. Each round's arguments are appended
 to $FAKE_STATE/codex-args (one JSON array per line), and the last round's process id to $FAKE_STATE/codex-pid. The reply
-names the working directory; FAKE_SLEEP=<sec> in the prompt makes it sleep first, FAKE_STUBBORN leaves a child that
+names the working directory; FAKE_SLEEP=<sec> in the prompt makes it sleep first, FAKE_HOLD makes it print the session
+and a line of progress and then wait for $FAKE_STATE/go, FAKE_STUBBORN leaves a child that
 ignores SIGTERM (its pid in $FAKE_STATE/codex-stubborn).
 """
 import json
@@ -66,10 +67,18 @@ if 'FAKE_SPOOF' in prompt:     # output that looks like the remote round script'
 sleep = re.search(r'FAKE_SLEEP=(\d+)', prompt)
 if sleep:
     time.sleep(int(sleep.group(1)))
+events = [{'type': 'thread.started', 'thread_id': sid}]
+if 'FAKE_HOLD' in prompt:
+    print(json.dumps(events.pop()), flush=True)
+    print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'progress …'}}), flush=True)
+    print('a line on stderr', file=sys.stderr, flush=True)
+    end = time.time() + 90
+    while not (state / 'go').exists() and time.time() < end:
+        time.sleep(0.05)
 reply = 'codex ok profile=%s resumed=%s cwd=%s' % (profile or '-', 'yes' if resume else 'no', os.getcwd())
 if '-o' in opts:
     Path(opts[opts.index('-o') + 1]).write_text(reply)
-for ev in ({'type': 'thread.started', 'thread_id': sid},
-           {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': reply}},
-           {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'cached_input_tokens': 0, 'output_tokens': 3}}):
+events += [{'type': 'item.completed', 'item': {'type': 'agent_message', 'text': reply}},
+           {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'cached_input_tokens': 0, 'output_tokens': 3}}]
+for ev in events:
     print(json.dumps(ev), flush=True)

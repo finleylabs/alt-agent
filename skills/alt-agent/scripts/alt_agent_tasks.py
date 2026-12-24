@@ -184,15 +184,30 @@ def first_line(path):
     return next((ln.strip() for ln in (text or '').split('\n') if ln.strip()), '')
 
 
+def settles(m):
+    """What alt-agent status does about a running task whose worker is gone."""
+    return 'follows it again (it may be going on there)' if m.get('async') and m.get('remote') else 'records it as failed'
+
+
+def log_name(tdir):
+    """The log to show: that of a round being followed on another machine is in a file of its own until it is over."""
+    return 'remote.log' if (tdir / 'remote.log').exists() else 'log.txt'
+
+
+def tab_file(tab, tdir):
+    """The file a tab other than Info shows."""
+    return tdir / (log_name(tdir) if tab == 'Log' else FILES[tab])
+
+
 def activity(tdir, now):
     """What a running helper has written so far, as facts: size and age of its output files."""
     parts = []
-    for name in ('stdout.txt', 'log.txt'):
+    for name in ('stdout.txt', log_name(tdir)):
         try:
             st = (tdir / name).stat()
         except OSError:
             continue
-        label = name.split('.')[0]
+        label = 'stdout' if name == 'stdout.txt' else 'log'
         parts.append('%s %s, written %s ago' % (label, fmt_size(st.st_size), fmt_dur(now - st.st_mtime))
                      if st.st_size else '%s empty' % label)
     return ' · '.join(parts) or 'no output yet'
@@ -537,7 +552,7 @@ class Browser:
         head = ' · '.join(x for x in (conv.label or '(no label)', m.get('tier'), m.get('profile'), m.get('mode') or 'plan') if x)
         st = m.get('status')
         if m.get('worker_gone'):
-            answer, style = 'its worker process is gone; alt-agent status %s records it as failed' % m.get('id'), 'red'
+            answer, style = 'its worker process is gone; alt-agent status %s %s' % (m.get('id'), settles(m)), 'red'
         elif m.get('reap_pending'):
             answer, style = ('%s, but processes are not confirmed to have exited; alt-agent cancel %s retries'
                              % (st, m.get('id'))), 'red'
@@ -642,7 +657,7 @@ class Browser:
         end = num(m.get('ended_at')) or (now if m.get('status') == 'running' else start)
         u = self.usage(d, m)
         files = []
-        for name in ('stdout.txt', 'log.txt', 'reply.md', 'input.md'):
+        for name in ('stdout.txt', log_name(d), 'reply.md', 'input.md'):
             with contextlib.suppress(OSError):
                 files.append('%s %s' % (name, fmt_size((d / name).stat().st_size)))
         rows = [
@@ -662,8 +677,8 @@ class Browser:
             if (m.get('exec') or {}).get('executor') == 'codex':   # the one executor whose total continues the session
                 rows.append([('Session', 'total so far: ' + tokens_text(m['usage_total']))])
         if m.get('worker_gone'):
-            rows.append([('Note', 'recorded as running, but its worker process is gone; alt-agent status %s records it '
-                                  'as failed' % m.get('id'))])
+            rows.append([('Note', 'recorded as running, but its worker process is gone; alt-agent status %s %s'
+                                  % (m.get('id'), settles(m)))])
         for key in ('error', 'warning', 'reap_error'):
             if m.get(key):
                 rows.append([({'error': 'Error', 'warning': 'Note', 'reap_error': 'Reaping'}[key], clean(str(m[key])))])
@@ -683,24 +698,26 @@ class Browser:
         tab = TABS[self.tab]
         if tab == 'Info':
             return self.info_lines(d, m, width)
+        path = tab_file(tab, d)
+        name = path.name
         try:
-            st = (d / FILES[tab]).stat()
+            st = path.stat()
             stamp = (st.st_mtime, st.st_size)
         except OSError:
             stamp = None
-        made_from = (stamp, m.get('status'), width)
+        made_from = (name, stamp, m.get('status'), width)
         cached = self.text_cache.get((m.get('id'), tab))
         if cached and cached[0] == made_from:
             return cached[1]
         status = m.get('status')
         lean = m.get('record') == 'lean' and status != 'running'
-        text, cut = read_file(d / FILES[tab], tail=(tab == 'Log')) if stamp else (None, False)
+        text, cut = read_file(path, tail=(tab == 'Log')) if stamp else (None, False)
         if tab == 'Reply' and status == 'running':
             text, cut = '(still running)', False
         elif tab == 'Reply' and status != 'done':
             text, cut = '(no reply: the round %s)\n\n%s' % (status, clean(m.get('error') or '')), False
         elif text is None:
-            text = '(dropped: record = lean)' if lean else '(no %s)' % FILES[tab]
+            text = '(dropped: record = lean)' if lean else '(no %s)' % name
         elif tab == 'Log' and not text.strip():
             executor = (m.get('exec') or {}).get('executor')
             text = '(empty%s)' % ('; %s writes its progress as JSON events to stdout.txt' % executor
@@ -791,7 +808,7 @@ class Browser:
             self.scroll, self.follow = 10 ** 9, r[1].get('status') == 'running'
         elif k == 'p':
             d = r[0]
-            path = d if TABS[self.tab] == 'Info' else d / FILES[TABS[self.tab]]
+            path = d if TABS[self.tab] == 'Info' else tab_file(TABS[self.tab], d)
             if path.exists():
                 return str(path)
             self.flash = '  %s is not on disk' % path.name

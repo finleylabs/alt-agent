@@ -9,7 +9,11 @@ other argument, and the rest is the remote command. Like ssh, a remote command k
 Environment: FAKE_SSH_DOWN=1 fails like an unreachable host (exit 255); FAKE_SSH_FREEZE=<sec> stops relaying stdin
 after that many seconds while keeping the connection open, like a connection that dropped without closing;
 FAKE_SSH_LOG=<file> appends each call's host and command; FAKE_SSH_LOGIN_SHELL=<shell> runs the command with that
-shell instead of sh (e.g. one that is not a POSIX shell).
+shell instead of sh (e.g. one that is not a POSIX shell). FAKE_SSH_CUT=<file> is the network: while the file exists,
+new connections fail, and those already open are dropped or, if it says freeze, stay open but pass nothing on for good;
+what runs on the other side is not told, as with sshd. FAKE_SSH_LOSE=<text> drops a connection whose command has this
+text once it has read its input, before the command runs. FAKE_SSH_KILLS=1 ends the remote command's processes with the
+connection, as a login manager may. FAKE_SSH_BANNER=<text> is printed first, as by a login shell's startup files.
 """
 import json
 import os
@@ -26,11 +30,25 @@ host, command = args[i], ' '.join(args[i + 1:])
 if os.environ.get('FAKE_SSH_LOG'):
     with open(os.environ['FAKE_SSH_LOG'], 'a') as f:
         f.write(json.dumps([host, command]) + '\n')
+CUT = os.environ.get('FAKE_SSH_CUT')
+if CUT and os.path.exists(CUT):
+    print('ssh: connect to host %s port 22: Network is unreachable' % host, file=sys.stderr)
+    sys.exit(255)
+if os.environ.get('FAKE_SSH_LOSE') and os.environ['FAKE_SSH_LOSE'] in command:
+    print('Connection to %s closed by remote host.' % host, file=sys.stderr)
+    sys.exit(255)
 if os.environ.get('FAKE_SSH_DOWN'):
     print('ssh: connect to host %s port 22: Connection refused' % host, file=sys.stderr)
     sys.exit(255)
+if os.environ.get('FAKE_SSH_BANNER'):
+    os.write(1, os.environ['FAKE_SSH_BANNER'].encode())
 remote = subprocess.Popen([os.environ.get('FAKE_SSH_LOGIN_SHELL') or 'sh', '-c', command], stdin=subprocess.PIPE,
-                          start_new_session=True)
+                          stdout=subprocess.PIPE if CUT else None, start_new_session=True)
+if os.environ.get('FAKE_SSH_KILLS'):
+    subprocess.Popen(['sh', '-c', 'while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; kill -KILL "-$2"', 'x', str(os.getpid()),
+                      str(remote.pid)], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+frozen = threading.Event()
 
 
 FREEZE = float(os.environ['FAKE_SSH_FREEZE']) if os.environ.get('FAKE_SSH_FREEZE') else None
@@ -43,7 +61,7 @@ def pump():
             data = os.read(0, 65536)
             if not data:
                 break
-            if FREEZE is not None and time.time() - START > FREEZE:
+            if frozen.is_set() or FREEZE is not None and time.time() - START > FREEZE:
                 while True:              # silent from now on, but never closed
                     time.sleep(3600)
             remote.stdin.write(data)
@@ -56,6 +74,35 @@ def pump():
         pass
 
 
+def pump_back():
+    while True:
+        data = os.read(remote.stdout.fileno(), 65536)
+        while frozen.is_set():
+            time.sleep(3600)
+        if not data:
+            return
+        os.write(1, data)
+
+
+def watch():
+    while not os.path.exists(CUT):
+        time.sleep(0.05)
+    with open(CUT) as f:
+        if f.read().strip() == 'freeze':
+            frozen.set()
+            return
+    os.write(2, b'client_loop: send disconnect: Broken pipe\n')
+    if os.environ.get('FAKE_SSH_KILLS'):
+        os.killpg(remote.pid, 9)
+    os._exit(255)
+
+
 threading.Thread(target=pump, daemon=True).start()
+if CUT:
+    back = threading.Thread(target=pump_back, daemon=True)
+    back.start()
+    threading.Thread(target=watch, daemon=True).start()
 rc = remote.wait()
+if CUT:
+    back.join()
 sys.exit(255 if rc < 0 else rc)

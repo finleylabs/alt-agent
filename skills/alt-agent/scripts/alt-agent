@@ -3,9 +3,9 @@
 
 Usage:
   alt-agent ask "<question>" (--profile <profile> [--workdir <dir>] | --resume <id|label|last>) [-f q.md]
-                [--context <file>]... [--mode <mode>] [--label <name>] [--wait <sec>]
+                [--context <file>]... [--mode <mode>] [--label <name>] [--async [--offline-limit <time>]] [--wait <sec>]
   alt-agent review --goal "<goal>" [<path>...] (--profile <profile> [--workdir <dir>] | --resume <id|label|last>)
-                   [--base <ref>] [--context <file>]... [--mode <mode>] [--label <name>] [--wait <sec>]
+                   [--base <ref>] [--context <file>]... [--mode <mode>] [--label <name>] [--async] [--wait <sec>]
   alt-agent wait <id|label|last> [--wait <sec>]
   alt-agent status [id|label|last] [--all] [--limit <n>]
   alt-agent cancel <id|label|last>
@@ -18,6 +18,10 @@ A new conversation names its helper with --profile (one of the selectable profil
 status); a resume keeps the conversation's profile.
 --mode sets the helper's permission mode for this round: plan (read-only, the default), edit, auto or danger.
 Each round sets its own mode; a resume does not inherit it.
+--async submits the round and returns its task id at once (unless --wait says otherwise); collect the result with
+wait. On another machine such a round also goes on when the connection is lost, for up to the transport's
+offline_limit (default 2h) without contact, or --offline-limit (e.g. 30m, 6h; at least 2m) for this round; without
+--async it is stopped there. Set per round, like --mode.
 The helper runs in the root of the git work tree containing the current directory, or else in the current
 directory, or in --workdir; a resume runs where its conversation started. A profile with a transport runs on another
 machine: a new conversation there names its working directory with --workdir (ask only).
@@ -63,11 +67,13 @@ import posixpath  # noqa: E402
 import pwd  # noqa: E402
 import re  # noqa: E402
 import secrets  # noqa: E402
+import select  # noqa: E402
 import shlex  # noqa: E402
 import shutil  # noqa: E402
 import signal  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 import uuid  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -76,7 +82,7 @@ if sys.version_info < (3, 11):
     sys.exit('alt-agent requires Python 3.11 or later (it uses the standard library tomllib)')
 import tomllib  # noqa: E402
 
-VERSION = '0.5.2'
+VERSION = '0.6.0'
 SELF = os.path.abspath(__file__)
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_RUNNING = 0, 1, 2, 3
 FINAL = ('done', 'failed', 'cancelled')
@@ -233,12 +239,15 @@ context_warn = "100KB"       # for profiles with files = "none": a note when one
 # the executor on that host (a non-login shell may not have it on PATH, so give its full path); codex_profile and
 # its file are looked up there. Cancelling, this side going away, or 2 minutes without a heartbeat (e.g. this machine
 # sleeps) stops the helper's whole process group there, and alt-agent confirms it over ssh; until it can, the round
-# stays pending and cannot be resumed. The host needs a POSIX login shell; see the README for the tools it needs. An
-# agy helper there takes --mode plan and danger only.
+# stays pending and cannot be resumed. A round submitted with --async goes on there instead, for up to offline_limit
+# without contact, and its result is fetched once the connection is back. The host needs a POSIX login shell; see the
+# README for the tools it needs. An agy helper there takes --mode plan and danger only.
 # [transports.devbox]
 # type         = "ssh"
 # host         = "devbox"              # a Host from your ssh config (or user@host)
 # workdir_root = "/srv/code"           # optional: --workdir must lie under it; a relative --workdir is resolved against it
+# offline_limit = "2h"                 # optional: how long an --async round goes on there without contact ("0": no --async);
+#                                      # ask --offline-limit sets another limit for one round
 # [profiles.sol-devbox]
 # executor  = "codex"
 # transport = "devbox"
@@ -287,7 +296,8 @@ class Fail(Exception):
 #     finish           write reply.md, publish done / failed in meta.json, record the conversation
 #
 #   cmd_cancel writes cancelled + reap_pending first (task lock), then reap() terminates the processes.
-#   refresh() marks a task failed if its worker is gone, and finishes any pending reaping.
+#   refresh() marks a task failed if its worker is gone, and finishes any pending reaping. An --async round on another
+#   machine goes on without its worker: refresh() starts a new one, which follows it from where the last one stopped.
 #
 # Files: every task is DATA/tasks/<id>/; meta.json is the only source of its state; reply.md holds the reply text
 # and exists only for done tasks (a reply left by a worker that died before publishing done is removed when the
@@ -333,18 +343,37 @@ def read_text(path):
         return f.read()
 
 
-def write_json(path, obj):
-    write_text(path, json.dumps(obj, ensure_ascii=False, indent=1))
+def write_json(path, obj, sync=False):
+    write_text(path, json.dumps(obj, ensure_ascii=False, indent=1), sync)
 
 
-def write_text(path, text):
-    """Write a text file atomically (temporary file + rename), as is."""
+def write_meta(tdir, meta):
+    """Write a task's record; on disk for good for an --async round on another machine, which goes on when this one goes down."""
+    write_json(tdir / 'meta.json', meta, sync=bool(meta.get('async') and meta.get('remote')))
+
+
+def fsync_path(path):
+    """Have a file's content, or a directory's entries, on disk before something that relies on them."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_text(path, text, sync=False):
+    """Write a text file atomically (temporary file + rename), as is; sync: also so that it survives a power failure."""
     path = Path(path)
     fd, tmp = tempfile.mkstemp(prefix='.' + path.name + '.', suffix='.tmp', dir=str(path.parent))
     try:
         with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
             f.write(text)
+            if sync:
+                f.flush()
+                os.fsync(f.fileno())
         os.replace(tmp, path)
+        if sync:
+            fsync_path(path.parent)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -423,6 +452,11 @@ def fmt_dur(sec):
     return '%ds' % sec if sec < 120 else '%dm%02ds' % (sec // 60, sec % 60)
 
 
+def fmt_span(sec):
+    """A limit in the largest unit that expresses it: 2h, 90m, 45s."""
+    return next(('%d%s' % (sec // n, u) for n, u in ((3600, 'h'), (60, 'm')) if sec >= n and sec % n == 0), '%ds' % sec)
+
+
 def fmt_size(n):
     return '%dB' % n if n < 1024 else '%.1fKB' % (n / 1024) if n < 1024 ** 2 else '%.1fMB' % (n / 1024 ** 2)
 
@@ -460,7 +494,7 @@ def parse_args(argv, spec):
 
 def wait_seconds(opts, cfg):
     if '--wait' not in opts:
-        return cfg['wait']
+        return 0 if opts.get('--async') else cfg['wait']
     try:
         v = float(opts['--wait'])
     except ValueError:
@@ -685,7 +719,7 @@ def validate_config(raw, source):
         if not isinstance(t, dict):
             bad('transports.%s must be a table' % name)
         for k in t:
-            if k not in ('type', 'host', 'workdir_root', 'ssh', 'ssh_options'):
+            if k not in ('type', 'host', 'workdir_root', 'ssh', 'ssh_options', 'offline_limit'):
                 bad('transports.%s has unknown field %r' % (name, k))
         if t.get('type') != 'ssh':
             bad('transports.%s.type must be "ssh" (the only transport so far)' % name)
@@ -703,8 +737,11 @@ def validate_config(raw, source):
         if ssh_wants_terminal(t.get('ssh_options', [])):
             bad('transports.%s.ssh_options must not ask for a terminal (-t, RequestTTY): it would garble the round\'s '
                 'input and output' % name)
+        offline = parse_duration(t.get('offline_limit', '2h'), 'transports.%s.offline_limit' % name)
+        if 0 < offline < 120:
+            bad('transports.%s.offline_limit must be at least 2m (or "0": no --async rounds there)' % name)
         root = anchored_normpath(root) if root else None
-        transports[name] = {'name': name, 'type': 'ssh', 'host': host, 'workdir_root': root,
+        transports[name] = {'name': name, 'type': 'ssh', 'host': host, 'workdir_root': root, 'offline_limit': offline,
                             'ssh': os.path.expanduser(t['ssh']) if t.get('ssh') else None, 'ssh_options': t.get('ssh_options', [])}
     raw_profiles = raw.get('profiles', {})
     if not isinstance(raw_profiles, dict):
@@ -838,8 +875,9 @@ def profile_lines(cfg):
         if prof['files'] == 'none':
             return '; cannot see local files'
         t = prof.get('transport')
-        return ('; runs on %s (needs --workdir there%s; ask only)' % (t['host'], ', under %s' % t['workdir_root']
-                                                                        if t.get('workdir_root') else '')) if t else ''
+        return ('; runs on %s (needs --workdir there%s; ask only%s)' % (
+            t['host'], ', under %s' % t['workdir_root'] if t.get('workdir_root') else '',
+            '' if t['offline_limit'] else '; no --async')) if t else ''
     return ['  %s  modes: %s; %s%s  %s' % (name, ', '.join(cfg['profiles'][name]['modes'] or MODES),
                                          'resume' if can_resume(cfg['profiles'][name]) else 'no resume',
                                          where(cfg['profiles'][name]), cfg['profiles'][name]['note'])
@@ -856,6 +894,28 @@ def check_files(prof, tier):
         raise Refuse('profile %r cannot see local files (files = "none"), and review only tells the helper where the work '
                      'is: use alt-agent ask instead, and send it what it needs (with --context or in the question)'
                      % prof['name'])
+
+
+def check_async(prof, opts):
+    """How long an --async round on another machine goes on without contact: --offline-limit, else the transport's
+    offline_limit. --async there is the user's to allow: offline_limit = "0" refuses it, whatever the round asks for."""
+    t, own = prof.get('transport'), opts.get('--offline-limit')
+    if own is not None and not opts.get('--async'):
+        raise Refuse('--offline-limit applies only to a round submitted with --async')
+    if opts.get('--async') and t and not t['offline_limit']:
+        raise Refuse('transport %s allows no --async rounds (offline_limit = "0" in the config): leave --async out; the '
+                     'round then depends on the connection to %s' % (t['name'], t['host']))
+    if own is None:
+        return t['offline_limit'] if t else None
+    if not t:
+        raise Refuse('--offline-limit is for a round on another machine, and profile %r runs on this one: leave it out' % prof['name'])
+    try:
+        limit = parse_duration(own, '')
+    except Refuse:
+        raise Refuse('--offline-limit is not a valid duration: %r (e.g. 30m, 6h)' % own)
+    if limit < 120:
+        raise Refuse('--offline-limit must be at least 2m')
+    return limit
 
 
 def pick_profile(cfg, requested):
@@ -886,12 +946,23 @@ def can_resume(prof):
 # kill, crash or a silently dropped connection ends the remote helper too. Afterwards stopping is confirmed over ssh
 # (STOP_SCRIPT), which signals the group only once it is identified as the round's; until it is confirmed, the round
 # stays reap_pending and its conversation cannot be resumed.
+#
+# A round submitted with --async does not depend on the connection. The same script then writes the helper's output to
+# files in its directory there, does not watch its stdin, and leaves the result (rc) for the caller. The local side
+# (_follow) starts it, then fetches the output with FOLLOW_SCRIPT, from the byte it has got to, over as many connections
+# as it takes; each one's heartbeats reset the time without contact, and only offline_limit without any stops the
+# round. What _follow knows is in remote.json (contact, lost, why, started; rc once the round is over), so a new worker
+# can take over from one that went away. The result is removed there once it has been fetched, or after a week.
 SSH_OPTIONS = ['-T', '-o', 'BatchMode=yes', '-o', 'ClearAllForwardings=yes']   # no terminal: it would garble the streams
 SSH_KEEPALIVE = ['-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4']   # after ssh_options, which may tune them
 REMOTE_NOT_STARTED = 125   # RUN_SCRIPT's exit code when it refused to start the helper (and left nothing behind)
 HEARTBEAT_EVERY = float(os.environ.get('ALT_AGENT_HEARTBEAT_EVERY') or 15)   # (the environment variables exist so
 HEARTBEAT_LIMIT = int(os.environ.get('ALT_AGENT_HEARTBEAT_LIMIT') or 120)    # tests can shorten them)
 REMOTE_STOP_RETRY = 60     # status and wait retry an unconfirmed remote stop at most this often (cancel always does)
+OFFLINE_LIMIT = float(os.environ.get('ALT_AGENT_OFFLINE_LIMIT') or 0)   # (for tests: shorter than the config allows)
+SILENT_LIMIT = float(os.environ.get('ALT_AGENT_SILENT_LIMIT') or 45)     # a connection that says nothing for so long is lost
+FOLLOW_RETRY = float(os.environ.get('ALT_AGENT_FOLLOW_RETRY') or 60)     # a new worker takes over at most this often
+RESULT_DAYS = 7            # how long a finished --async round's result is kept there (see RUN_SCRIPT)
 REMOTE_COMMON = r"""
 home() { case $1 in "~") printf '%s' "$HOME";; "~/"*) printf '%s/%s' "$HOME" "${1#\~/}";; *) printf '%s' "$1";; esac; }
 base=$HOME/.alt-agent-remote
@@ -948,6 +1019,7 @@ tools() {   # what is missing of the tools the round scripts use
   printf x | head -c 1 >/dev/null 2>&1 || m="$m head-c"
   printf '%s' "$m"
 }
+tails() { [ "$(printf xy | tail -c +2 2>/dev/null)" = y ]; }   # FOLLOW_SCRIPT needs it
 profile_problem() {
   [ -n "$1" ] || return 1
   f=${CODEX_HOME:-$HOME/.codex}/$1.config.toml
@@ -961,17 +1033,23 @@ RUN_SCRIPT = REMOTE_COMMON + r"""
 # its subshells
 trap : TERM
 d=
-tid=$1 nonce=$2 n=$3 beat=$4 wd=$5 cp=$6; shift 6
+tid=$1 nonce=$2 n=$3 beat=$4 wd=$5 cp=$6 how=$7; shift 7
 mark() { printf 'alt-agent-remote %s: %s\n' "$nonce" "$*" >&2; }
 fail() { mark "error: $*"; [ -n "$d" ] && rm -rf "$d"; exit 125; }
 m=$(tools); [ -z "$m" ] || fail "missing there:$m"
+[ "$how" != async ] || tails || fail "missing there, for --async: tail with -c +<n>"
 leader || fail "the remote shell does not lead its own process group (sshd did not start it in a session of its own), so stopping the helper could not be confirmed"
 pg=$$ st=$(started $$) boot=$(bootid)
 [ -n "$st" ] || fail "cannot read process start times there"
 [ -L "$base" ] && fail "$base is a symbolic link"
-[ -d "$base" ] || (umask 077 && mkdir "$base") || fail "cannot create $base"
+[ -d "$base" ] || (umask 077 && mkdir "$base") 2>/dev/null || [ -d "$base" ] || fail "cannot create $base"
 # rounds stopped before their script registered leave a claim behind; a week later it is no longer needed
 find "$base" -path "$base/*/claim/stopped" -mtime +7 2>/dev/null | while IFS= read -r f; do rm -rf "${f%/claim/stopped}"; done
+# and so does the result of an --async round that nobody fetched, nor is fetching
+find "$base" -path "$base/*/rc" -mtime +7 2>/dev/null | while IFS= read -r f; do
+  f=${f%/rc}
+  [ -e "$f/unclean" ] || [ -z "$(find "$f/beat" -mtime +7 2>/dev/null)" ] || rm -rf "$f"
+done
 (umask 077 && mkdir "$base/$tid") || fail "cannot create $base/$tid (or this round was stopped before it started)"
 d=$base/$tid
 printf '%s %s %s\n' "$pg" "$st" "$boot" > "$d/group" || fail "cannot write $d/group"
@@ -989,18 +1067,34 @@ exec 3<&0
 beat_now() { date +%s > "$d/beat.new" && mv -f "$d/beat.new" "$d/beat"; }
 beat_now
 stop() { trap '' TERM; kill -TERM "-$pg" 2>/dev/null; sleep 5; kill -KILL "-$pg" 2>/dev/null; }
-# every line on stdin is a heartbeat from this round's caller; EOF means it went away
-( while IFS= read -r _ <&3; do beat_now; done; stop ) >/dev/null 2>&1 &
-if [ "$beat" -gt 0 ]; then   # and $beat seconds of silence mean the connection dropped without an EOF
-  ( every=$((beat / 4 + 1))
+trap - TERM   # while the watchers are forked: dash and BusyBox lose a TERM that comes before the child has reset its traps, and
+              # a watcher that missed the one below would keep a round whose helper ended at once from ending
+if [ "$how" = async ]; then   # heartbeats come from FOLLOW_SCRIPT; nothing here may depend on this connection
+  trap '' HUP
+  exec 3<&-
+  : > "$d/out" && : > "$d/log" || fail "cannot write in $d"
+fi
+if [ "$beat" -gt 0 ]; then   # $beat seconds of silence: the connection dropped, perhaps without an EOF
+  ( every=$((beat / 4 + 1)); [ "$every" -le 60 ] || every=60
     while sleep "$every"; do
       t=$(cat "$d/beat" 2>/dev/null)
       case $t in ''|*[!0-9]*) continue;; esac
-      [ $(( $(date +%s) - t )) -gt "$beat" ] && stop
+      [ $(( $(date +%s) - t )) -gt "$beat" ] && { : > "$d/silent"; stop; }
     done ) >/dev/null 2>&1 &
 fi
-"$b" "$@" < "$d/prompt" 3<&- &
-c=$!
+if [ "$how" != async ]; then   # every line on stdin is a heartbeat from this round's caller; EOF means it went away
+  ( while IFS= read -r _ <&3; do beat_now; done; stop ) >/dev/null 2>&1 &   # the last one: it may stop the round at once
+fi
+trap : TERM
+if [ "$how" = async ]; then
+  "$b" "$@" < "$d/prompt" >> "$d/out" 2>> "$d/log" &
+  c=$!
+  ( mark "started: process group $pg" )   # in a subshell: if the connection is gone already, only that ends
+  exec < /dev/null > /dev/null 2>> "$d/log"
+else
+  "$b" "$@" < "$d/prompt" 3<&- &
+  c=$!
+fi
 mark "started: process group $pg"
 while :; do wait "$c"; rc=$?; [ "$rc" -ne 127 ] && exists "$c" || break; done
 # the helper is done: end the rest of the group (watchers, whatever it left) without ending this shell
@@ -1010,10 +1104,77 @@ wait   # the watchers, so that their exit does not cut BusyBox's sleep short (no
 sleep 1
 for s in KILL KILL; do group "$d/left"; case $? in 1) break;; 2) sleep 1; continue;; esac; kill -"$s" $(cat "$d/left") 2>/dev/null; sleep 1; done
 group "$d/left"
-case $? in 1) ;; *) mark "processes are left in process group $pg"; exit "$rc";; esac
+case $? in 1) ;; *) mark "processes are left in process group $pg"; [ "$how" = async ] || exit "$rc"; : > "$d/unclean";; esac
+if [ "$how" = async ]; then
+  [ -e "$d/unclean" ] || mark "finished: exit code $rc"
+  rm -f "$d/prompt"
+  echo "$rc" > "$d/rc.new" && mv -f "$d/rc.new" "$d/rc"   # last: from here on everything is there to fetch
+  exit "$rc"
+fi
 rm -rf "$d"
 mark "finished: exit code $rc"
 exit "$rc"
+"""
+FOLLOW_SCRIPT = REMOTE_COMMON + r"""
+# sends what an --async round has written beyond the bytes the caller has ($3 of its output, $4 of its log), until the
+# round is over and the caller confirms that it has everything. Each thing sent starts with a line of its own:
+# out / log <n> (n bytes follow), beat, end <exit code>, gone <why>, none (never started, and now never will be)
+tid=$1 nonce=$2 o=$3 l=$4 quiet=$5 d=$base/$1
+say() { printf 'alt-agent-remote %s %s\n' "$nonce" "$*"; }
+[ -L "$base" ] && { say "gone $base is a symbolic link; check it by hand"; exit 0; }
+# a round whose script has not claimed it is claimed here, as in STOP_SCRIPT
+[ -d "$base" ] || (umask 077 && mkdir "$base") 2>/dev/null
+i=0
+while :; do
+  [ -d "$d" ] || (umask 077 && mkdir "$d") 2>/dev/null
+  [ -d "$d" ] && [ ! -L "$d" ] || { say "gone cannot open $d"; exit 0; }
+  mkdir "$d/claim" 2>/dev/null && { : > "$d/claim/stopped"; say none; exit 0; }
+  [ -e "$d/claim/stopped" ] && { say none; exit 0; }
+  pg= start=
+  { read -r pg start _ < "$d/group"; } 2>/dev/null
+  [ -n "$start" ] && break
+  i=$((i + 1)); [ "$i" -lt 5 ] || { say "gone $d/group is unreadable; check process groups there by hand"; exit 0; }
+  sleep 1   # its script is just removing it, as it does when it refuses to start: then the next look settles it
+done
+exec 3<&0
+main=$$
+# in place, and only while the round is there: nothing may appear in a directory that is being removed
+beat_now() { [ ! -f "$d/beat" ] || date +%s > "$d/beat"; }
+beat_now
+( while IFS= read -r _ <&3; do beat_now; done; kill -TERM "$main" ) >/dev/null 2>&1 &   # EOF: the caller went away
+reader=$!
+size() { t=$(wc -c < "$d/$1" 2>/dev/null); t=${t##* }; [ "${t:-0}" -gt "$2" ]; }
+# if the file goes meanwhile, the connection ends in the middle of it, which the caller notices
+send() { say "$1 $((t - $2))"; tail -c "+$(($2 + 1))" "$d/$1" | head -c "$((t - $2))"; [ -f "$d/$1" ] || exit 1; }
+over() { [ -f "$d/rc" ]; }
+say "beat"
+i=0
+while :; do
+  end=; over && end=1
+  gone=; [ -n "$end" ] || [ "$(started "$pg")" = "$start" ] || over || gone=1   # its script is no longer there
+  if size out "$o"; then send out "$o"; o=$t i=0; fi
+  if size log "$l"; then send log "$l"; l=$t i=0; fi
+  if [ -n "$end" ]; then break; fi
+  if [ -n "$gone" ]; then
+    over && continue
+    if [ -e "$d/silent" ]; then say "gone silent"
+    elif [ -d "$d" ]; then say "gone its script there ended early (killed, or the machine restarted)"
+    else say "gone its record there was removed"; fi
+    break
+  fi
+  i=$((i + 1)); [ $((i % quiet)) -ne 0 ] || say beat
+  sleep 1
+done
+kill "$reader" 2>/dev/null; wait "$reader" 2>/dev/null
+[ -n "$end" ] || exit 0
+read -r rc < "$d/rc" && [ -n "$rc" ] || exit 1
+say "end $rc"
+while IFS= read -r x <&3; do
+  [ "$x" = got ] || continue
+  [ -e "$d/unclean" ] || rm -rf "$d"
+  exit 0
+done
+exit 1
 """
 STOP_SCRIPT = REMOTE_COMMON + r"""
 tid=$1 d=$base/$1
@@ -1028,6 +1189,8 @@ fi
 [ -d "$d" ] && [ ! -L "$d" ] || { say "$d is not a directory of this round; check it by hand"; exit 3; }
 if mkdir "$d/claim" 2>/dev/null; then : > "$d/claim/stopped"; say stopped; exit 0; fi
 [ -e "$d/claim/stopped" ] && { say stopped; exit 0; }
+# an --async round that is over, its result not fetched: nothing left to stop
+[ -f "$d/rc" ] && [ ! -e "$d/unclean" ] && { rm -rf "$d"; say stopped; exit 0; }
 # its script claimed it, after writing the group record
 read -r pg start boot < "$d/group" 2>/dev/null
 case $pg in ''|*[!0-9]*|0*|1) say "$d/group is unreadable; check process groups by hand"; exit 3;; esac
@@ -1074,6 +1237,19 @@ echo ok
 QUERY_SCRIPT = REMOTE_COMMON + r"""
 wd=$(home "$1") b=$(home "$2"); shift 2
 cd -- "$wd" && exec "$b" "$@"
+"""
+# whether a process there outlives the connection that started it: the first starts one and lets go of the connection, the
+# second (over another connection, the first one closed) looks for it and ends it
+OUTLIVE_SCRIPT = REMOTE_COMMON + r"""
+trap '' HUP
+sleep 60 < /dev/null > /dev/null 2>&1 &
+( echo "alt-agent-remote: $! $(started $!)" )
+exec < /dev/null > /dev/null 2>&1
+wait
+"""
+OUTLIVED_SCRIPT = REMOTE_COMMON + r"""
+[ "$(started "$1")" = "$2" ] && kill "$1" || exit 0
+if tails; then echo "alt-agent-remote: alive"; else echo "alt-agent-remote: tail"; fi
 """
 DOCTOR_SCRIPT = REMOTE_COMMON + r"""
 b=$(home "$1") ex=$2 cp=$3 root=$(home "$4")
@@ -1216,6 +1392,36 @@ def remote_probe(prof, workdir):
             prof['name'], t['host'], t['name'], (out or err or 'exit code %s (is the login shell there a POSIX shell?)' % rc)[:500]))
 
 
+def outlives_connection(t):
+    """(yes, why not): whether a process on a transport's host goes on after the ssh connection that started it."""
+    try:
+        p = subprocess.Popen(remote_argv(t, OUTLIVE_SCRIPT, [], timeout=15), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=helper_env())
+    except OSError as e:
+        return False, 'ssh did not run (%s)' % e
+    timer = threading.Timer(30, p.kill)
+    timer.start()
+    try:
+        ident = next((ln.split()[1:3] for ln in p.stdout if ln.startswith(b'alt-agent-remote: ')), [])
+    finally:
+        timer.cancel()
+        p.kill()
+        p.wait()
+        p.stdout.close()
+        with contextlib.suppress(OSError):
+            p.stdin.close()
+    if len(ident) != 2:
+        return False, 'the check could not start a process there'
+    time.sleep(2)   # the time a login manager may take to end what the session left
+    rc, out, err = remote_capture(t, OUTLIVED_SCRIPT, [x.decode() for x in ident])
+    if out.splitlines()[-1:] == ['alt-agent-remote: alive']:
+        return True, None
+    if out.splitlines()[-1:] == ['alt-agent-remote: tail']:
+        return False, 'tail there lacks -c +<n>'
+    return False, ssh_failure(t, err or out) if rc in (None, 255) else (
+        'processes there end with the connection that started them (with systemd, see KillUserProcesses in logind.conf)')
+
+
 def remote_doctor(prof):
     """doctor for a profile with a transport: [(passed, description)], from probes on its host (no model call)."""
     t = prof['transport']
@@ -1231,6 +1437,11 @@ def remote_doctor(prof):
     if not res:
         return [(False, 'ssh to %s (transport %s) ran no checks (exit code %s; is the login shell there a POSIX shell?): %s'
                  % (t['host'], t['name'], rc, (err or out or 'no output')[-300:]))]
+    if t['offline_limit']:
+        ok, why = outlives_connection(t)
+        res.append((ok, '--async rounds go on there when the connection is lost (offline_limit %s)' % fmt_span(t['offline_limit']) if ok else
+                    '--async rounds would not work there: %s. Without --async rounds work; offline_limit = "0" '
+                    'in the transport says so to the AI, and ends this check' % why))
     return [(True, 'ssh to %s (transport %s)' % (t['host'], t['name']))] + res
 
 
@@ -1286,6 +1497,185 @@ def relay(argv):
                 p.stdin.write(b'\n')
                 p.stdin.flush()
     os._exit(rc if rc >= 0 else 128 - rc)
+
+
+def follow(argv):
+    """_follow <task dir> -- [<command>]: the local side of an --async round on another machine. command (ssh with
+    RUN_SCRIPT) starts it, with the prompt from this process's stdin; without one, it was started before. Then its
+    output is fetched into stdout.txt and log.txt, reconnecting as needed, until it is over. remote.json then holds rc;
+    without rc, the round may still be going on there and can be followed again. Exits 0 either way."""
+    tdir, start = Path(argv[0]), argv[2:]
+    meta = read_json(tdir / 'meta.json', {}) or {}
+    t, far = meta['exec']['transport'], meta['remote']
+    path, log = tdir / 'remote.json', tdir / 'remote.log'   # its log is kept apart meanwhile: its size is where to go on
+    state, began = read_json(path), now()
+    launched = bool(start) or state is not None
+    state = state or {}
+    if isinstance(state.get('rc'), int):
+        os._exit(0)
+    prefix = ('alt-agent-remote %s ' % far['nonce']).encode()
+
+    def save(sync=False, **changes):
+        state.update(changes)
+        state['saved'] = now()
+        write_json(path, state, sync)
+
+    def settle(rc, **changes):
+        """The round is over: everything on disk first, then (the caller of this) the confirmation that lets it be
+        removed there. May be interrupted anywhere and done again: log.txt goes back to where the merge began."""
+        with contextlib.suppress(FileNotFoundError), open(log, 'rb') as f:
+            if 'log_at' not in state:
+                save(sync=True, log_at=(tdir / 'log.txt').stat().st_size)
+            with open(tdir / 'log.txt', 'r+b') as g:
+                g.truncate(state['log_at'])
+                g.seek(0, os.SEEK_END)
+                shutil.copyfileobj(f, g)
+                g.flush()
+                os.fsync(g.fileno())
+        save(sync=True, rc=rc, lost=False, **changes)
+        fault('follow-settled')
+        with contextlib.suppress(OSError):
+            log.unlink()
+
+    def heard():
+        state['contact'] = now()
+        if state.get('lost') or not state.get('started') or state['contact'] - num(state.get('saved')) > 30:
+            save(lost=False, started=True)
+
+    def connection():
+        """One FOLLOW_SCRIPT connection: (end / none / gone / lost, exit code or reason)."""
+        have = [p.stat().st_size if p.exists() else 0 for p in (tdir / 'stdout.txt', log)]
+        with tempfile.TemporaryFile() as err, open(tdir / 'stdout.txt', 'ab', 0) as out_f, open(log, 'ab', 0) as log_f:
+            try:
+                p = subprocess.Popen(remote_argv(t, FOLLOW_SCRIPT, [meta['id'], far['nonce'], *map(str, have),
+                                                                    str(max(1, int(SILENT_LIMIT / 9)))], timeout=15),
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, bufsize=0)
+            except OSError as e:
+                return 'lost', str(e)
+            try:
+                fd, buf, need, dest = p.stdout.fileno(), b'', 0, None
+                last, beat = now(), now() + HEARTBEAT_EVERY
+                while True:
+                    if now() >= beat:
+                        beat = now() + HEARTBEAT_EVERY
+                        with contextlib.suppress(OSError):
+                            p.stdin.write(b'\n')
+                    if not select.select([fd], [], [], max(0.05, min(beat, last + SILENT_LIMIT) - now()))[0]:
+                        if now() - last >= SILENT_LIMIT:
+                            return 'lost', 'nothing heard for %s' % fmt_span(SILENT_LIMIT)
+                        continue
+                    data = os.read(fd, 65536)
+                    if not data:
+                        p.wait()
+                        err.seek(0)
+                        lines = err.read().decode('utf-8', 'replace').strip().splitlines()
+                        return 'lost', lines[-1][:300] if lines else 'the connection closed (ssh exit code %s)' % p.returncode
+                    last, buf = now(), buf + data
+                    while buf:
+                        if need:
+                            n = dest.write(buf[:need])   # perhaps fewer than asked for
+                            need, buf = need - n, buf[n:]
+                            continue
+                        line, nl, rest = buf.partition(b'\n')
+                        if not nl:
+                            buf = buf[-65536:]
+                            break
+                        buf, at = rest, line.find(prefix)   # a login shell may print something first
+                        if at < 0:
+                            continue
+                        kind, _, arg = line[at + len(prefix):].decode('utf-8', 'replace').partition(' ')
+                        if kind == 'none':
+                            return 'none', None
+                        heard()
+                        if kind in ('out', 'log') and arg.isdigit():
+                            need, dest = int(arg), out_f if kind == 'out' else log_f
+                        elif kind == 'gone':
+                            return 'gone', arg
+                        elif kind == 'end':
+                            for f in (out_f, log_f):
+                                os.fsync(f.fileno())
+                            settle(int(arg) if arg.isdigit() else 255)
+                            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                                p.stdin.write(b'got\n')
+                                p.wait(timeout=15)
+                            return 'end', arg
+            finally:
+                p.kill()
+                p.wait()
+                for f in (p.stdin, p.stdout):
+                    with contextlib.suppress(OSError):
+                        f.close()
+
+    save(contact=num(state.get('contact')) or began)
+    first = None
+    if start:   # this connection stays open: some hosts end a session's processes with it
+        first, word, text = start_round(start, sys.stdin.buffer.read(), ('alt-agent-remote %s: ' % far['nonce']).encode())
+        if word == 'started':
+            save(started=True, contact=now())
+        else:
+            with open(tdir / 'log.txt', 'ab') as f:
+                f.write(text)
+            if word == 'error':
+                settle(REMOTE_NOT_STARTED)
+                os._exit(0)
+            # the connection ended before the script said anything: the round may be running all the same
+            save(why=(text.decode('utf-8', 'replace').strip().splitlines() or ['no answer'])[-1][:300])
+    delay = 1
+    while True:
+        tried = now()
+        kind, what = connection()
+        if kind == 'end':
+            break
+        if kind == 'none':
+            if launched and not state.get('started'):
+                settle(255, not_started=state.get('why') or 'the connection closed before it could start')
+            else:
+                settle(255, gone='there is no trace of it there')
+            break
+        if kind == 'gone':
+            settle(255, gone=what)
+            break
+        save(lost=True, why=what)
+        patience = far['limit'] if state.get('started') else HEARTBEAT_LIMIT
+        if now() > max(state['contact'] + patience, began + min(60, patience)):
+            if not state.get('started'):   # not known to have started, nor reached since: let stopping it settle that
+                settle(255)
+            break
+        delay = 1 if state['contact'] > tried else delay
+        time.sleep(delay)
+        delay = min(delay * 2, 30)
+    if first:
+        first.kill()
+    os._exit(0)
+
+
+def start_round(cmd, data, prefix):
+    """Run ssh with RUN_SCRIPT for an --async round: (process, started / error / None if the connection ended or said
+    neither, its stderr so far)."""
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    def feed():
+        with contextlib.suppress(OSError, ValueError):
+            p.stdin.write(data)
+            p.stdin.close()
+    threading.Thread(target=feed, daemon=True).start()
+    text, end = b'', now() + 90
+    while now() < end:
+        if not select.select([p.stderr], [], [], max(0.05, end - now()))[0]:
+            continue
+        more = os.read(p.stderr.fileno(), 65536)
+        text += more
+        for line in text.splitlines(keepends=True):
+            if line.startswith(prefix) and line.endswith(b'\n'):
+                word = 'started' if line[len(prefix):].startswith(b'started: ') else 'error'
+                if word == 'error':
+                    with contextlib.suppress(subprocess.SubprocessError):
+                        p.wait(timeout=15)
+                return p, word, text
+        if not more:
+            break
+    p.kill()
+    return p, None, text
 
 
 # --------------------------------------------------------------------------- working directory and scope
@@ -1380,16 +1770,17 @@ def resolve_any(ref):
 def worker_gone(meta):
     if meta.get('pid'):
         return proc_alive(meta['pid'], meta.get('pid_start')) is False   # unknown is not dead; retry later
-    return now() - (num(meta.get('submitted_at')) or now()) > REGISTER_GRACE
+    return now() - (max(num(meta.get('submitted_at')), num(meta.get('followed_at'))) or now()) > REGISTER_GRACE
 
 
 def finalize_files(tdir, meta):
     """Bring the task directory to the file set required by the record level (idempotent). Called once the
     executor output has been parsed: full keeps input, log and stdout (each log truncated to log_max), lean
-    deletes them; an executor's own files (codex's last message, agy's stream-json input and settings) always go.
+    deletes them; an executor's own files (codex's last message, agy's stream-json input and settings) and what
+    following an --async round there needed always go.
     reply.md exists only for done tasks, so a reply left by a worker that died before publishing done is removed."""
     full = meta.get('record', 'full') == 'full'
-    names = ['last-message.txt', 'input.jsonl', 'agy-settings.json'] + ([] if full else ['input.md', 'log.txt', 'stdout.txt'])
+    names = ['last-message.txt', 'input.jsonl', 'agy-settings.json', 'remote.json', 'remote.log'] + ([] if full else ['input.md', 'log.txt', 'stdout.txt'])
     if meta.get('status') != 'done':
         names.append('reply.md')
     for name in names:
@@ -1425,6 +1816,8 @@ def reap(tdir, force=False):
         if not force and now() - num(meta.get('remote_stop_at')) < REMOTE_STOP_RETRY:
             return 1
         ok, remote_note = remote_stop(meta)
+        if not ok and meta.get('async') and meta.get('status') != 'done':
+            remote_note += '; it stops by itself after %s without contact' % fmt_span(num((meta.get('remote') or {}).get('limit')))
         left, tried = (0 if ok else 1), True
     with task_lock(tdir):
         meta = read_json(tdir / 'meta.json', {}) or {}
@@ -1439,21 +1832,57 @@ def reap(tdir, force=False):
             finalize_files(tdir, meta)
             meta.pop('reap_pending', None)
             meta.pop('reap_error', None)
-        write_json(tdir / 'meta.json', meta)
+        write_meta(tdir, meta)
     return left
 
 
+def goes_on(tdir, meta):
+    """Whether a running round whose worker is gone may still be going on, or its result be waiting, on another
+    machine: an --async round there, until its result would have been removed too (or for good, once it is all here)."""
+    far = meta.get('remote') or {}
+    if not (meta.get('async') and far.get('nonce') and meta.get('child_pid')):
+        return False
+    seen = read_json(tdir / 'remote.json', {}) or {}
+    if isinstance(seen.get('rc'), int):
+        return True
+    return now() - (num(seen.get('contact')) or num(meta.get('submitted_at'))) < num(far.get('limit')) + (RESULT_DAYS + 1) * 86400
+
+
+def take_over(tdir, meta):
+    """Prepare a new worker for such a round (the caller holds the task lock): the open log to dispatch it with, or None
+    if one was started only just now, or what the last one left does not end."""
+    if now() - num(meta.get('followed_at')) < FOLLOW_RETRY or kill_task_procs(meta, grace=2):
+        return None
+    for k in ('pid', 'pid_start'):
+        meta.pop(k, None)
+    meta['followed_at'] = now()
+    write_meta(tdir, meta)
+    return open(tdir / 'log.txt', 'ab')
+
+
 def refresh(tdir):
-    """Read a task's state. Marks it failed if the worker is gone while the status is still running; continues any unfinished reaping."""
-    meta = read_json(tdir / 'meta.json', {}) or {}
+    """Read a task's state. Marks it failed if the worker is gone while the status is still running (or starts a new
+    worker, for an --async round that goes on elsewhere); continues any unfinished reaping."""
+    meta, log = read_json(tdir / 'meta.json', {}) or {}, None
     if meta.get('status') == 'running' and worker_gone(meta):
         with task_lock(tdir):
             meta = read_json(tdir / 'meta.json', {}) or {}
-            if meta.get('status') == 'running' and worker_gone(meta):
+            if meta.get('status') == 'running' and worker_gone(meta) and goes_on(tdir, meta):
+                log = take_over(tdir, meta)
+            elif meta.get('status') == 'running' and worker_gone(meta):
                 drop_orphan_reply(tdir)   # before the final state, so an interruption cannot leave it behind
                 meta.update(status='failed', ended_at=now(), reap_pending=True,
                             error='the worker process is gone (interrupted, crashed or the machine rebooted)')
-                write_json(tdir / 'meta.json', meta)
+                write_meta(tdir, meta)
+    if log:
+        dispatch(tdir, log)
+    if meta.get('untidy') and worker_gone(meta):   # see finish()
+        with task_lock(tdir):
+            meta = read_json(tdir / 'meta.json', {}) or {}
+            if meta.pop('untidy', None):
+                finalize_files(tdir, meta)
+                write_meta(tdir, meta)
+        ensure_conv(meta)
     if meta.get('reap_pending'):
         reap(tdir)
         meta = read_json(tdir / 'meta.json', {}) or {}
@@ -2451,14 +2880,17 @@ def cmd_run(argv):
         meta = read_json(tdir / 'meta.json', {}) or {}
         if meta.get('status') != 'running' or meta.get('pid'):
             return  # cancelled before start, or already claimed by another worker
+        again = bool(meta.get('child_pid'))   # an --async round elsewhere whose last worker went away: follow it on
         my_start = proc_start(me)
         if not my_start or my_start == UNKNOWN:
+            if again:
+                return   # it may be going on there: left as it is, for the next worker (see take_over)
             meta.update(status='failed', ended_at=now(), error='could not determine the worker process identity; the helper was not started (%s)' % INSPECTION_HINT)
             finalize_files(tdir, meta)
-            write_json(tdir / 'meta.json', meta)
+            write_meta(tdir, meta)
             return
-        meta.update(pid=me, pid_start=my_start, started_at=now())
-        write_json(tdir / 'meta.json', meta)
+        meta.update(pid=me, pid_start=my_start, started_at=num(meta.get('started_at')) or now())
+        write_meta(tdir, meta)
 
     state = {'child': None, 'terminated': False}
 
@@ -2474,11 +2906,12 @@ def cmd_run(argv):
 
     prof = meta['exec']
     adapter = ADAPTERS[prof['executor']]
-    rc, result = None, None
+    rc, result, transport = None, None, prof.get('transport')
+    apart = bool(transport and meta.get('async'))   # it goes on there without this side
+    leave = again   # nothing is decided here: the round stays running, for a later worker to follow
     try:
         cmd = adapter.command(prof, meta, tdir)
-        transport = prof.get('transport')
-        if transport:   # through the relay, which keeps ssh's stdin open while the round runs (see RUN_SCRIPT)
+        if transport:   # through the relay, which keeps ssh's stdin open while the round runs, or _follow (see RUN_SCRIPT)
             ssh = transport.get('ssh') or 'ssh'
             if not shutil.which(ssh):
                 result = {'error': 'cannot reach %s: %s not found' % (transport['host'], ssh)}
@@ -2501,18 +2934,26 @@ def cmd_run(argv):
                 # open the files only after confirming the task should still run, so a reaped task is not written out again
                 # an executor's own input files are written here too (prepare), under the lock like the others
                 prepare = getattr(adapter, 'prepare', None)
-                stdin = prepare(prof, meta, tdir) if prepare else tdir / 'input.md'
-                if transport:
-                    cmd = [sys.executable, SELF, '_relay', '--', *remote_argv(
-                        transport, RUN_SCRIPT, [meta['id'], nonce, str(stdin.stat().st_size), str(HEARTBEAT_LIMIT),
-                                                meta['remote']['workdir'], prof.get('codex_profile') or '', *cmd],
+                stdin = Path(os.devnull) if again else prepare(prof, meta, tdir) if prepare else tdir / 'input.md'
+                if again:
+                    cmd = [sys.executable, SELF, '_follow', str(tdir), '--']
+                elif transport:
+                    limit = meta['remote']['limit'] if apart else HEARTBEAT_LIMIT
+                    cmd = [sys.executable, SELF, *(['_follow', str(tdir)] if apart else ['_relay']), '--', *remote_argv(
+                        transport, RUN_SCRIPT, [meta['id'], nonce, str(stdin.stat().st_size), str(int(limit)),
+                                                meta['remote']['workdir'], prof.get('codex_profile') or '',
+                                                'async' if apart else '', *cmd],
                         env=[('ALT_AGENT_TASK', meta['id'])])]
-                with open(stdin, 'rb') as fin, open(tdir / 'stdout.txt', 'wb') as fout, \
+                    if apart:
+                        cur['remote']['nonce'] = nonce   # _follow reads it, this round's or a later worker's
+                with open(stdin, 'rb') as fin, open(tdir / 'stdout.txt', 'ab' if again else 'wb') as fout, \
                         open(tdir / 'log.txt', 'ab') as ferr:
                     child = subprocess.Popen([sys.executable, SELF, '_gate', str(rfd), *cmd],
                                              stdin=fin, stdout=fout, stderr=ferr, cwd=tdir if transport else meta['workdir'],
                                              env=helper_env(), start_new_session=True, pass_fds=(rfd,))
                 state['child'] = child
+                os.close(rfd)   # only the gate reads it: once that is gone, releasing it fails
+                rfd = None
                 child_start = proc_start(child.pid)
                 unknown = not child_start or child_start == UNKNOWN
                 if unknown or state['terminated']:   # terminated: perhaps before on_term had a child to pass it on to
@@ -2524,8 +2965,14 @@ def cmd_run(argv):
                               'could not determine the helper process identity; the helper was not started (%s)' % INSPECTION_HINT}
                     return
                 cur.update(child_pid=child.pid, child_start=child_start)
-                write_json(tdir / 'meta.json', cur)
-                os.write(wfd, b'1')   # identity recorded: release the helper
+                write_meta(tdir, cur)
+                try:
+                    os.write(wfd, b'1')   # identity recorded: release the helper
+                except BrokenPipeError:   # the gate ended first (on_term): nothing was started
+                    child.wait()
+                    result = {'error': 'the worker received a termination signal; the helper was not started', 'not_started': True}
+                    return
+                leave = apart
             rc = child.wait()
             # after the helper (group leader) exits, terminate any children it left in the group; only then is the round finished
             left = kill_task_procs({'child_pid': child.pid, 'child_start': child_start}, grace=2)
@@ -2534,6 +2981,16 @@ def cmd_run(argv):
                 if fd is not None:
                     with contextlib.suppress(OSError):
                         os.close(fd)
+        far = (read_json(tdir / 'remote.json', {}) or {}) if apart else {}
+        if apart and not again and not far:   # _follow writes it before it connects, and did not get that far
+            leave, result = False, {'error': '%s; the helper was not started' % (
+                'the worker received a termination signal' if state['terminated'] else
+                'could not start following the round (exit code %s)' % rc), 'not_started': True}
+            return
+        if apart:
+            if not isinstance(far.get('rc'), int):   # not known to be over (e.g. this machine shuts down)
+                return
+            leave, rc, nonce = False, far['rc'], (cur.get('remote') or {}).get('nonce')
         result = adapter.parse(tdir, rc)
         if transport:
             marks = remote_marks(tdir, nonce)
@@ -2542,27 +2999,38 @@ def cmd_run(argv):
             if rc == REMOTE_NOT_STARTED and errors:   # it refused before starting anything, and left nothing behind
                 result, finished = {'error': 'on %s: %s; the helper was not started' % (transport['host'], errors[0]),
                                     'not_started': True}, True
+            elif far.get('not_started'):
+                result, finished = {'error': 'on %s: %s; the helper was not started' % (transport['host'], far['not_started']),
+                                    'not_started': True}, True
+            elif far.get('gone'):
+                result['error'] = ('the helper on %s was stopped after %s without contact with this machine (offline_limit)'
+                                   % (transport['host'], fmt_span(meta['remote']['limit'])) if far['gone'] == 'silent' else
+                                   'the round on %s ended without a result: %s' % (transport['host'], far['gone']))
             elif rc == 255 and not any(m.startswith('started: ') for m in marks):
-                result['error'] = ssh_failure(transport, log_tail(tdir))
+                result['error'] = ssh_failure(transport, far.get('why') or log_tail(tdir))
             elif rc == 255 and not finished:
                 result['error'] = 'the ssh connection to %s ended during the round: %s' % (
                     transport['host'], (log_tail(tdir).strip().splitlines() or ['no output'])[-1][:300])
             if not finished:
-                if state['terminated']:   # cancel (or whoever stopped the worker) is not known to confirm it: leave it pending
+                if state['terminated'] and not apart:   # cancel (or whoever stopped the worker) is not known to confirm it: leave it pending
                     left, result['remote_note'] = (left or 0) + 1, 'not yet confirmed that the helper on %s stopped' % transport['host']
                 elif not left:
                     ok, why = remote_stop(meta)
                     result['remote_stop_at'] = now()
                     if not ok:
                         left, result['remote_note'] = 1, why
-        if state['terminated'] and not result.get('error'):
+        if state['terminated'] and not apart and not result.get('error'):
             result['error'] = 'the worker received a termination signal'
         if left:
             result['reap_left'] = left
     except Exception as e:  # record unexpected errors so the task never stays running forever
         result = {'error': 'worker exception: %s: %s' % (type(e).__name__, e)}
+        if apart and (again or leave):   # it may be going on there, with nobody to follow it now: stop it
+            result.update(reap_left=1, remote_note='not yet confirmed that the helper on %s stopped' % transport['host'])
+        leave = False
     finally:
-        finish(tdir, me, rc, result)
+        if not leave:
+            finish(tdir, me, rc, result)
 
 
 def finish(tdir, me, rc, result):
@@ -2606,8 +3074,17 @@ def finish(tdir, me, rc, result):
             meta.update(reap_pending=True, reap_error=(result['remote_note'] if result.get('remote_note') else
                                                        '%d process(es) not confirmed to have exited after the helper did' % result['reap_left'])
                         + '; run alt-agent cancel %s to retry' % meta.get('id'))
+        if meta.get('async') and meta.get('remote'):
+            # nothing of it is left on the other machine: until the final state is on disk, the files here are all a new
+            # worker would have; tidied after, by refresh() if this worker does not get to it
+            if ok:
+                fsync_path(tdir / 'reply.md')
+            meta['untidy'] = True
+            write_meta(tdir, meta)
+            fault('finish-published')
+            meta.pop('untidy')
         finalize_files(tdir, meta)   # tidy files before publishing the final state, so callers see a stable file set
-        write_json(tdir / 'meta.json', meta)
+        write_meta(tdir, meta)
     ensure_conv(meta)
 
 
@@ -2667,7 +3144,7 @@ def activity_text(tdir):
     as it works depends on the executor (codex and agy write events to stdout.txt as they work; claude writes it
     when it finishes; a command profile writes what its command prints)."""
     parts, t = [], now()
-    for name in ('stdout.txt', 'log.txt'):
+    for name in ('stdout.txt', 'remote.log' if (tdir / 'remote.log').exists() else 'log.txt'):
         try:
             st = (tdir / name).stat()
         except OSError:
@@ -2675,6 +3152,24 @@ def activity_text(tdir):
         parts.append('%s %s, last written %s ago' % (name, fmt_size(st.st_size), fmt_dur(t - st.st_mtime))
                      if st.st_size else '%s empty' % name)
     return 'output so far (%s): %s' % (tdir, '; '.join(parts) or 'none yet')
+
+
+def connection_note(tdir, meta, cfg):
+    """For a running round on another machine: what it depends on, or since when there is no contact. None otherwise."""
+    t = (meta.get('exec') or {}).get('transport')
+    if not t:
+        return None
+    if not meta.get('async'):
+        return 'the round depends on the connection to %s: the helper there is stopped if it is lost%s' % (
+            t['host'], ' (a round submitted with --async goes on)'
+            if (cfg['transports'].get(t.get('name')) or {}).get('offline_limit') else '')
+    far, limit = read_json(tdir / 'remote.json', {}) or {}, fmt_span(num((meta.get('remote') or {}).get('limit')))
+    keeps = 'the helper there goes on for up to %s without contact, and a finished result is kept there for %d days' % (limit, RESULT_DAYS)
+    if far.get('lost'):
+        return 'no contact with %s since %s (%s): %s; trying again. Meanwhile %s' % (
+            t['host'], time.strftime('%Y-%m-%d %H:%M', time.localtime(num(far.get('contact')))),
+            fmt_dur(now() - num(far.get('contact'))), far.get('why'), keeps)
+    return 'the round does not depend on the connection to %s: %s' % (t['host'], keeps)
 
 
 def delivery_note(meta):
@@ -2713,8 +3208,12 @@ def report(tdir, meta, cfg):
     attached = context_note(meta, cfg)
     if status == 'running':
         print('[%s] running  %s' % (meta['id'], fmt_dur(elapsed)))
-        print('Not finished within the wait time; the task keeps running in the background. Continue waiting: alt-agent wait %s' % meta['id'])
+        print(('The task runs in the background. Collect its result' if meta.get('async') else
+               'Not finished within the wait time; the task keeps running in the background. Continue waiting')
+              + ': alt-agent wait %s' % meta['id'])
         print(activity_text(tdir))
+        if connection_note(tdir, meta, cfg):
+            print('note: %s' % connection_note(tdir, meta, cfg))
         if attached:
             print('note: %s' % attached)
         return EXIT_RUNNING
@@ -2865,6 +3364,13 @@ def check_encodable(text):
         raise Refuse('the request contains text that is not valid UTF-8 (for example a file name with invalid bytes)')
 
 
+def remote_record(prof, workdir, meta, limit):
+    """meta's remote: where a round runs, and for an --async one how long it goes on without contact (see check_async)."""
+    t = prof['transport']
+    return {'host': t['host'], 'workdir': workdir,
+            **({'limit': OFFLINE_LIMIT or limit} if meta.get('async') else {})}
+
+
 def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, contexts=()):
     """Submit a new conversation or a resume; returns the task directory.
     prepare(helper workdir) -> anything make_prompt needs that may be slow (e.g. git); it runs before the state lock.
@@ -2880,12 +3386,15 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
     check_encodable(head)
     base = {'session_id': None, 'question_head': head[:80], 'mode': mode, 'scope': ctx.scope,
             'record': cfg['record'], 'log_max': cfg['log_max'], 'max_rounds': cfg['max_rounds']}
+    if opts.get('--async'):
+        base['async'] = True
     if contexts:
         base['context'] = {'files': len(contexts), 'bytes': sum(len(text.encode('utf-8')) for _, text in contexts)}
     if not opts.get('--resume'):
         prof = pick_profile(cfg, opts.get('--profile'))
         check_mode(prof, mode)
         check_files(prof, tier)
+        limit = check_async(prof, opts)
         workdir, remote = task_workdir(ctx, prof, opts.get('--workdir'))
         check_encodable(str(workdir))
         preflight(prof, workdir)   # early, before the slow work; again just before publication
@@ -2903,7 +3412,7 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
         if prof['files'] == 'none':
             meta['files'] = 'none'
         if remote:
-            meta['remote'] = {'host': prof['transport']['host'], 'workdir': workdir}
+            meta['remote'] = remote_record(prof, workdir, meta, limit)
         if state is not None:
             meta['executor_state'] = state
         with state_lock():   # the id is unique once the task is published
@@ -2938,6 +3447,7 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
     # early, before the slow work (the review target, the executor's probe with the profile as it is now); checked
     # again under the lock
     now_prof = check_resume_profile(cfg, tier, base['mode'], prev, resume_snapshot(prev, last_round_meta(key)))
+    limit = check_async(now_prof, opts)
     prepared = prepare(workdir) if prepare else None   # slow work, outside the lock
     state = executor_state(now_prof, base['mode'], workdir)
     # Potentially slow death detection and reaping happen outside the state lock; inside it only a quick
@@ -2955,16 +3465,17 @@ def submit_task(ctx, cfg, tier, opts, label, head, make_prompt, prepare=None, co
             if conv and conv.get('last_task') and conv['last_task'] not in refreshed:
                 continue
             tdir, log = _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, sid, executor, key, conv,
-                                              state)
+                                              state, limit)
         dispatch(tdir, log)
         return tdir
     raise Refuse('this conversation\'s state keeps changing; try again later')
 
 
-def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, sid, executor, key, conv, state=None):
+def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, sid, executor, key, conv, state=None,
+                          limit=None):
     """The caller holds the state lock, and the conversation's last round was refreshed outside the lock. The
     final check, the round reservation and the publication happen under that one lock; returns (task dir, log).
-    state: executor_state, worked out before the lock."""
+    state: executor_state, worked out before the lock. limit: see check_async."""
     if not conv:
         raise Refuse('this conversation\'s record is missing or past retention; start a new conversation')
     if not isinstance(conv.get('rounds'), int) or not TASK_ID_RE.match(str(conv.get('last_task') or '')):
@@ -3004,7 +3515,7 @@ def _submit_resume_locked(cfg, tier, label, base, make_prompt, prepared, prev, s
     if prof['files'] == 'none':
         meta['files'] = 'none'
     if prev.get('remote'):
-        meta['remote'] = prev['remote']
+        meta['remote'] = remote_record(prof, prev['remote']['workdir'], meta, limit)
     if state is not None:
         meta['executor_state'] = state
     tdir, log = publish_task(tid, tier, meta, prompt)
@@ -3026,7 +3537,8 @@ def check_label(label):
 
 def cmd_ask(argv):
     opts, rest = parse_args(argv, {'-f': 'value', '--context': 'multi', '--profile': 'value', '--label': 'value',
-                                   '--mode': 'value', '--resume': 'value', '--wait': 'value', '--workdir': 'value'})
+                                   '--mode': 'value', '--resume': 'value', '--wait': 'value', '--workdir': 'value', '--async': 'flag',
+                                   '--offline-limit': 'value'})
     cfg = load_config()
     check_mode_name(opts)
     wait_s = wait_seconds(opts, cfg)
@@ -3133,7 +3645,7 @@ def read_contexts(paths):
 def cmd_review(argv):
     opts, rest = parse_args(argv, {'--goal': 'value', '--base': 'value', '--context': 'multi',
                                    '--profile': 'value', '--label': 'value', '--resume': 'value',
-                                   '--mode': 'value', '--wait': 'value', '--workdir': 'value'})
+                                   '--mode': 'value', '--wait': 'value', '--workdir': 'value', '--async': 'flag'})
     cfg = load_config()
     check_mode_name(opts)
     wait_s = wait_seconds(opts, cfg)
@@ -3184,7 +3696,7 @@ def cmd_cancel(argv):
             # call is interrupted, it can be retried or the recovery path takes over
             drop_orphan_reply(tdir)
             meta.update(status='cancelled', ended_at=now(), error='cancelled', reap_pending=True)
-            write_json(tdir / 'meta.json', meta)
+            write_meta(tdir, meta)
         elif not meta.get('reap_pending'):
             print('[%s] already %s; nothing to cancel' % (meta.get('id'), meta.get('status')))
             if meta.get('status') in ('failed', 'cancelled'):
@@ -3241,6 +3753,8 @@ def cmd_status(argv):
             print(task_line(d, m, cfg, fresh=True))   # the row and its details come from the same read
             if m.get('status') == 'running':
                 print('      %s' % activity_text(d))
+                if connection_note(d, m, cfg):
+                    print('      note: %s' % connection_note(d, m, cfg))
             if m.get('error') and m.get('status') != 'done':
                 print('      error: %s' % m['error'])
             if context_note(m, cfg):
@@ -3549,6 +4063,8 @@ def main():
         return EXIT_OK
     if argv and argv[0] == '_relay':
         relay(argv[2:] if argv[1:2] == ['--'] else argv[1:])
+    if argv and argv[0] == '_follow':
+        follow(argv[1:])
     if not argv or argv[0] in ('-h', '--help', 'help'):
         print(__doc__.strip())
         return EXIT_OK if argv else EXIT_REFUSED

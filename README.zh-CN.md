@@ -9,7 +9,7 @@
 - **咨询、评审与多轮追问** — 用 `ask` 提问、用 `review` 评审文件、方案或代码变更，按需用 `--context` 传入背景，并通过 `--resume` 复用原生会话延续对话。
 - **任意 CLI 接入** — 直接支持 Codex、Claude Code、Antigravity CLI（`agy`）与 pi，也支持通过自定义命令（command profile）接入其他本地或远端 CLI（看不到本机文件的用 `files = "none"` 标明）。
 - **按轮授予权限** — 默认只读（`--mode plan`），也可按轮授予修改文件或执行命令的权限（`edit`、`auto`、`danger`）。
-- **后台异步执行** — 协作 Agent 在独立后台进程中运行，单次等待限时（默认 60 秒），未完成则返回任务 id；主 Agent 可继续工作，稍后用 `alt-agent wait <id>` 获取结果。
+- **后台异步执行** — 协作 Agent 在独立后台进程中运行，单次等待限时（默认 60 秒），未完成则返回任务 id；主 Agent 可继续工作，稍后用 `alt-agent wait <id>` 获取结果。加上 `--async` 则立即返回任务 id，在另一台机器上运行的任务断线后也会继续。
 
 ## 环境要求
 
@@ -91,7 +91,7 @@ alt-agent doctor --live    # 额外对 selectable 中的每个 profile 发起真
 alt-agent doctor --live --profile astra   # 只检查该 profile（--profile 可重复，不带 --live 时同样适用）
 ```
 
-`ask`、`review`、`wait` 支持 `--wait <seconds>`；`ask`、`review` 支持 `--mode plan|edit|auto|danger`（默认 `plan`，按轮指定）与 `--context <file>`（可重复）；`ask -f q.md` 从文件读取问题。
+`ask`、`review`、`wait` 支持 `--wait <seconds>`；`ask`、`review` 支持 `--async`（立即返回任务 id，之后用 `wait` 取结果；协作 Agent 在另一台机器上时，[断线后也会继续运行](#在另一台机器上运行的协作-agenttransport)）、 `--mode plan|edit|auto|danger`（默认 `plan`，按轮指定）与 `--context <file>`（可重复）；`ask -f q.md` 从文件读取问题。
 
 ### 修改工作区文件
 
@@ -134,6 +134,7 @@ codex、claude 或 agy 协作 Agent 可以在另一台机器上处理那里的�
 type         = "ssh"
 host         = "devbox"              # ssh config 中的 Host（或 user@host）；启用了 BatchMode，需配置好密钥
 workdir_root = "/srv/code"           # 可选：--workdir 必须位于其下，相对路径以它为根
+offline_limit = "2h"                 # 可选：--async 任务失去联系后最多继续运行多久
 
 [profiles.sol-devbox]
 executor  = "codex"
@@ -146,14 +147,16 @@ modes     = ["plan", "edit", "auto"]
 ```sh
 alt-agent ask --profile sol-devbox --workdir my-service --mode auto "Fix the failing test in pkg/billing and run the tests"
 alt-agent ask --resume last --mode auto "Also cover the retry path"   # 恢复对话沿用原来的机器和目录
+alt-agent ask --resume last --mode auto --async "Now run the whole test suite and fix what fails"   # 不依赖本机，断线也继续
 ```
 
 - 新对话用 `--workdir` 指定那台机器上的工作目录（绝对路径、`~` 下的路径，或相对 `workdir_root` 的路径）；恢复对话沿用原目录。仅支持 `ask`（那边的 Agent 可以自己跑 `git diff`），`review` 会被拒绝。
 - agy 协作 Agent 在那边只支持 `plan`（只读，与本机相同）和 `danger`（全部放行，无人值守），`edit` 和 `auto` 会被拒绝。它的会话设置直接写在那边的 agy 命令行上，因此 `args` 中不能使用 `--settings`：自己的设置（例如代理）请放在那台主机的 agy 配置中。
 - 每轮开始前，`alt-agent` 会通过 ssh 检查目录、执行器以及（设置了 `codex_profile` 时）配置档文件是否存在，不满足则拒绝；该轮的远端脚本在启动 codex 前还会再检查一次配置档文件。
-- **停止可以确认。** prompt 通过 ssh 的 stdin 发送，之后每 15 秒发送一次心跳，该轮运行期间 stdin 一直保持打开。一旦关闭（取消，或本地进程被杀、崩溃），或连续 2 分钟没有心跳（例如本机休眠，或连接断开却未关闭），远端脚本会终止协作 Agent 在那台机器上的整个进程组（先 TERM 后 KILL）。随后 `alt-agent` 再通过 ssh 确认该进程组已经结束，且只会向能确认属于本轮的进程组发信号（组长进程的启动时间与记录一致，或在 Linux 上组内有进程带有本轮的任务 ID）。若无法确认（主机不可达，或那边的进程无法识别），该轮保持待回收状态：`cancel` 会说明原因，恢复对话会被拒绝，可再次执行 `alt-agent cancel <id>` 重试。
-- 主机、ssh 命令及其参数属于对话的一部分：修改后，进行中的对话即告结束（仅重命名 transport 不受影响）。`alt-agent doctor` 会通过 ssh 检查该主机（执行器、参数、codex 配置档文件、进程组以及下列工具）。
-- 主机需要 POSIX 登录 shell（sh、bash、zsh、ksh），以及 `awk`、`cat`、`date`、`find`、`grep`、`head`（支持 `-c`）、`mkdir`、`mv`、`rm`、`tr`、`wc`（没有 `/proc` 的主机还需要 `ps`），并要求 ssh 服务端为命令新建会话（OpenSSH 即是如此）。ssh 以无终端方式运行（`-T`），`ssh_options` 不能请求终端。每轮的状态保存在主机的 `~/.alt-agent-remote` 中。
+- **停止可以确认。** 未加 `--async` 的任务依赖连接。prompt 通过 ssh 的 stdin 发送，之后每 15 秒发送一次心跳，该轮运行期间 stdin 一直保持打开。一旦关闭（取消，或本地进程被杀、崩溃），或连续 2 分钟没有心跳（例如本机休眠，或连接断开却未关闭），远端脚本会终止协作 Agent 在那台机器上的整个进程组（先 TERM 后 KILL）。随后 `alt-agent` 再通过 ssh 确认该进程组已经结束，且只会向能确认属于本轮的进程组发信号（组长进程的启动时间与记录一致，或在 Linux 上组内有进程带有本轮的任务 ID）。若无法确认（主机不可达，或那边的进程无法识别），该轮保持待回收状态：`cancel` 会说明原因，恢复对话会被拒绝，可再次执行 `alt-agent cancel <id>` 重试。
+- **不依赖本机的任务（`--async`）。** 加上 `--async` 后，该轮不再依赖连接：输出写在那台主机上，由 `alt-agent` 取回，断线后自动重连，从断点接着取。因此连接断开、切换网络、本机休眠或重启都不会中断它（重启后，下一次 `status` 或 `wait` 会接着跟进）；断线期间结束的任务，联网后照样能拿到结果。完全失去联系超过 transport 的 `offline_limit` 后任务会被终止（默认 `"2h"`，最短 `"2m"`；设为 `"0"` 则不允许 `--async`），也可以用 `--offline-limit <时长>`（如 `6h`）为单轮另行指定；已完成的结果在那边保留 7 天。主机不可达期间，`cancel` 同样无法送达，协作 Agent 会继续运行，直到之后某次 `cancel` 或 `status` 连上主机，或达到上述上限。`--async`、`--offline-limit` 与 `--mode` 一样按轮设置。
+- 主机、ssh 命令及其参数属于对话的一部分：修改后，进行中的对话即告结束（仅重命名 transport 不受影响）。`alt-agent doctor` 会通过 ssh 检查该主机（执行器、参数、codex 配置档文件、进程组、下列工具，以及那边的进程能否在连接断开后继续运行，这是 `--async` 的前提）。
+- 主机需要 POSIX 登录 shell（sh、bash、zsh、ksh），以及 `awk`、`cat`、`date`、`find`、`grep`、`head`（支持 `-c`）、`mkdir`、`mv`、`rm`、`tr`、`wc`（没有 `/proc` 的主机还需要 `ps`，使用 `--async` 还需要支持 `-c` 的 `tail`），并要求 ssh 服务端为命令新建会话（OpenSSH 即是如此）。ssh 以无终端方式运行（`-T`），`ssh_options` 不能请求终端。每轮的状态，以及 `--async` 任务尚未取回的输出，保存在主机的 `~/.alt-agent-remote` 中。
 - 限制：远端用户看不到的进程（例如协作 Agent 通过 `sudo` 以其他用户身份启动的进程），以及脱离该轮进程组的进程，不在跟踪范围内；agy 的命令在各自的进程组中运行，agy 被终止时会自行结束它们。按环境变量识别本轮进程、识别主机重启，仅在 Linux 主机上可用；在其他系统上，若本轮脚本已不在而其进程仍在，会报告为无法确认，需要手动检查。
 
 ### 在沙箱中执行命令的主 Agent
