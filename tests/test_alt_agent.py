@@ -2172,7 +2172,9 @@ class AltAgentTest(unittest.TestCase):
         self.without_worker(tid)
         d = self.home / 'tasks' / tid
         self.env.update(ALT_AGENT_HEARTBEAT_EVERY='0.5')
-        (d / 'meta.json').write_text(json.dumps({**self.meta(tid), 'look': {'until': 0, 'by': 2 ** 22 + 1, 'by_start': 'x'}}))
+        gone = subprocess.Popen(['true'])                           # a pid that did exist: macOS's ps takes no larger ones
+        gone.wait()
+        (d / 'meta.json').write_text(json.dumps({**self.meta(tid), 'look': {'until': 0, 'by': gone.pid, 'by_start': 'x'}}))
         t0 = time.time()
         self.worker(tid, "A.FOLLOW_SCRIPT = 'echo alt-agent-remote $2 out 1000000; while :; do echo x; sleep 0.1; done'",
                     call='A.follow([sys.argv[2], "--"])')
