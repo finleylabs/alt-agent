@@ -891,8 +891,8 @@ HOST_HELP = ('host: a Host from your ssh config, or user@host (ssh runs without 
              'be set up)')
 ROOT_HELP = ('workdir_root: the directory there that holds your projects and worktrees, e.g. /srv/code; --workdir must lie '
              'under it and may be relative to it (empty: any directory)')
-OFFLINE_HELP = ('offline limit: how long a round submitted with --async goes on there without contact with this machine, '
-                'e.g. 30m or 2h; at least 2m (0: no --async rounds there; empty: 2h). ask --offline-limit sets it for one round')
+LIMIT_HELP = ('time limit: how long a round submitted with --async may run there before it is stopped, e.g. 30m or 8h; at least '
+              '1m (empty: as long as it needs). ask --time-limit sets it for one round')
 
 
 def modes_there(p):
@@ -1082,7 +1082,7 @@ class UI:
     def session_fields(self):
         """{profile: the fields alt-agent compares before resuming one of its conversations}: the binary or command
         templates, the model, the codex profile, the args and where its transport leads (not the transport's name,
-        workdir_root or offline_limit), and a command profile's modes (part of its command line); with the defaults alt-agent fills in,
+        workdir_root, time_limit or async), and a command profile's modes (part of its command line); with the defaults alt-agent fills in,
         so writing out a default (args = []) is no change."""
         try:
             profiles = self.ed.data().get('profiles', {})
@@ -1641,9 +1641,10 @@ class UI:
             table, users = ('transports', name), self.transport_users(name)
             items = [('host', str(t.get('host', '')), 'host'),
                      ('workdir_root', str(t.get('workdir_root') or '(none: --workdir may name any directory there)'), 'workdir_root'),
-                     ('offline limit', '(2h)' if t.get('offline_limit') is None else str(t['offline_limit']), 'offline_limit'),
+                     ('time limit', '(none)' if t.get('time_limit') is None else str(t['time_limit']), 'time_limit'),
                      ('ssh options', show_value(t.get('ssh_options', [])), 'ssh_options'),
                      ('ssh command', str(t.get('ssh') or '(ssh on PATH)'), 'ssh'),
+                     ('--async rounds', 'not allowed' if t.get('async') is False else 'allowed', 'async'),
                      ('', '', None), ('rename', '', 'rename'), ('remove transport', '', 'remove')]
             title = 'transport %s  -  %s  -  %s' % (
                 name, t.get('type'), 'used by %s (alt-agent doctor checks it)' % ', '.join(users) if users else
@@ -1657,6 +1658,8 @@ class UI:
                     return
             elif act == 'rename':
                 name = self.rename_transport(name, users) or name
+            elif act == 'async':
+                self.set(table, 'async', None if t.get('async') is False else False)
             elif act == 'ssh_options':
                 v = self.ask('ssh options: extra ssh arguments before the host, as a TOML array, e.g. ["-p", "2222"]; '
                              'better kept in your ssh config', show_value(t.get('ssh_options', [])))
@@ -1672,7 +1675,7 @@ class UI:
                 elif value != t.get('ssh_options', []):
                     self.set(table, 'ssh_options', value or None)
             else:
-                v = self.ask({'host': HOST_HELP, 'workdir_root': ROOT_HELP, 'offline_limit': OFFLINE_HELP,
+                v = self.ask({'host': HOST_HELP, 'workdir_root': ROOT_HELP, 'time_limit': LIMIT_HELP,
                               'ssh': 'ssh command: the ssh program to run (empty: ssh on PATH)'}[act], '' if t.get(act) is None else str(t[act]))
                 if v is None or (v.strip() or None) == t.get(act):
                     continue

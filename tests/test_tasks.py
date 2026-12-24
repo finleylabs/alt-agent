@@ -166,13 +166,14 @@ class InfoTest(unittest.TestCase):
         codex = meta('x', usage_total=total, usage=total)
         self.assertIn('Session     total so far: input 140', '\n'.join(b.info_lines(Path('/x'), codex, 100)))
 
+    def test_round_that_runs_elsewhere_by_itself(self):
+        b = T.Browser(None, None)
+        m = meta('x', status='running', remote={'host': 'devbox'})
+        self.assertNotIn('by itself', '\n'.join(b.info_lines(Path('/x'), m, 100)))
+        self.assertIn('runs on devbox by itself; what is shown is as of the last look', ' '.join('\n'.join(
+            b.info_lines(Path('/x'), {**m, 'async': True}, 100)).split()))
 
-    def test_what_status_does_about_a_gone_worker(self):
-        self.assertEqual(T.settles({'async': True}), 'records it as failed')                # on this machine it went too
-        self.assertEqual(T.settles({'remote': {'host': 'h'}}), 'records it as failed')
-        self.assertIn('follows it again', T.settles({'async': True, 'remote': {'host': 'h'}}))
-
-    def test_log_of_a_round_followed_elsewhere(self):
+    def test_log_of_a_round_there(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             (d / 'log.txt').write_text('')
