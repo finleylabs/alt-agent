@@ -167,6 +167,22 @@ class InfoTest(unittest.TestCase):
         self.assertIn('Session     total so far: input 140', '\n'.join(b.info_lines(Path('/x'), codex, 100)))
 
 
+    def test_what_status_does_about_a_gone_worker(self):
+        self.assertEqual(T.settles({'async': True}), 'records it as failed')                # on this machine it went too
+        self.assertEqual(T.settles({'remote': {'host': 'h'}}), 'records it as failed')
+        self.assertIn('follows it again', T.settles({'async': True, 'remote': {'host': 'h'}}))
+
+    def test_log_of_a_round_followed_elsewhere(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / 'log.txt').write_text('')
+            self.assertIn('log empty', T.activity(d, time.time()))
+            (d / 'remote.log').write_text('from there')
+            self.assertRegex(T.activity(d, time.time()), '^log 10 B, written')
+            self.assertEqual(T.tab_file('Log', d), d / 'remote.log')    # what the tab shows, and p prints
+            self.assertEqual(T.tab_file('Reply', d), d / 'reply.md')
+
+
 class BrowserTest(unittest.TestCase):
     """The real command in a pseudo-terminal, on records made with the fake executor."""
     KEYS = {'DOWN': '\x1b[B', 'UP': '\x1b[A', 'RIGHT': '\x1b[C', 'LEFT': '\x1b[D', 'ENTER': '\r', 'ESC': '\x1b', 'TAB': '\t'}

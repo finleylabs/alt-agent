@@ -9,7 +9,7 @@ No new client, orchestration framework, or daemon required: ships as a self-cont
 - **Consult, review, and follow up** — `ask` questions or `review` files, plans, and code changes with optional `--context` files, and continue via `--resume` using the peer's native session.
 - **Any CLI as a peer agent** — Codex, Claude Code, Antigravity CLI (`agy`), and pi are directly supported; any other local or remote CLI can be added via a custom command profile (mark one that cannot see local files with `files = "none"`).
 - **Permission per round** — read-only by default (`--mode plan`), or grant file edits and command execution per round (`edit`, `auto`, `danger`).
-- **Asynchronous execution** — the peer runs in a detached background process with bounded waits (60 s by default), returning a task id if still running so the main agent can keep working and collect the reply later with `alt-agent wait <id>`.
+- **Asynchronous execution** — the peer runs in a detached background process with bounded waits (60 s by default), returning a task id if still running so the main agent can keep working and collect the reply later with `alt-agent wait <id>`. With `--async`, a call returns the task id at once, and a round on another machine goes on even if the connection is lost.
 
 ## Requirements
 
@@ -91,7 +91,7 @@ alt-agent doctor --live    # also runs a real call (and resume test when support
 alt-agent doctor --live --profile astra   # only that profile (--profile is repeatable, also without --live)
 ```
 
-`ask`, `review`, and `wait` accept `--wait <seconds>`; `ask` and `review` accept `--mode plan|edit|auto|danger` (default `plan`, set per round) and `--context <file>` (repeatable). `ask -f q.md` reads the question from a file.
+`ask`, `review`, and `wait` accept `--wait <seconds>`; `ask` and `review` accept `--async` (return the task id at once and collect the result with `wait`; for a peer on another machine, also [go on without the connection](#peers-on-another-machine-transports)), `--mode plan|edit|auto|danger` (default `plan`, set per round) and `--context <file>` (repeatable). `ask -f q.md` reads the question from a file.
 
 ### Allowing file edits
 
@@ -134,6 +134,7 @@ A codex, claude or agy peer can work on another machine, on the files there: for
 type         = "ssh"
 host         = "devbox"              # a Host from your ssh config (or user@host); BatchMode is on, so set up keys
 workdir_root = "/srv/code"           # optional: --workdir must lie under it, and a relative one is resolved against it
+offline_limit = "2h"                 # optional: how long an --async round goes on there without contact
 
 [profiles.sol-devbox]
 executor  = "codex"
@@ -146,14 +147,16 @@ modes     = ["plan", "edit", "auto"]
 ```sh
 alt-agent ask --profile sol-devbox --workdir my-service --mode auto "Fix the failing test in pkg/billing and run the tests"
 alt-agent ask --resume last --mode auto "Also cover the retry path"   # a resume keeps the host and directory
+alt-agent ask --resume last --mode auto --async "Now run the whole test suite and fix what fails"   # goes on without this machine
 ```
 
 - A new conversation names its working directory there with `--workdir` (an absolute path, one under `~`, or one relative to `workdir_root`); a resume keeps it. Only `ask` (a peer there can run `git diff` itself); `review` is refused.
 - An agy peer there takes `plan` (read-only, as on this machine) and `danger` (everything, unattended) only; `edit` and `auto` are refused. Its session settings go on agy's command line there, so `--settings` in `args` is refused: put your own (e.g. a proxy) in agy's settings on that host.
 - Before a round, `alt-agent` checks over ssh that the directory, the executor and (with `codex_profile`) its file exist there, and refuses the round otherwise; the round script checks the profile file again just before it starts codex.
-- **Stopping is confirmed.** The prompt goes over ssh's stdin, followed by a heartbeat every 15 seconds, and stdin stays open while the round runs. When it closes (a cancel, or this side killed or crashed) or goes silent for 2 minutes (e.g. this machine sleeps, or the connection drops without closing), the round script stops the peer's whole process group there (TERM, then KILL). `alt-agent` then confirms over ssh that the group is gone, signalling only a group it can identify as the round's (its leader with the start time recorded, or on Linux a member carrying the round's id). If it cannot confirm (the host is unreachable, or processes there cannot be identified), the round stays pending: `cancel` reports why, a resume is refused, and `alt-agent cancel <id>` retries.
-- The host, its ssh command and options are part of the conversation: changing them ends its open conversations (renaming the transport does not). `alt-agent doctor` checks the host over ssh (the executor, its options, the codex profile file, process groups, the tools below).
-- The host needs a POSIX login shell (sh, bash, zsh, ksh), the tools `awk`, `cat`, `date`, `find`, `grep`, `head` (with `-c`), `mkdir`, `mv`, `rm`, `tr` and `wc` (`ps` too on hosts without `/proc`), and an ssh server that starts commands in a session of their own (OpenSSH does). ssh runs without a terminal (`-T`); `ssh_options` may not ask for one. Round state lives in `~/.alt-agent-remote` on the host.
+- **Stopping is confirmed.** Unless it was submitted with `--async`, a round depends on the connection. The prompt goes over ssh's stdin, followed by a heartbeat every 15 seconds, and stdin stays open while the round runs. When it closes (a cancel, or this side killed or crashed) or goes silent for 2 minutes (e.g. this machine sleeps, or the connection drops without closing), the round script stops the peer's whole process group there (TERM, then KILL). `alt-agent` then confirms over ssh that the group is gone, signalling only a group it can identify as the round's (its leader with the start time recorded, or on Linux a member carrying the round's id). If it cannot confirm (the host is unreachable, or processes there cannot be identified), the round stays pending: `cancel` reports why, a resume is refused, and `alt-agent cancel <id>` retries.
+- **Rounds that go on without this machine (`--async`).** With `--async`, a round there does not depend on the connection: its output is written on that host, and `alt-agent` fetches it, reconnecting as needed, from where it left off. So the round survives a dropped connection, a change of network, and this machine sleeping or restarting (the next `status` or `wait` picks it up again), and a round that ended meanwhile delivers its result once the host can be reached. Without any contact it is stopped after the transport's `offline_limit` (default `"2h"`, at least `"2m"`; `"0"` refuses `--async` there); a finished result is kept there for 7 days. While the host cannot be reached, `cancel` cannot reach the peer either: it goes on until a later `cancel` or `status` gets through, or until the limit. `--async` is set per round, like `--mode`.
+- The host, its ssh command and options are part of the conversation: changing them ends its open conversations (renaming the transport does not). `alt-agent doctor` checks the host over ssh (the executor, its options, the codex profile file, process groups, the tools below, and whether processes there outlive the connection, as `--async` needs).
+- The host needs a POSIX login shell (sh, bash, zsh, ksh), the tools `awk`, `cat`, `date`, `find`, `grep`, `head` (with `-c`), `mkdir`, `mv`, `rm`, `tr` and `wc` (`ps` too on hosts without `/proc`, and `tail` with `-c` for `--async`), and an ssh server that starts commands in a session of their own (OpenSSH does). ssh runs without a terminal (`-T`); `ssh_options` may not ask for one. Round state, and the output of `--async` rounds until it is fetched, lives in `~/.alt-agent-remote` on the host.
 - Limits: processes the remote user cannot see (e.g. ones a helper started as another user through `sudo`), or that left the round's process group, are not tracked; agy runs its commands in groups of their own and ends them itself when it is stopped. Identifying a round's processes by their environment, and recognising a reboot, work on Linux hosts; elsewhere a round whose script is gone but whose processes remain is reported as not confirmed, to check by hand.
 
 ### Agents that sandbox shell commands
