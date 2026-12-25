@@ -88,7 +88,7 @@ if flag('--mode') == 'auto' and os.environ.get('FAKE_AGY_NO_SANDBOX'):
 
 step = {'input_tokens': 100, 'output_tokens': 10, 'thinking_tokens': 8, 'cache_read_tokens': 900}
 total = {k: v * len(turns) for k, v in step.items()}   # the conversation's running total
-print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'cwd': os.getcwd()}}))
+print(json.dumps({'event': 'init', 'conversation_id': cid, 'init': {'cwd': os.getcwd(), 'model': flag('--model')}}))
 print('a diagnostic line that is not JSON')
 print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': cid, 'step_index': 1, 'state': 'ACTIVE',
                                                            'text_delta': 'partial'}}))

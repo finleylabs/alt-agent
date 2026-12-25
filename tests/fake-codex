@@ -7,7 +7,9 @@ and silently ignores a profile whose $CODEX_HOME/<name>.config.toml is missing. 
 to $FAKE_STATE/codex-args (one JSON array per line), and the last round's process id to $FAKE_STATE/codex-pid. The reply
 names the working directory; FAKE_SLEEP=<sec> in the prompt makes it sleep first, FAKE_HOLD makes it print the session
 and a line of progress and then wait for $FAKE_STATE/go, FAKE_STUBBORN leaves a child that
-ignores SIGTERM (its pid in $FAKE_STATE/codex-stubborn).
+ignores SIGTERM (its pid in $FAKE_STATE/codex-stubborn). With $FAKE_CODEX_MODEL it also records the session under
+$CODEX_HOME/sessions, as codex does, each turn with its model (the one given with -m, or that one), and its usage then
+is the session's running total.
 """
 import json
 import os
@@ -78,7 +80,18 @@ if 'FAKE_HOLD' in prompt:
 reply = 'codex ok profile=%s resumed=%s cwd=%s' % (profile or '-', 'yes' if resume else 'no', os.getcwd())
 if '-o' in opts:
     Path(opts[opts.index('-o') + 1]).write_text(reply)
+turns = 1
+if os.environ.get('FAKE_CODEX_MODEL'):
+    found = list((home / 'sessions').glob('*/*/*/rollout-*-%s.jsonl' % sid))
+    record = found[0] if found else home / 'sessions/2026/01/02' / ('rollout-2026-01-02T03-04-05-%s.jsonl' % sid)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    with open(record, 'a') as f:
+        for ev in ({'type': 'turn_context', 'payload': {'model': opts[opts.index('-m') + 1] if '-m' in opts else
+                                                        os.environ['FAKE_CODEX_MODEL']}},
+                   {'type': 'response_item', 'payload': {'text': 'the words "turn_context" and "model": "other"'}}):
+            f.write(json.dumps(ev) + '\n')
+    turns = record.read_text().count('"type": "turn_context"')
 events += [{'type': 'item.completed', 'item': {'type': 'agent_message', 'text': reply}},
-           {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'cached_input_tokens': 0, 'output_tokens': 3}}]
+           {'type': 'turn.completed', 'usage': {'input_tokens': 10 * turns, 'cached_input_tokens': 0, 'output_tokens': 3 * turns}}]
 for ev in events:
     print(json.dumps(ev), flush=True)

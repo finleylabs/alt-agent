@@ -1,46 +1,5 @@
 #!/usr/bin/env python3
-"""alt-agent: a harness that lets an AI agent ask a different model for help.
-
-Usage:
-  alt-agent ask "<question>" (--profile <profile> [--workdir <dir>] | --resume <id|label|last>) [-f q.md]
-                [--context <file>]... [--mode <mode>] [--label <name>] [--async [--time-limit <time>]] [--wait <sec>]
-  alt-agent review --goal "<goal>" [<path>...] (--profile <profile> [--workdir <dir>] | --resume <id|label|last>)
-                   [--base <ref>] [--context <file>]... [--mode <mode>] [--label <name>] [--async] [--wait <sec>]
-  alt-agent wait <id|label|last> [--wait <sec>]
-  alt-agent status [id|label|last] [--all] [--limit <n>]
-  alt-agent cancel <id|label|last>
-  alt-agent tasks
-  alt-agent config [--default]
-  alt-agent config edit
-  alt-agent doctor [--profile <profile>]... [--live [--wait <sec>]]
-
-A new conversation names its helper with --profile (one of the selectable profiles, listed with their notes by
-status); a resume keeps the conversation's profile.
---mode sets the helper's permission mode for this round: plan (read-only, the default), edit, auto or danger.
-Each round sets its own mode; a resume does not inherit it.
---async submits the round and returns its task id at once; collect the result with wait. Together with --wait, it
-first waits that long for the result, and the round goes on if it takes longer. On another machine such a round then
-runs without a connection, and nothing here connects by itself: wait and status <id> do, and fetch what there is. It
-may run for as long as it needs, or for --time-limit (e.g. 30m, 6h; 0: none; by default the transport's time_limit, if
-it has one). Without --async, a round there is stopped when the connection is lost. Set per round, like --mode.
-The helper runs in the root of the git work tree containing the current directory, or else in the current
-directory, or in --workdir; a resume runs where its conversation started. A profile with a transport runs on another
-machine: a new conversation there names its working directory with --workdir (ask only).
-References: a task id (global), a label or last (both within this scope: the host session, or the working
-directory when the host exposes no session id); for ask / review, --resume last picks the most recent task of
-the same tier. Data and config live in $ALT_AGENT_HOME (default <home>/.alt-agent).
-config prints the config text in effect (config.toml, or the built-in default without it); --default prints
-the built-in default, e.g. to start a config file: alt-agent config --default > ~/.alt-agent/config.toml
-tasks opens a read-only task browser in the terminal: conversations of every scope (running and failed first), each
-round's reply, prompt, log and details, and per-profile statistics with token use.
-config edit opens an interactive editor in the terminal (up / down to move, Enter to open, Save / Exit buttons).
-doctor checks the config and the executors without a model call; --live also makes a real round (and a resume)
-with each selectable profile, in its least permissive mode, waiting up to --wait seconds per round (default 300); a
-round still running then keeps running like any task. --profile (repeatable) limits the checks to those profiles.
-
-Exit codes: 0 done; 1 failed or cancelled; 2 refused (arguments / config / round limit);
-3 still running, continue with `alt-agent wait <id>`.
-"""
+"""alt-agent: a harness that lets an AI agent ask a different model for help. Its commands: OVERVIEW and HELP below."""
 import os
 import sys
 
@@ -66,6 +25,7 @@ import json  # noqa: E402
 import math  # noqa: E402
 import posixpath  # noqa: E402
 import pwd  # noqa: E402
+import queue  # noqa: E402
 import re  # noqa: E402
 import secrets  # noqa: E402
 import select  # noqa: E402
@@ -83,7 +43,7 @@ if sys.version_info < (3, 11):
     sys.exit('alt-agent requires Python 3.11 or later (it uses the standard library tomllib)')
 import tomllib  # noqa: E402
 
-VERSION = '0.6.1'
+VERSION = '0.7.0'
 SELF = os.path.abspath(__file__)
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_RUNNING = 0, 1, 2, 3
 FINAL = ('done', 'failed', 'cancelled')
@@ -464,6 +424,10 @@ def fmt_size(n):
     return '%dB' % n if n < 1024 else '%.1fKB' % (n / 1024) if n < 1024 ** 2 else '%.1fMB' % (n / 1024 ** 2)
 
 
+class HelpAsked(Exception):
+    """-h or --help after a command."""
+
+
 def parse_args(argv, spec):
     """spec: option name -> 'flag' | 'value' | 'multi' (repeatable). Supports --opt=value and -- to end options."""
     opts, rest, i, positional_only = {}, [], 0, False
@@ -476,6 +440,8 @@ def parse_args(argv, spec):
         else:
             name, eq, val = a.partition('=')
             if name not in spec:
+                if a in ('-h', '--help'):
+                    raise HelpAsked
                 raise Refuse('unknown option: %s' % name)
             if spec[name] == 'flag':
                 if eq:   # e.g. --live=false must not turn the flag on
@@ -886,7 +852,8 @@ def profile_lines(cfg):
         return ('; runs on %s (needs --workdir there%s; ask only%s)' % (
             t['host'], ', under %s' % t['workdir_root'] if t.get('workdir_root') else '',
             '; no --async' if not t['async'] else '; --async: at most %s' % fmt_span(t['time_limit']) if t['time_limit'] else '')) if t else ''
-    return ['  %s  modes: %s; %s%s  %s' % (name, ', '.join(cfg['profiles'][name]['modes'] or MODES),
+    width = max(map(len, cfg['selectable']), default=0)
+    return ['  %-*s  modes: %s; %s%s  %s' % (width, name, ', '.join(cfg['profiles'][name]['modes'] or MODES),
                                          'resume' if can_resume(cfg['profiles'][name]) else 'no resume',
                                          where(cfg['profiles'][name]), cfg['profiles'][name]['note'])
             for name in cfg['selectable']]
@@ -1786,13 +1753,13 @@ def resolve_ref(ref, ctx, tier=None):
         for d, meta in list_tasks(ctx.scope):
             if tier is None or meta.get('tier') == tier:
                 return d
-        raise Refuse('no %stask yet in this scope (%s)' % (tier + ' ' if tier else '', ctx.scope))
+        raise Refuse('no %stask yet in this %s' % (tier + ' ' if tier else '', scope_name(ctx)))
     if not LABEL_RE.match(ref):
         raise Refuse('not a valid task id or label: %r' % ref)
     for d, meta in list_tasks(ctx.scope):
         if meta.get('label') == ref:
             return d
-    raise Refuse('no task labelled %r in this scope (%s); use the task id instead (see alt-agent status --all)' % (ref, ctx.scope))
+    raise Refuse('no task labelled %r in this %s; alt-agent status --all lists the others' % (ref, scope_name(ctx)))
 
 
 def resolve_any(ref):
@@ -2029,6 +1996,38 @@ def token_usage(total, cached, output, before=None):
     return out
 
 
+def model_name(v):
+    """A model's name as an executor reports it, or None if it is not one."""
+    return v.strip()[:100] if isinstance(v, str) and v.strip() and v.isprintable() else None
+
+
+def round_use(meta, result):
+    """(token use, {model: token use} adding up to it) of this round, each None if unknown. result: what the executor's
+    parse() found: model (the one it ran on), or model_totals (claude: the session's running totals per model, subagents
+    included; see round_usage for what a resume makes of them).
+
+    A claude resume that continues those totals used what they grew by since the round just before, if that ended normally
+    (claude restores them only then). Whether they do also depends on claude's version, so that is only taken if it covers
+    what claude reports for this call alone: then it is at least as close as that, which lacks the subagents."""
+    usage = round_usage(meta, result.get('usage_total'), result.get('usage_own'), result.get('session_id'))
+    totals = result.get('model_totals')
+    if not totals:
+        return usage, {result['model']: usage} if usage and result.get('model') else None
+    if not meta.get('resume_session'):
+        return usage, totals
+    before = [m for _, m in list_tasks() if num(m.get('round')) == num(meta.get('round')) - 1
+              and m.get('session_id') == meta['resume_session'] and (m.get('exec') or {}).get('executor') == 'claude']
+    base = before[0].get('model_totals') if len(before) == 1 and before[0].get('status') == 'done' else None
+    if usage and base and isinstance(base, dict) and all(k in totals and isinstance(u, dict) and all(
+            type(u.get(f)) is int and u[f] >= 0 for f in usage) for k, u in base.items()):   # as parse() makes them
+        grown = {k: {f: n - base.get(k, {}).get(f, 0) for f, n in u.items()} for k, u in totals.items()}
+        grown = {k: u for k, u in grown.items() if any(u.values())}
+        whole = {f: sum(u[f] for u in grown.values()) for f in usage}
+        if all(n >= 0 for u in grown.values() for n in u.values()) and all(whole[f] >= usage[f] for f in usage):
+            return whole, grown
+    return usage, {next(iter(totals)): usage} if usage and len(totals) == 1 else None
+
+
 def round_usage(meta, total, own, session_id=None):
     """This round's token use. total: the executor's running total for the native session (codex; claude's
     modelUsage, which includes subagents; agy's result usage); own: what it reports for this call alone (claude's
@@ -2039,7 +2038,8 @@ def round_usage(meta, total, own, session_id=None):
     its total minus the total of the round just before it, when that one recorded a total and the session did not
     change (no fork); a round in between without a total may have used tokens, so then the use is unknown. Claude's
     total on a resume depends on its version (restored from 2.1.277, and then only if the earlier process exited
-    normally) and follows forks, so a claude resume reports own instead: its main loop, subagents not counted."""
+    normally) and follows forks, so a claude resume reports own instead: its main loop, subagents not counted (round_use
+    adds them where it can)."""
     if not meta.get('resume_session'):
         return total or own
     executor = (meta.get('exec') or {}).get('executor')
@@ -2189,7 +2189,33 @@ class CodexAdapter:
         return [*head, 'exec', *common, '-']
 
     @staticmethod
-    def parse(tdir, rc):
+    def session_model(session_id, workdir):
+        """The model of a session's latest turn, from codex's own record of the session on this machine; None if there is
+        no such record. codex exec --json does not name the model."""
+        found = None
+        if re.fullmatch(r'[0-9A-Za-z-]{8,64}', session_id or ''):
+            for path in (codex_home(workdir) / 'sessions').glob('*/*/*/rollout-*-%s.jsonl' % session_id):
+                with contextlib.suppress(OSError), open(path, 'rb') as f:
+                    for line in f:
+                        if b'"turn_context"' in line:
+                            with contextlib.suppress(ValueError):
+                                ev = json.loads(line)
+                                if isinstance(ev, dict) and ev.get('type') == 'turn_context' and isinstance(ev.get('payload'), dict):
+                                    found = model_name(ev['payload'].get('model')) or found
+        return found
+
+    @classmethod
+    def model(cls, meta, session_id):
+        """The model of a round: the profile's, or else what codex recorded (a round on another machine: unknown)."""
+        ran = meta.get('exec') or {}
+        if ran.get('model') or ran.get('transport'):
+            return model_name(ran.get('model'))
+        with contextlib.suppress(Exception):   # a side note, which must not cost the reply
+            return cls.session_model(session_id, meta.get('workdir'))
+        return None
+
+    @classmethod
+    def parse(cls, tdir, rc):
         """Parse the JSONL line by line (without loading it all into memory). Success requires turn.completed;
         the final reply comes from the -o file, falling back to the last agent_message only if it is missing.
         turn.completed carries the session's running token total (codex's input_tokens include the cached ones);
@@ -2232,7 +2258,8 @@ class CodexAdapter:
             error = 'the helper gave no reply'
         else:
             error = None
-        return {'reply': reply, 'session_id': session_id, 'error': error, 'usage_total': total}
+        return {'reply': reply, 'session_id': session_id, 'error': error, 'usage_total': total,
+                'model': cls.model(read_json(tdir / 'meta.json', {}) or {}, session_id) if total else None}
 
 
 class CommandAdapter:
@@ -2400,12 +2427,19 @@ class ClaudeAdapter:
             return sum(n), n[2], u.get(keys[3])
 
         total = own = None
-        for u in (data.get('modelUsage') or {}).values() if isinstance(data.get('modelUsage'), dict) else ():
+        models, named = {}, True
+        for name, u in data['modelUsage'].items() if isinstance(data.get('modelUsage'), dict) else ():
             if isinstance(u, dict):
-                total = token_usage(*claude_usage(u, ('inputTokens', 'cacheCreationInputTokens', 'cacheReadInputTokens', 'outputTokens')), total)
+                one = token_usage(*claude_usage(u, ('inputTokens', 'cacheCreationInputTokens', 'cacheReadInputTokens', 'outputTokens')))
+                if not any(one.values()):   # nothing counted, e.g. a round that failed at once
+                    continue
+                total = token_usage(one['input'], one['cached'], one['output'], total)
+                named = named and bool(model_name(name))
+                models[model_name(name)] = one
         if isinstance(data.get('usage'), dict):
             own = token_usage(*claude_usage(data['usage'], ('input_tokens', 'cache_creation_input_tokens',
                                                             'cache_read_input_tokens', 'output_tokens')))
+            own = own if any(own.values()) else None
         reply = data.get('result') if isinstance(data.get('result'), str) else None
         if rc != 0 or data.get('is_error'):
             error = (reply or '').strip()[:2000] or 'claude exit code %s' % rc
@@ -2414,7 +2448,7 @@ class ClaudeAdapter:
         else:
             error = None
         return {'reply': reply, 'session_id': data.get('session_id') or st['session_id'], 'error': error, 'warning': warning,
-                'usage_total': total, 'usage_own': own}
+                'usage_total': total, 'usage_own': own, 'model_totals': models if models and named else None}
 
 
 class AgyAdapter:
@@ -2658,8 +2692,7 @@ class AgyAdapter:
         if rc == 0:
             ok, reason = cls.sandbox_available(prof)
             if ok:
-                out.append((True, 'terminal sandbox available: ' + ('plan rounds run commands in it' if remote else
-                                  'plan and edit rounds run commands in it, auto rounds use agy\'s Auto mode')))
+                out.append((True, 'terminal sandbox available'))
             elif reason.startswith('the probe failed'):
                 out.append((False, 'could not check the terminal sandbox: %s' % reason))
             elif remote:   # informational, as below
@@ -2711,14 +2744,14 @@ class AgyAdapter:
         response; the conversation id comes from the result or else the first event carrying one, and a resumed
         round keeps the one it resumed. Token use: the result's usage is the conversation's running total, each
         step_update's usage that step's own, so their sum is this call's; agy counts cache reads apart from
-        input_tokens, and its output_tokens include thinking. stderr is read at its start (the Auto mode warning
-        comes first) and its end."""
+        input_tokens, and its output_tokens include thinking. The model comes from the init event. stderr is read at its
+        start (the Auto mode warning comes first) and its end."""
         def counts(u):
             n = [max(0, u[k]) if isinstance(u.get(k), int) and not isinstance(u.get(k), bool) else 0
                  for k in ('input_tokens', 'cache_read_tokens', 'output_tokens')]
             return n[0] + n[1], n[1], n[2]
 
-        sid, result, steps = None, None, {}
+        sid, result, steps, model = None, None, {}, None
         with contextlib.suppress(OSError), open(tdir / 'stdout.txt', encoding='utf-8', errors='replace') as f:
             for line in f:
                 try:
@@ -2732,7 +2765,9 @@ class AgyAdapter:
                 cid = ev.get('conversation_id') or body.get('conversation_id')
                 cid = cid if isinstance(cid, str) and cid else None
                 sid = sid or cid
-                if ev.get('event') == 'result':
+                if ev.get('event') == 'init':
+                    model = model_name(body.get('model')) or model
+                elif ev.get('event') == 'result':
                     result = body
                 elif ev.get('event') == 'step_update' and isinstance(body.get('usage'), dict):
                     c = counts(body['usage'])
@@ -2757,7 +2792,7 @@ class AgyAdapter:
         if result is None:
             tail_text = '\n'.join(lines[-5:])[-1500:]
             return {'reply': None, 'session_id': sid, 'warning': '; '.join(warnings) or None, 'usage_total': None,
-                    'usage_own': own, 'error': 'agy output has no result event (exit code %s)%s'
+                    'usage_own': own, 'model': model, 'error': 'agy output has no result event (exit code %s)%s'
                                                % (rc, ': ' + tail_text if tail_text else '')}
         if isinstance(result.get('conversation_id'), str) and result['conversation_id']:
             sid = result['conversation_id']
@@ -2791,7 +2826,7 @@ class AgyAdapter:
         elif not error and not sid:
             warnings.append('agy reported no conversation id, so this conversation cannot be resumed')
         return {'reply': reply, 'session_id': sid, 'error': error, 'warning': '; '.join(warnings) or None,
-                'usage_total': total, 'usage_own': own}
+                'usage_total': total, 'usage_own': own, 'model': model}
 
 
 ADAPTERS = {'codex': CodexAdapter, 'claude': ClaudeAdapter, 'agy': AgyAdapter, 'command': CommandAdapter}
@@ -3073,10 +3108,9 @@ def finish(tdir, me, rc, result):
                 finalize_files(tdir, meta)
             return
         ok = not result.get('error')
-        usage = None
+        usage = models = None
         with contextlib.suppress(Exception):   # token use is a side note: failing to work it out (e.g. an unreadable
-            usage = round_usage(meta, result.get('usage_total'), result.get('usage_own'),   # record) must not lose the round
-                                result.get('session_id'))
+            usage, models = round_use(meta, result)                                         # record) must not lose the round
         if ok:
             # the reply first, then the final state: meta.json decides, so an interruption in between leaves a
             # running task that recovery marks failed (finalize_files then removes the orphaned reply)
@@ -3095,11 +3129,16 @@ def finish(tdir, me, rc, result):
             meta['remote_stop_at'] = result['remote_stop_at']
         # token use, kept in meta.json so it survives record = lean (which deletes stdout.txt); the session's running
         # total only from codex, whose rounds report no use of their own (see round_usage: claude's total does not
-        # reliably continue the session, and agy reports each call's own use)
+        # reliably continue the session, and agy reports each call's own use); claude's per model, for the next round to
+        # compare with (see round_use)
         if result.get('usage_total') and (meta.get('exec') or {}).get('executor') == 'codex':
             meta['usage_total'] = result['usage_total']
+        if result.get('model_totals'):
+            meta['model_totals'] = result['model_totals']
         if usage:
             meta['usage'] = usage
+        if usage and models:
+            meta['models'] = models
         if result.get('reap_left'):
             # the helper exited but processes remain in its group (or their state is unknown): keep the result,
             # mark for reaping; no resume until reaping completes
@@ -3205,15 +3244,15 @@ def connection_note(tdir, meta, cfg):
     if not t:
         return None
     if not meta.get('async'):
-        return 'the round depends on the connection to %s: the helper there is stopped if it is lost%s' % (
-            t['host'], ' (a round submitted with --async goes on)'
+        return 'the round stops if the connection to %s is lost%s' % (
+            t['host'], ' (one with --async goes on)'
             if (cfg['transports'].get(t.get('name')) or {}).get('async') else '')
     far = read_json(tdir / 'remote.json', {}) or {}
     limit = num((meta.get('remote') or {}).get('time_limit'))
-    keeps = ('the helper runs on %s by itself%s; alt-agent wait or status %s connects and fetches what there is. A finished '
-             'result is kept there for %d days' % (t['host'], ', for at most %s' % fmt_span(limit) if limit else '', meta.get('id'), RESULT_DAYS))
+    keeps = 'the round runs on %s by itself%s; its result is kept there for %d days' % (
+        t['host'], ', for at most %s' % fmt_span(limit) if limit else '', RESULT_DAYS)
     if far.get('lost'):
-        return 'no contact with %s since %s (%s): %s. Try again later: %s' % (
+        return 'no contact with %s since %s (%s): %s. Try again later; %s' % (
             t['host'], time.strftime('%Y-%m-%d %H:%M', time.localtime(num(far.get('contact')))),
             fmt_dur(now() - num(far.get('contact'))), far.get('why'), keeps)
     return keeps
@@ -3222,27 +3261,24 @@ def connection_note(tdir, meta, cfg):
 def delivery_note(meta):
     """For a round that ended failed or cancelled: whether alt-agent had tried to launch its helper (child_pid
     recorded), so whether the helper may have received the round and acted on it."""
-    if meta.get('not_started'):
-        return 'note: the helper was not started for this round, so it did not receive it'
-    if not meta.get('child_pid'):
-        return 'note: alt-agent had not tried to launch the helper for this round, so it did not receive it'
-    mode = meta.get('mode') or 'plan'
-    return ('note: alt-agent had tried to launch the helper for this round, so it may have received it and acted on part of it%s'
-            % ('' if mode == 'plan' else ' (in %s mode it may have changed files)' % mode))
+    if meta.get('not_started') or not meta.get('child_pid'):
+        return 'note: the helper did not receive this round'
+    return 'note: the helper may have acted on part of this round%s' % (
+        '' if (meta.get('mode') or 'plan') == 'plan' else ' and changed files')
 
 
 def context_note(meta, cfg):
-    """The round's --context attachments: how many and how large; for a helper that cannot see local files, also
-    whether they exceed context_warn. None without attachments."""
+    """(size of the round's --context attachments, warning if they exceed context_warn for a helper that cannot see local
+    files); None for what does not apply."""
     c = meta.get('context')
     if not isinstance(c, dict) or not isinstance(c.get('files'), int) or isinstance(c['files'], bool) or c['files'] < 1:
-        return None
+        return None, None
     size = num(c.get('bytes')) or 0
-    text = '--context attached %d file%s (%s) to this round' % (c['files'], '' if c['files'] == 1 else 's', fmt_size(size))
+    text = '%d file%s, %s' % (c['files'], '' if c['files'] == 1 else 's', fmt_size(size))
     if meta.get('files') == 'none' and size > cfg['context_warn']:
-        text += (', more than context_warn (%s) for a helper that cannot see local files: it gets all of it inline in '
-                 'one prompt; send only what is needed, or split the work across conversations' % fmt_size(cfg['context_warn']))
-    return text
+        return text, ('--context attached %s, more than context_warn (%s): send only what is needed, or split the work across '
+                      'conversations' % (text, fmt_size(cfg['context_warn'])))
+    return text, None
 
 
 def report(tdir, meta, cfg):
@@ -3252,12 +3288,10 @@ def report(tdir, meta, cfg):
     status = meta.get('status')
     start = num(meta.get('started_at')) or num(meta.get('submitted_at')) or now()
     elapsed = (num(meta.get('ended_at')) or now()) - start
-    attached = context_note(meta, cfg)
+    _, attached = context_note(meta, cfg)
     if status == 'running':
         print('[%s] running  %s' % (meta['id'], fmt_dur(elapsed)))
-        print(('The task runs in the background. Collect its result' if meta.get('async') else
-               'Not finished within the wait time; the task keeps running in the background. Continue waiting')
-              + ': alt-agent wait %s' % meta['id'])
+        print('It goes on in the background. Get the result: alt-agent wait %s' % meta['id'])
         print(activity_text(tdir))
         if connection_note(tdir, meta, cfg):
             print('note: %s' % connection_note(tdir, meta, cfg))
@@ -3281,6 +3315,7 @@ def report(tdir, meta, cfg):
             print('note: %s' % meta['warning'])
         if meta.get('reap_error'):
             print('note: %s' % meta['reap_error'])
+        print_tokens(meta)
         print('rounds: %s' % rounds_text(meta, cfg))
         return EXIT_OK
     print('error: %s' % (meta.get('error') or 'unknown error'))
@@ -3292,8 +3327,19 @@ def report(tdir, meta, cfg):
         print('note: %s' % meta['reap_error'])
     if status in ('failed', 'cancelled'):
         print(delivery_note(meta))
+    print_tokens(meta)
     print('rounds: %s' % rounds_text(meta, cfg))
     return EXIT_FAIL
+
+
+def print_tokens(meta, indent=''):
+    """The round's token use per model, if its executor reported any."""
+    if meta.get('usage'):
+        line = ''
+        with contextlib.suppress(Exception):   # a side note: a damaged record or installation must not cost the reply
+            line = tasks_module().tokens_line(meta)
+        if line:
+            print('%stokens: %s' % (indent, line))
 
 
 def exec_snapshot(prof):
@@ -3720,13 +3766,37 @@ def cmd_review(argv):
 # --------------------------------------------------------------------------- wait / cancel / status / doctor
 
 def cmd_wait(argv):
+    """With several tasks, each result is printed once it is there, and the time is for all of them together."""
     opts, rest = parse_args(argv, {'--wait': 'value'})
-    if len(rest) != 1:
-        raise Refuse('usage: alt-agent wait <id|label|last> [--wait <sec>]')
+    if not rest:
+        raise Refuse('usage: alt-agent wait <id|label|last>... [--wait <sec>]')
     cfg = load_config()
     wait_s = wait_seconds(opts, cfg)
-    tdir = resolve_any(rest[0])
-    return report(tdir, wait_for(tdir, wait_s), cfg)
+    tdirs = list(dict.fromkeys(resolve_any(ref) for ref in rest))   # all of them known before any is waited for
+    if len(tdirs) == 1:
+        return report(tdirs[0], wait_for(tdirs[0], wait_s), cfg)
+    ended, codes = queue.SimpleQueue(), []
+
+    def one(tdir):   # each on its own: what one of them takes (e.g. ssh to a host that does not answer) does not hold up the rest
+        try:
+            ended.put((tdir, wait_for(tdir, wait_s)))
+        except BaseException as e:
+            ended.put((tdir, e))
+    for tdir in tdirs:
+        threading.Thread(target=one, args=(tdir,), daemon=True).start()
+    for i in range(len(tdirs)):
+        tdir, got = ended.get()
+        if i:
+            print()
+        try:
+            if isinstance(got, BaseException):
+                raise got
+            codes.append(report(tdir, got, cfg))
+        except (Refuse, Fail) as e:   # e.g. its record is gone meanwhile: the others still count
+            print('error: %s' % e)
+            codes.append(EXIT_FAIL)
+        sys.stdout.flush()
+    return next((c for c in (EXIT_RUNNING, EXIT_FAIL) if c in codes), EXIT_OK)
 
 
 def cmd_cancel(argv):
@@ -3773,6 +3843,10 @@ def task_line(d, meta, cfg, where='', fresh=False):
         rounds_text(meta, cfg), meta.get('label') or '-', meta.get('question_head') or '', where)
 
 
+def scope_name(ctx):
+    return 'session' if ctx.scope_source else 'directory'
+
+
 def scope_origin(ctx):
     return 'from %s' % ctx.scope_source if ctx.scope_source else 'no host session id: grouped by working directory'
 
@@ -3797,7 +3871,7 @@ def cmd_status(argv):
             raise Refuse('the record of task %s is gone (cleaned up) or damaged' % tdir.name)
         head = chain[0][1]
         print('task %s  tier: %s  profile: %s' % (head.get('id'), head.get('tier'), head.get('profile')))
-        print('workdir: %s\nscope: %s\ndirectory: %s' % (head.get('workdir'), head.get('scope'), tdir))
+        print('workdir: %s\ndirectory: %s' % (head.get('workdir'), tdir))
         print('rounds: %s (newest first)' % rounds_text(head, cfg))
         for d, m in chain:
             print(task_line(d, m, cfg, fresh=True))   # the row and its details come from the same read
@@ -3807,12 +3881,14 @@ def cmd_status(argv):
                     print('      note: %s' % connection_note(d, m, cfg))
             if m.get('error') and m.get('status') != 'done':
                 print('      error: %s' % m['error'])
-            if context_note(m, cfg):
-                print('      note: %s' % context_note(m, cfg))
+            attached, warning = context_note(m, cfg)
+            if attached:
+                print('      note: %s' % warning if warning else '      context: %s' % attached)
             if m.get('warning'):
                 print('      note: %s' % m['warning'])
             if m.get('reap_error'):
                 print('      note: %s' % m['reap_error'])
+            print_tokens(m, '      ')
         if head.get('round', 1) > len(chain):
             print('  (other rounds have been cleaned up or are not on this chain)')
         return EXIT_OK
@@ -3824,16 +3900,14 @@ def cmd_status(argv):
     if limit < 0:
         raise Refuse('--limit needs a whole number of tasks (0 for all)')
     ctx = Ctx()   # no cleanup here (ask / review run it): status only reads, and refreshes only the rows it shows
-    print('scope: %s (%s)' % (ctx.scope, scope_origin(ctx)))
-    print('workdir for a new task: %s' % ctx.workdir)
-    print('round limit: %d    config: %s' % (cfg['max_rounds'], cfg['source']))
-    print('profiles (a new conversation names one with --profile):')
+    print('profiles:')
     for text in profile_lines(cfg):
         print(text)
     every = opts.get('--all')
     rows = list_tasks(None if every else ctx.scope)
     shown = rows if limit == 0 else rows[:limit]   # only the shown rows are refreshed (process checks)
-    title = 'tasks in all scopes' if every else 'tasks in this scope'
+    title = 'all tasks' if every else 'tasks of this %s' % scope_name(ctx)
+    print()
     if not rows:
         print('%s: (none)' % title)
         return EXIT_OK
@@ -3841,7 +3915,7 @@ def cmd_status(argv):
                                '' if len(shown) == len(rows) else '; --limit <n> for more, 0 for all'))
     for d, meta in shown:
         if every:
-            where = '  scope: %s  workdir: %s' % (meta.get('scope'), meta.get('workdir'))
+            where = '  workdir: %s' % meta.get('workdir')
         else:   # one host session can span several working directories
             where = '' if meta.get('workdir') == str(ctx.workdir) else '  workdir: %s' % meta.get('workdir')
         print(task_line(d, meta, cfg, where))
@@ -3917,7 +3991,7 @@ class TaskSource:
         not go on elsewhere without one) is flagged worker_gone in the returned meta only (process inspection reads, it
         writes nothing). Inspections stop early when should_stop() says so (the browser is leaving) or after GONE_BUDGET
         seconds."""
-        records, t = list_tasks(), now()
+        records, t = [(d, meta) for d, meta in list_tasks() if isinstance(meta.get('id'), str)], now()
         due = [meta for _, meta in records if meta.get('status') == 'running'
                and t - cls.checked.get(meta.get('id'), (0, False))[0] >= cls.GONE_RECHECK]
         due.sort(key=lambda m: cls.checked.get(m.get('id'), (0, False))[0])   # never or least recently checked first
@@ -3929,24 +4003,49 @@ class TaskSource:
                  and cls.checked.get(meta.get('id'), (0, False))[1] else meta) for d, meta in records]
 
 
+def tasks_module():
+    """alt_agent_tasks.py, next to this file: the task browser, the statistics and how token use is written. Loaded only
+    where it is needed."""
+    if 'alt_agent_tasks' not in sys.modules:
+        import importlib.util
+        sys.dont_write_bytecode = True   # no __pycache__ in the skill directory
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'alt_agent_tasks.py')
+        spec = importlib.util.spec_from_file_location('alt_agent_tasks', path)
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+        except OSError as e:
+            raise Fail('cannot load %s: %s' % (path, e))
+        sys.modules['alt_agent_tasks'] = mod
+    return sys.modules['alt_agent_tasks']
+
+
+def cmd_stats(argv):
+    """Token use per profile and model, computed from the task records (which it only reads)."""
+    opts, rest = parse_args(argv, {'--days': 'value', '--profile': 'multi', '--json': 'flag'})
+    if rest:
+        raise Refuse('usage: alt-agent stats [--days <n>] [--profile <profile>]... [--json]')
+    try:
+        days = float(opts.get('--days', 30))
+    except ValueError:
+        days = -1
+    if not 0 <= days < 1e5:   # nan too
+        raise Refuse('--days needs a number of days (0 for all)')
+    names = opts.get('--profile')
+    pairs = [(d, m) for d, m in list_tasks() if not names or m.get('profile') in names]
+    mod = tasks_module()
+    print((mod.stats_json if opts.get('--json') else mod.stats_text)(pairs, days, now()))
+    return EXIT_OK
+
+
 def cmd_tasks(argv):
-    """Interactive, read-only task browser for humans. It lives in alt_agent_tasks.py next to this file; only this
-    command loads it."""
+    """Interactive, read-only task browser for humans (see tasks_module)."""
     _, rest = parse_args(argv, {})
     if rest:
         raise Refuse('usage: alt-agent tasks')
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise Refuse('tasks is interactive and needs a terminal; alt-agent status --all lists the tasks')
-    import importlib.util
-    sys.dont_write_bytecode = True   # no __pycache__ in the skill directory
-    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'alt_agent_tasks.py')
-    spec = importlib.util.spec_from_file_location('alt_agent_tasks', path)
-    mod = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(mod)
-    except OSError as e:
-        raise Fail('cannot load the task browser %s: %s' % (path, e))
-    err, printed = mod.run(TaskSource())
+    err, printed = tasks_module().run(TaskSource())
     if err:
         raise Refuse(err)
     if printed:   # p in the browser: a file path, printed after the screen is restored (escaped if not printable)
@@ -3964,8 +4063,7 @@ def live_check(cfg, names, wait, line):
     resume that must recall the profile's own code word from its first round; all profiles at once. Each round runs
     in the profile's least permissive mode and is an ordinary ask: a round with no reply within wait keeps running
     like any task, and is reported with its id."""
-    print('live check: one real round for each of %s, plus a resume where it can resume (up to %gs per round; the '
-          'rounds are ordinary tasks, listed by alt-agent status):' % (', '.join(names), wait))
+    print('live check: a real round and a resume with each profile (up to %gs per round):' % wait)
     words = {name: 'ALT-%s' % secrets.token_hex(3).upper() for name in names}
     modes = {name: next(m for m in MODES if m in (cfg['profiles'][name]['modes'] or MODES)) for name in names}
 
@@ -3977,8 +4075,9 @@ def live_check(cfg, names, wait, line):
         m = re.match(r'\[(\S+)\] (\w+)\s+(\S+)', out)
         tid = m.group(1) if m else None
         body = out.splitlines()[1:]
-        if body and body[-1].startswith('rounds: '):
-            body = body[:-1]
+        for last in ('rounds: ', 'tokens: '):
+            if body and body[-1].startswith(last):
+                body = body[:-1]
         tail = len(body)
         while tail and body[tail - 1].startswith('note: '):
             tail -= 1
@@ -4060,8 +4159,7 @@ def cmd_doctor(argv):
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
     writable = os.access(probe, os.W_OK | os.X_OK)
-    line(writable, 'data directory %s%s (checked by permissions%s)' % (
-        DATA, '' if DATA.exists() else ' not created yet', '' if probe == DATA else ' of the nearest existing parent %s' % probe))
+    line(writable, 'data directory %s%s%s' % (DATA, '' if DATA.exists() else ' (not created yet)', '' if writable else ': no write access'))
     try:
         check_process_inspection()
         line(True, 'process inspection via %s' % PROC_METHOD)
@@ -4097,10 +4195,174 @@ def cmd_doctor(argv):
     return EXIT_OK if not problems else EXIT_FAIL
 
 
+# --------------------------------------------------------------------------- help
+
+OVERVIEW = """\
+Ask another AI agent for an answer, a review or a hand-off
+
+Usage: alt-agent <command> [options]
+
+Commands:
+  ask      Ask a question or hand over a task
+  review   Get files or git changes reviewed
+  wait     Wait for the result of one or more tasks
+  status   Show recent tasks and available profiles
+  cancel   Stop a running task
+  tasks    Browse tasks in the terminal
+  stats    Show token use per profile and model
+  config   Print or edit the configuration
+  doctor   Check the configuration and the peers
+
+Options:
+  -h, --help     Show help
+  -V, --version  Show version
+
+Run 'alt-agent <command> --help' for more information on a command."""
+
+ROUND_HELP = """\
+      --context <file>     Attach a text file (repeatable)
+      --mode <mode>        What the peer may do in this round [default: plan]
+      --label <name>       Name the conversation
+      --workdir <dir>      Directory the peer works in, for a new conversation
+                           [default: git root or current directory]
+      --wait <sec>         Seconds to wait for the reply [default: from config]
+      --async              Return at once; get the reply with 'alt-agent wait'
+"""
+
+ROUND_NOTES = """\
+  -h, --help               Show help
+
+Modes:
+  plan    Read only
+  edit    Change files
+  auto    Change files and run commands
+  danger  No protection
+
+Exit codes: 0 done, 1 failed or cancelled, 2 refused, 3 still running"""
+
+HELP = {
+    'ask': """\
+Ask a peer a question or hand over a task
+
+Usage: alt-agent ask --profile <profile> [options] <question>
+       alt-agent ask --resume <task> [options] <question>
+
+Options:
+      --profile <profile>  Start a new conversation with this peer
+      --resume <task>      Continue a conversation: task id, label or last
+  -f <file>                Read the question from a file
+""" + ROUND_HELP + """\
+      --time-limit <time>  Stop an --async round on another machine after this
+                           time, e.g. 30m or 6h [default: from config]
+""" + ROUND_NOTES,
+    'review': """\
+Get files or git changes reviewed
+
+Usage: alt-agent review --profile <profile> --goal <goal> [options] [<path>...]
+       alt-agent review --resume <task> [options] [<path>...]
+
+Without a path, the uncommitted changes of the git repository are reviewed.
+
+Options:
+      --profile <profile>  Start a new conversation with this peer
+      --resume <task>      Continue a conversation: task id, label or last
+      --goal <goal>        What to look for
+      --base <ref>         Review all changes since the branch left <ref>
+""" + ROUND_HELP + ROUND_NOTES,
+    'wait': """\
+Wait for the result of one or more tasks
+
+Usage: alt-agent wait [options] <task>...
+
+Arguments:
+  <task>  Task id, label or last
+
+Options:
+      --wait <sec>  Seconds to wait for all of them [default: from config]
+  -h, --help        Show help
+
+Exit codes: 0 done, 1 failed or cancelled, 2 refused, 3 still running""",
+    'status': """\
+Show recent tasks and available profiles, or the details of one task
+
+Usage: alt-agent status [options] [<task>]
+
+Arguments:
+  <task>  Task id, label or last
+
+Options:
+      --all        Tasks of all sessions and directories
+      --limit <n>  Number of tasks, 0 for all [default: 20]
+  -h, --help       Show help""",
+    'cancel': """\
+Stop a running task
+
+Usage: alt-agent cancel <task>
+
+Arguments:
+  <task>  Task id, label or last
+
+Options:
+  -h, --help  Show help""",
+    'tasks': """\
+Browse tasks in the terminal
+
+Usage: alt-agent tasks
+
+Options:
+  -h, --help  Show help""",
+    'stats': """\
+Show token use per profile and model
+
+Usage: alt-agent stats [options]
+
+Options:
+      --days <n>           Days to count, 0 for all [default: 30]
+      --profile <profile>  Only this profile (repeatable)
+      --json               Print exact numbers as JSON
+  -h, --help               Show help
+
+In the table:
+  (no token count)  Rounds that reported none, e.g. of command profiles, or
+                    stopped early
+  (unknown)         The model was not recorded; for Codex on another machine,
+                    set model in the profile""",
+    'config': """\
+Print or edit the configuration
+
+Usage: alt-agent config [options]
+       alt-agent config edit
+
+Commands:
+  edit  Edit the configuration in the terminal
+
+Options:
+      --default  Print the built-in default configuration
+  -h, --help     Show help""",
+    'doctor': """\
+Check the configuration and the peers
+
+Usage: alt-agent doctor [options]
+
+Options:
+      --profile <profile>  Only this profile (repeatable)
+      --live               Also make real calls to each profile
+      --wait <sec>         With --live, seconds to wait per call [default: 300]
+  -h, --help               Show help""",
+}
+
+
+def print_help(command=None):
+    text = HELP[command] if command else OVERVIEW
+    if sys.stdout.isatty() and 'NO_COLOR' not in os.environ and os.environ.get('TERM') != 'dumb':   # bold headings
+        text = re.sub(r'(?m)^([A-Z][a-z ]+:)', '\x1b[1m\\1\x1b[0m', text)
+    print(text)
+
+
 # --------------------------------------------------------------------------- entry point
 
 COMMANDS = {'ask': cmd_ask, 'review': cmd_review, 'wait': cmd_wait, 'status': cmd_status, 'cancel': cmd_cancel,
-            'tasks': cmd_tasks, 'config': cmd_config, 'doctor': cmd_doctor}
+            'stats': cmd_stats, 'tasks': cmd_tasks, 'config': cmd_config, 'doctor': cmd_doctor}
 
 
 def main():
@@ -4117,7 +4379,7 @@ def main():
     if argv and argv[0] == '_follow':
         follow(argv[1:])
     if not argv or argv[0] in ('-h', '--help', 'help'):
-        print(__doc__.strip())
+        print_help(argv[1] if argv[1:] and argv[1] in HELP else None)
         return EXIT_OK if argv else EXIT_REFUSED
     if argv[0] in ('-V', '--version'):
         print('alt-agent', VERSION)
@@ -4128,6 +4390,9 @@ def main():
         if not fn:
             raise Refuse('unknown subcommand: %s (see alt-agent --help)' % argv[0])
         return fn(argv[1:])
+    except HelpAsked:
+        print_help(argv[0])
+        return EXIT_OK
     except Refuse as e:
         print('alt-agent: refused: %s' % e, file=sys.stderr)
         return EXIT_REFUSED

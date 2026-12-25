@@ -20,6 +20,7 @@ import tempfile
 import termios
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -126,13 +127,14 @@ class ModelTest(unittest.TestCase):
 
     def test_stats(self):
         d = Path('/x')
-        usage = {'a': {'input': 1000, 'cached': 900, 'output': 10}, 'b': {'input': 3000, 'cached': 1500, 'output': 30}}
-        pairs = [(d, meta('a', session='S', dur=60, ago=3 * 86400)),
-                 (d, meta('b', rnd=2, resume='S', dur=180, ago=86400, mode='edit')),
+        a, b, c = [dict(zip(('input', 'cached', 'output'), x)) for x in ((1000, 900, 10), (2500, 1500, 25), (500, 0, 5))]
+        pairs = [(d, meta('a', session='S', dur=60, ago=3 * 86400, usage=a, models={'big': a})),
+                 (d, meta('b', rnd=2, resume='S', dur=180, ago=86400, mode='edit', models={'big': b, 'small': c},
+                          usage={k: b[k] + c[k] for k in b})),
                  (d, meta('c', status='failed', profile='opus', ago=3600)),
                  (d, meta('old', dur=600, ago=40 * 86400))]
         convs = T.conversations(pairs)
-        s = T.stats(convs, 30, NOW, lambda tdir, m: usage.get(m['id']))
+        s = T.stats(convs, 30, NOW)
         self.assertEqual((s['rounds'], s['conversations'], s['resumed'], s['with_usage']), (3, 2, 1, 2))
         self.assertEqual(round(s['done_pct']), 67)
         self.assertEqual(s['median'], 120)
@@ -141,9 +143,58 @@ class ModelTest(unittest.TestCase):
         self.assertEqual((prof['opus']['failed'], prof['opus']['usage']), (1, None))
         self.assertEqual(s['modes'], {'plan': 2, 'edit': 1})
         self.assertEqual(len(s['per_day']), 3)
-        everything = T.stats(convs, None, NOW, lambda tdir, m: None)
-        self.assertEqual((everything['rounds'], everything['with_usage']), (4, 0))
+        everything = T.stats(convs, None, NOW)
+        self.assertEqual((everything['rounds'], everything['with_usage']), (4, 2))
+        self.assertEqual(T.model_rows(s), [
+            ('codex', 'big', 2, {'rounds': 2, 'input': 3500, 'cached': 2400, 'output': 35}),   # a round with two models counts
+            ('codex', 'small', 1, {'rounds': 1, 'input': 500, 'cached': 0, 'output': 5}),      # for both
+            ('opus', '(no token count)', 1, None)])
+        text = T.stats_text(pairs, 30, NOW)
+        self.assertRegex(text, r'\ncodex +big +2 +3\.5k +35 +2\.4k +68\.6%\n +small +1 +500 +5 +0 +0\.0%\nopus ')
+        self.assertRegex(text, r'\ntotal +3 +4\.0k +40 +2\.4k +60\.0%$')
+        self.assertNotIn('(unknown)', text)
         self.assertEqual(T.percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.9), 9)
+
+    def test_models_of_a_round(self):
+        u = {'input': 10, 'cached': 5, 'output': 1}
+        agy, claude = {'executor': 'agy', 'model': 'gem'}, {'executor': 'claude', 'model': 'haiku'}
+        for m, want in ((meta('a', usage=u, models={'x': u}, exec=agy), {'x': u}),
+                        (meta('b', usage=u, exec=agy), {'gem': u}),          # from before models were recorded: the profile's,
+                        (meta('c', usage=u, exec=claude), {None: u}),        # but an alias of claude's may mean another
+                        (meta('d', usage=u), {None: u}),
+                        (meta('e', models={'x': u}), {}),
+                        (meta('f', usage=u, models={'x': 7}), {None: u}),    # a damaged record
+                        (meta('g', usage='x'), {}),
+                        (meta('h', usage=u, models={'x\n': u, 'x': u, '\x1b': u}), {'x': {k: 2 * n for k, n in u.items()}, None: u})):
+            self.assertEqual(T.round_models(m), want, m['id'])
+        self.assertEqual(T.tokens_line(meta('h', usage=u)), 'input 10 · output 1 · cached 5 (50.0%)')
+        odd = meta('i', usage={'input': 'x'}, models={'\x1b[2Jm': {'input': None}})
+        self.assertEqual(T.tokens_line(odd), '[2Jm · input 0 · output 0 · cached 0 (–)')
+
+    def test_damaged_records(self):
+        # a field that is not what it should be is left out; the other records, and the rest of this one, still count
+        u = {'input': 10, 'cached': 5, 'output': 1}
+        good = (Path('/x'), meta('good', usage=u, models={'m': u}, session='S'))
+        values = ('x', 'inf', 'nan', float('inf'), float('nan'), 10 ** 400, -1, True, None, [1], {'a': [1]}, [])
+        for key in ('profile', 'tier', 'mode', 'status', 'label', 'exec', 'submitted_at', 'started_at', 'ended_at', 'usage',
+                    'usage_total', 'models', 'session_id', 'resume_session', 'round', 'workdir', 'question_head', 'record',
+                    'error', 'warning'):
+            for v in values + (({'executor': [1]}, {'model': {}}) if key == 'exec' else ()) + tuple(
+                    {'input': x, 'cached': x, 'z': {'input': x}} for x in values):
+                with self.subTest(key=key, value=v):
+                    pairs = [(Path('/y'), {**meta('odd', usage=u), key: v}), good]
+                    for days in (None, 30):
+                        self.assertIn(' m ', T.stats_text(pairs, days, NOW))
+                        got = {p['profile']: p for p in json.loads(T.stats_json(pairs, days, NOW))['profiles']}
+                        self.assertIn({'model': 'm', 'rounds': 1, **u}, got['codex']['models'])
+                        self.assertTrue(all(x >= u[k] for k, x in got['codex']['usage'].items()))
+                    b = T.Browser(None, None)
+                    b.convs = T.conversations(pairs)
+                    b.stats_lines(100, 40)
+                    for c in b.convs:
+                        for b.tab in range(len(T.TABS)):
+                            b.content(*c.rounds[-1], 100)
+
 
 
 class InfoTest(unittest.TestCase):
@@ -165,6 +216,21 @@ class InfoTest(unittest.TestCase):
         self.assertNotIn('total so far', '\n'.join(b.info_lines(Path('/x'), claude, 100)))   # an older record's claude total
         codex = meta('x', usage_total=total, usage=total)
         self.assertIn('Session     total so far: input 140', '\n'.join(b.info_lines(Path('/x'), codex, 100)))
+
+    def test_models(self):
+        b, u = T.Browser(None, None), {'input': 140, 'cached': 100, 'output': 9}
+        info = lambda **k: '\n'.join(b.info_lines(Path('/x'), meta('x', usage=u, **k), 100))
+        self.assertIn('\nModel       gpt-a', info(models={'gpt-a': u}))
+        self.assertIn('\nModel       (unknown)', info())
+        self.assertRegex(info(models={'small': {'input': 1}, 'big': u}), r'(?s)\nModel +big: input 140 .*\nModel +small: input 1 ')
+        b.convs = T.conversations([(Path('/x'), meta('x', profile='a-profile-with-a-long-name', usage=u,
+                                                      models={'a-model-with-a-long-name-2026': u}, ago=0))])
+        for cols, cached in ((50, ''), (63, ''), (64, ' +100'), (100, ' +100')):   # the name is cut, not the numbers
+            with unittest.mock.patch.object(T.time, 'time', lambda: NOW):
+                lines = [''.join(t for t, _ in ln) for ln in b.stats_lines(cols, 40)]
+            [row] = [ln for ln in lines if 'a-mod' in ln]
+            self.assertRegex(row, r' 1 +140 +9%s +71\.4%%$' % cached)
+            self.assertLessEqual(T.dwidth(row), cols)
 
     def test_round_that_runs_elsewhere_by_itself(self):
         b = T.Browser(None, None)
@@ -505,7 +571,7 @@ class ObservedStateTest(BrowserTest):
         code, raw, screens = self.drive(['t'], cols=50, rows=20)   # the narrowest size: every column still shown
         self.assertEqual(code, 0, raw[-1500:])
         stats = screens[1]
-        for col in ('Rounds', 'Cancel', 'Median', 'p90', 'Input', 'Cached', 'Output'):
+        for col in ('Rounds', 'Cancel', 'Median', 'p90', 'Input', 'Output', 'Cached', 'Hit rate'):
             self.assertIn(col, stats)
 
     def test_print_path(self):
