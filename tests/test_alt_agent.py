@@ -102,7 +102,11 @@ def proc_running(pid):
         except OSError:
             return False
         return s[s.rindex(')') + 2:].split()[0] not in ('Z', 'X')
-    r = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)
+    for _ in range(20):
+        r = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True)
+        if r.stdout.strip() or not r.stderr.strip():   # else the lookup failed, which macOS ps does now and then
+            break
+        time.sleep(0.05)
     return bool(r.stdout.strip()) and not r.stdout.strip().startswith('Z')
 
 
@@ -2476,6 +2480,22 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('wait', tid, '--wait', '0', env=env)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn('there is no trace of it there (a finished result is kept for 7 days)', r.stdout)
+
+    def test_async_look_after_a_failed_process_lookup(self):
+        # macOS ps fails now and then: that this side's worker is gone may only be known a moment later
+        mod = load_module()
+        meta = {'id': 'x', 'status': 'running', 'async': True, 'remote': {'nonce': 'n'}, 'child_pid': 1, 'pid': 2, 'pid_start': 's'}
+        looks = []
+
+        def look(tdir, until):
+            looks.append(until)
+            meta['status'] = 'done'
+            return True
+        for alive, want in (([None, None, None, False, False], ('done', 1)), ([True, True], ('running', 0))):   # True: another's look
+            meta['status'], looks[:] = 'running', []
+            with mock.patch.object(mod, 'refresh', lambda tdir: dict(meta)), mock.patch.object(mod, 'look', look), \
+                    mock.patch.object(mod, 'proc_alive', side_effect=alive):
+                self.assertEqual((mod.wait_for(Path('/x'), 0)['status'], len(looks)), want)
 
     def test_async_cancel(self):
         tid, pid, env = self.async_round()

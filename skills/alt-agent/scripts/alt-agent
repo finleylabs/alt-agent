@@ -3214,8 +3214,10 @@ def wait_for(tdir, seconds, ask=True):
             if t - looked >= LOOK_EVERY and look(tdir, deadline):
                 looked = t
         elif t >= deadline + (LOOK_LIMIT if (meta.get('look') or {}).get('by') == os.getpid() else 0):
-            # no more time for a worker that is not its own: the round is just being started, or watched by another
-            return meta
+            # no more time for a worker that is not its own: the round is just being started, or watched by another. Only
+            # if it is known to be there: a failed lookup is tried again for a moment
+            if t >= deadline + 5 or not meta.get('pid') or proc_alive(meta['pid'], meta.get('pid_start')):
+                return meta
         time.sleep(min(0.5, max(0.05, deadline - now())) if t < deadline else 0.2)
 
 
