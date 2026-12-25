@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="890" height="450" viewBox="0 0 890 450">
+<title>alt-agent: give a task to Codex on another machine, close the laptop, get the result later</title>
+<style>
+text,.c{animation:0s linear infinite;animation-duration:19s}
+.c{transform:scaleX(0);transform-box:fill-box;transform-origin:right}
+@keyframes s1{0%,4.74%{opacity:0}4.79%,to{opacity:1}}
+.s1{animation-name:s1}
+@keyframes c1{0%,4.74%{transform:scaleX(1);animation-timing-function:steps(79)}12.63%,to{transform:scaleX(0)}}
+.c1{animation-name:c1}
+@keyframes s2{0%,12.63%{opacity:0}12.68%,to{opacity:1}}
+.s2{animation-name:s2}
+@keyframes c2{0%,12.63%{transform:scaleX(1);animation-timing-function:steps(33)}15.79%,to{transform:scaleX(0)}}
+.c2{animation-name:c2}
+@keyframes s3{0%,15.79%{opacity:0}15.84%,to{opacity:1}}
+.s3{animation-name:s3}
+@keyframes c3{0%,15.79%{transform:scaleX(1);animation-timing-function:steps(61)}21.58%,to{transform:scaleX(0)}}
+.c3{animation-name:c3}
+@keyframes s4{0%,24.21%{opacity:0}24.26%,to{opacity:1}}
+.s4{animation-name:s4}
+@keyframes s5{0%,24.21%{opacity:0}24.26%,to{opacity:1}}
+.s5{animation-name:s5}
+@keyframes s7{0%,33.68%{opacity:0}33.74%,to{opacity:1}}
+.s7{animation-name:s7}
+@keyframes s9{0%,47.37%{opacity:0}47.42%,to{opacity:1}}
+.s9{animation-name:s9}
+@keyframes s10{0%,50.53%{opacity:0}50.58%,to{opacity:1}}
+.s10{animation-name:s10}
+@keyframes c10{0%,50.53%{transform:scaleX(1);animation-timing-function:steps(34)}55.26%,to{transform:scaleX(0)}}
+.c10{animation-name:c10}
+@keyframes s11{0%,57.89%{opacity:0}57.95%,to{opacity:1}}
+.s11{animation-name:s11}
+@keyframes s12{0%,57.89%{opacity:0}57.95%,to{opacity:1}}
+.s12{animation-name:s12}
+@keyframes s13{0%,57.89%{opacity:0}57.95%,to{opacity:1}}
+.s13{animation-name:s13}
+@keyframes s14{0%,57.89%{opacity:0}57.95%,to{opacity:1}}
+.s14{animation-name:s14}
+@keyframes s15{0%,57.89%{opacity:0}57.95%,to{opacity:1}}
+.s15{animation-name:s15}
+@media (prefers-reduced-motion:reduce){text,.c{animation:none}}
+</style>
+<rect width="890" height="450" rx="10" fill="#1e1f24"/>
+<rect width="890" height="34" rx="10" fill="#2b2d33"/><rect y="24" width="890" height="10" fill="#2b2d33"/>
+<circle cx="20" cy="17" r="6" fill="#ff5f57"/>
+<circle cx="40" cy="17" r="6" fill="#febc2e"/>
+<circle cx="60" cy="17" r="6" fill="#28c840"/>
+<text x="445" y="22" fill="#9da5b4" font-family="DejaVu Sans, sans-serif" font-size="13" text-anchor="middle">laptop</text>
+<g font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="16">
+<text class="s0" x="20" y="64" textLength="414.2"><tspan fill="#7f848e"># give the task to Codex on the dev machine</tspan></text>
+<text class="s1" x="20" y="88" textLength="780.2"><tspan fill="#56b6c2">$ </tspan><tspan fill="#d4d4d4">alt-agent ask "Fix the failing test in tests/test_billing.py and run the tests.</tspan></text>
+<rect class="c c1" x="39.3" y="71" width="760.9" height="23" fill="#1e1f24"/>
+<text class="s2" x="20" y="112" textLength="317.9"><tspan fill="#d4d4d4">    Answer in two short lines." \</tspan></text>
+<rect class="c c2" x="20.0" y="95" width="317.9" height="23" fill="#1e1f24"/>
+<text class="s3" x="20" y="136" textLength="587.6"><tspan fill="#d4d4d4">    --profile devbox --workdir my-service --mode auto --async</tspan></text>
+<rect class="c c3" x="20.0" y="119" width="587.6" height="23" fill="#1e1f24"/>
+<text class="s4" x="20" y="160" textLength="317.9"><tspan fill="#d4d4d4">[20261225-ask-cec0db] running  0s</tspan></text>
+<text class="s5" x="20" y="184" textLength="770.6"><tspan fill="#d4d4d4">It goes on in the background. Get the result: alt-agent wait 20261225-ask-cec0db</tspan></text>
+<text class="s7" x="20" y="232" textLength="500.9"><tspan fill="#7f848e"># close the laptop: Codex goes on working over there</tspan></text>
+<text class="s9" x="20" y="280" textLength="269.7"><tspan fill="#7f848e"># back later: get the result</tspan></text>
+<text class="s10" x="20" y="304" textLength="346.8"><tspan fill="#56b6c2">$ </tspan><tspan fill="#d4d4d4">alt-agent wait 20261225-ask-cec0db</tspan></text>
+<rect class="c c10" x="39.3" y="287" width="327.5" height="23" fill="#1e1f24"/>
+<text class="s11" x="20" y="328" textLength="577.9"><tspan fill="#d4d4d4">[20261225-ask-cec0db] </tspan><tspan fill="#98c379">done</tspan><tspan fill="#d4d4d4">  43s  profile: devbox  mode: auto</tspan></text>
+<text class="s12" x="20" y="352" textLength="809.1"><tspan fill="#d4d4d4">Fixed `billing.py` to use Decimal arithmetic with explicit `ROUND_HALF_UP` rounding.</tspan></text>
+<text class="s13" x="20" y="376" textLength="549.0"><tspan fill="#d4d4d4">Ran `python3 -m unittest discover -v`: both tests passed.</tspan></text>
+<text class="s14" x="20" y="400" textLength="626.1"><tspan fill="#7f848e">tokens: gpt-6-astra · input 82k · output 744 · cached 77k (94.8%)</tspan></text>
+<text class="s15" x="20" y="424" textLength="106.0"><tspan fill="#7f848e">rounds: 1/5</tspan></text>
+</g>
+</svg>
