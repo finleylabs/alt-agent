@@ -2,15 +2,19 @@
 
 *[English](README.md) | 中文*
 
-让你的 Agent 去问另一个 Agent：提问、评审，或者把任务交给它做。
+让你正在用的 Agent 去找另一个 Agent：提问、评审，或者把任务交给它做，在本机或另一台机器上都可以。
 
-它是一个自带小型 CLI 的 skill，直接在你正在用的 Agent 里运行，不需要部署服务。
+比如，让笔记本上的 Claude Code 把任务交给开发机上的 Codex，然后合上电脑，回来再取结果：
+
+![把任务交给另一台机器上的 Codex，合上电脑，之后再取结果](docs/demo.svg)
+
+它是一个自带小型 CLI 的 skill，用纯 Python 写成：不用部署服务，也不用换一个应用。
 
 - **支持任意 Agent** — Codex、Claude Code、Antigravity CLI（`agy`）、pi，或其他任何命令。
-- **可以追问** — 用 `--resume` 和同一个 Agent 继续对话。
-- **默认只读** — 需要改文件或执行命令时，用 `--mode` 按轮放开。
+- **可以在另一台机器上运行** — 通过 ssh，那边只需要装好对应 Agent 的 CLI。
 - **后台运行** — 耗时长的任务继续跑，稍后再取结果。
-- **可以在另一台机器上运行** — 通过 ssh 处理那台机器上的文件。
+- **可以追问** — 用 `--resume` 和同一个 Agent 继续对话。
+- **默认只读** — 需要改文件或执行命令时，用 `--mode` 按轮放开；每个 Agent 最多能做什么，用 `modes` 限定。
 
 ## 环境要求
 
@@ -106,7 +110,7 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
 
 - 模式只对一轮有效，`--resume` 时需要重新指定。
 - 协作 Agent 直接修改你的工作区。请先提交自己的改动，也不要在同一目录同时运行两个这样的任务。
-- 要限制某个 profile，在其中设置 `modes = ["plan"]` 等。
+- 要限制某个 profile，在其中设置 `modes`：`modes = ["plan", "edit", "auto"]` 表示不允许 `danger`。
 - Claude 和 agy 协作 Agent 使用你自己的设置，包括 MCP 服务器和已保存的授权。
 
 ### 在另一台机器上运行

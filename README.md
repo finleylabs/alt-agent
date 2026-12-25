@@ -2,15 +2,19 @@
 
 *English | [中文](README.zh-CN.md)*
 
-Let your agent ask another agent: for an answer, a review, or to take over a task.
+Let the agent you already use ask another one: for an answer, a review, or to take over a task, on this machine or on another.
 
-It is a skill with a small CLI. It runs inside the agent you already use; there is no service to set up.
+For example, tell Claude Code on your laptop to give a task to Codex on your dev machine. Close the laptop, and get the result when you are back:
+
+![Give a task to Codex on another machine, close the laptop, get the result later](docs/demo.svg)
+
+It is a skill with a small CLI, in plain Python: no service to run, and no other app to switch to.
 
 - **Any peer** — Codex, Claude Code, Antigravity CLI (`agy`), pi, or any other command.
-- **Follow-ups** — `--resume` continues a conversation with the same peer.
-- **Read-only by default** — allow file edits or commands per round with `--mode`.
+- **On another machine** — over ssh; only the peer's own CLI has to be installed there.
 - **In the background** — long tasks keep running; collect the reply later.
-- **On another machine** — a peer can work there over ssh.
+- **Follow-ups** — `--resume` continues a conversation with the same peer.
+- **Read-only by default** — allow file edits or commands per round with `--mode`, and set the limit for each peer with `modes`.
 
 ## Requirements
 
@@ -106,7 +110,7 @@ alt-agent ask --resume tz-fix --mode auto "test_expiry still fails at UTC+14; fi
 
 - The mode applies to one round: pass it again with `--resume`.
 - The peer edits your working tree directly. Commit your work first, and do not run two such tasks in the same directory at once.
-- To limit a profile, set e.g. `modes = ["plan"]` in it.
+- To limit a profile, set `modes` in it: `modes = ["plan", "edit", "auto"]` rules out `danger`.
 - Claude and agy peers use your own settings, including MCP servers and the permissions you have saved.
 
 ### Peers on another machine
