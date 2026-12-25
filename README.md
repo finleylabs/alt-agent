@@ -84,7 +84,7 @@ alt-agent wait <id>        # keep waiting (bounded; repeatable); while running, 
 alt-agent wait <id> <id>   # several tasks: each result is printed once it is there
 alt-agent status           # recent tasks in your scope and available profiles
 alt-agent status --all     # recent tasks across all scopes (--limit <n> for more, 0 for all)
-alt-agent cancel <id>      # cancels the task and reports whether alt-agent had tried to launch the peer (it may have received the round)
+alt-agent cancel <id>      # stops the task and tells whether the peer may have acted on it
 alt-agent stats            # token use per profile and model (last 30 days; --days <n>, --profile <profile>, --json)
 alt-agent tasks           # read-only terminal task browser: conversations, replies, logs, and stats per profile and model
 alt-agent config           # prints the effective config (--default: built-in default)
@@ -225,11 +225,11 @@ opus     claude-opus-5-6         6   4.2M     61k    3.7M     88.5%
 total                           33  23.8M    304k   21.5M     90.5%
 ```
 
-`cached` is the part of `input` that was served from the prompt cache, and `hit rate` its share. `--days <n>` sets the range (`0`: all records), `--profile <profile>` (repeatable) limits it to some profiles, and `--json` prints exact numbers. The same use is shown for each round in the results of `ask`, `review`, `wait`, and `status <id>` (`tokens: ...`), and in `alt-agent tasks`.
+`cached` is the part of `input` that was served from the prompt cache, and `hit rate` its share. `--days <n>` sets the range (`0`: all records), `--profile <profile>` (repeatable) limits it to some profiles, and `--json` prints exact numbers. The results of `ask`, `review`, `wait`, and `status <id>` show the same for each round (`tokens: ...`).
 
-- The numbers are computed from the task records (each round's `meta.json`, also with `record = "lean"`) on the machine that submitted the rounds, so they go back as far as `retention` keeps those (30 days by default).
-- The model is the one that ran, not the configured name: Claude reports the use of each model, subagents included, and agy its model; a round that used two models counts in both rows. Codex does not report it, so it is the profile's `model`, or else what Codex recorded for the session on this machine. For a Codex peer on another machine without `model` in its profile, it is shown as `(unknown)`; so are rounds from before 0.7.0, unless they ran Codex or agy with a `model` in the profile.
-- Some rounds have no token count: those of command profiles, and those that were stopped before the peer reported one. On a Claude follow-up round, subagents are only counted if the round before it ended normally and its record has the totals to compare with.
+- The numbers come from the task records, so they go back as far as `retention` keeps those (30 days by default).
+- The model is the one that ran, not the configured name; a round that used two models counts in both rows. Codex does not report its model: for a Codex peer on another machine, set `model` in the profile, or it is shown as `(unknown)`. Rounds from before 0.7.0 may be `(unknown)` too.
+- `(no token count)`: rounds of command profiles, and those stopped before the peer reported its use. A Claude follow-up round counts its subagents only if the round before it ended normally.
 
 ### `alt-agent tasks`
 

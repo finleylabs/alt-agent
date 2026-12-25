@@ -852,7 +852,8 @@ def profile_lines(cfg):
         return ('; runs on %s (needs --workdir there%s; ask only%s)' % (
             t['host'], ', under %s' % t['workdir_root'] if t.get('workdir_root') else '',
             '; no --async' if not t['async'] else '; --async: at most %s' % fmt_span(t['time_limit']) if t['time_limit'] else '')) if t else ''
-    return ['  %s  modes: %s; %s%s  %s' % (name, ', '.join(cfg['profiles'][name]['modes'] or MODES),
+    width = max(map(len, cfg['selectable']), default=0)
+    return ['  %-*s  modes: %s; %s%s  %s' % (width, name, ', '.join(cfg['profiles'][name]['modes'] or MODES),
                                          'resume' if can_resume(cfg['profiles'][name]) else 'no resume',
                                          where(cfg['profiles'][name]), cfg['profiles'][name]['note'])
             for name in cfg['selectable']]
@@ -1752,13 +1753,13 @@ def resolve_ref(ref, ctx, tier=None):
         for d, meta in list_tasks(ctx.scope):
             if tier is None or meta.get('tier') == tier:
                 return d
-        raise Refuse('no %stask yet in this scope (%s)' % (tier + ' ' if tier else '', ctx.scope))
+        raise Refuse('no %stask yet in this %s' % (tier + ' ' if tier else '', scope_name(ctx)))
     if not LABEL_RE.match(ref):
         raise Refuse('not a valid task id or label: %r' % ref)
     for d, meta in list_tasks(ctx.scope):
         if meta.get('label') == ref:
             return d
-    raise Refuse('no task labelled %r in this scope (%s); use the task id instead (see alt-agent status --all)' % (ref, ctx.scope))
+    raise Refuse('no task labelled %r in this %s; alt-agent status --all lists the others' % (ref, scope_name(ctx)))
 
 
 def resolve_any(ref):
@@ -2691,8 +2692,7 @@ class AgyAdapter:
         if rc == 0:
             ok, reason = cls.sandbox_available(prof)
             if ok:
-                out.append((True, 'terminal sandbox available: ' + ('plan rounds run commands in it' if remote else
-                                  'plan and edit rounds run commands in it, auto rounds use agy\'s Auto mode')))
+                out.append((True, 'terminal sandbox available'))
             elif reason.startswith('the probe failed'):
                 out.append((False, 'could not check the terminal sandbox: %s' % reason))
             elif remote:   # informational, as below
@@ -3244,15 +3244,15 @@ def connection_note(tdir, meta, cfg):
     if not t:
         return None
     if not meta.get('async'):
-        return 'the round depends on the connection to %s: the helper there is stopped if it is lost%s' % (
-            t['host'], ' (a round submitted with --async goes on)'
+        return 'the round stops if the connection to %s is lost%s' % (
+            t['host'], ' (one with --async goes on)'
             if (cfg['transports'].get(t.get('name')) or {}).get('async') else '')
     far = read_json(tdir / 'remote.json', {}) or {}
     limit = num((meta.get('remote') or {}).get('time_limit'))
-    keeps = ('the helper runs on %s by itself%s; alt-agent wait or status %s connects and fetches what there is. A finished '
-             'result is kept there for %d days' % (t['host'], ', for at most %s' % fmt_span(limit) if limit else '', meta.get('id'), RESULT_DAYS))
+    keeps = 'the round runs on %s by itself%s; its result is kept there for %d days' % (
+        t['host'], ', for at most %s' % fmt_span(limit) if limit else '', RESULT_DAYS)
     if far.get('lost'):
-        return 'no contact with %s since %s (%s): %s. Try again later: %s' % (
+        return 'no contact with %s since %s (%s): %s. Try again later; %s' % (
             t['host'], time.strftime('%Y-%m-%d %H:%M', time.localtime(num(far.get('contact')))),
             fmt_dur(now() - num(far.get('contact'))), far.get('why'), keeps)
     return keeps
@@ -3261,27 +3261,24 @@ def connection_note(tdir, meta, cfg):
 def delivery_note(meta):
     """For a round that ended failed or cancelled: whether alt-agent had tried to launch its helper (child_pid
     recorded), so whether the helper may have received the round and acted on it."""
-    if meta.get('not_started'):
-        return 'note: the helper was not started for this round, so it did not receive it'
-    if not meta.get('child_pid'):
-        return 'note: alt-agent had not tried to launch the helper for this round, so it did not receive it'
-    mode = meta.get('mode') or 'plan'
-    return ('note: alt-agent had tried to launch the helper for this round, so it may have received it and acted on part of it%s'
-            % ('' if mode == 'plan' else ' (in %s mode it may have changed files)' % mode))
+    if meta.get('not_started') or not meta.get('child_pid'):
+        return 'note: the helper did not receive this round'
+    return 'note: the helper may have acted on part of this round%s' % (
+        '' if (meta.get('mode') or 'plan') == 'plan' else ' and changed files')
 
 
 def context_note(meta, cfg):
-    """The round's --context attachments: how many and how large; for a helper that cannot see local files, also
-    whether they exceed context_warn. None without attachments."""
+    """(size of the round's --context attachments, warning if they exceed context_warn for a helper that cannot see local
+    files); None for what does not apply."""
     c = meta.get('context')
     if not isinstance(c, dict) or not isinstance(c.get('files'), int) or isinstance(c['files'], bool) or c['files'] < 1:
-        return None
+        return None, None
     size = num(c.get('bytes')) or 0
-    text = '--context attached %d file%s (%s) to this round' % (c['files'], '' if c['files'] == 1 else 's', fmt_size(size))
+    text = '%d file%s, %s' % (c['files'], '' if c['files'] == 1 else 's', fmt_size(size))
     if meta.get('files') == 'none' and size > cfg['context_warn']:
-        text += (', more than context_warn (%s) for a helper that cannot see local files: it gets all of it inline in '
-                 'one prompt; send only what is needed, or split the work across conversations' % fmt_size(cfg['context_warn']))
-    return text
+        return text, ('--context attached %s, more than context_warn (%s): send only what is needed, or split the work across '
+                      'conversations' % (text, fmt_size(cfg['context_warn'])))
+    return text, None
 
 
 def report(tdir, meta, cfg):
@@ -3291,12 +3288,10 @@ def report(tdir, meta, cfg):
     status = meta.get('status')
     start = num(meta.get('started_at')) or num(meta.get('submitted_at')) or now()
     elapsed = (num(meta.get('ended_at')) or now()) - start
-    attached = context_note(meta, cfg)
+    _, attached = context_note(meta, cfg)
     if status == 'running':
         print('[%s] running  %s' % (meta['id'], fmt_dur(elapsed)))
-        print(('The task runs in the background. Collect its result' if meta.get('async') else
-               'Not finished within the wait time; the task keeps running in the background. Continue waiting')
-              + ': alt-agent wait %s' % meta['id'])
+        print('It goes on in the background. Get the result: alt-agent wait %s' % meta['id'])
         print(activity_text(tdir))
         if connection_note(tdir, meta, cfg):
             print('note: %s' % connection_note(tdir, meta, cfg))
@@ -3848,6 +3843,10 @@ def task_line(d, meta, cfg, where='', fresh=False):
         rounds_text(meta, cfg), meta.get('label') or '-', meta.get('question_head') or '', where)
 
 
+def scope_name(ctx):
+    return 'session' if ctx.scope_source else 'directory'
+
+
 def scope_origin(ctx):
     return 'from %s' % ctx.scope_source if ctx.scope_source else 'no host session id: grouped by working directory'
 
@@ -3872,7 +3871,7 @@ def cmd_status(argv):
             raise Refuse('the record of task %s is gone (cleaned up) or damaged' % tdir.name)
         head = chain[0][1]
         print('task %s  tier: %s  profile: %s' % (head.get('id'), head.get('tier'), head.get('profile')))
-        print('workdir: %s\nscope: %s\ndirectory: %s' % (head.get('workdir'), head.get('scope'), tdir))
+        print('workdir: %s\ndirectory: %s' % (head.get('workdir'), tdir))
         print('rounds: %s (newest first)' % rounds_text(head, cfg))
         for d, m in chain:
             print(task_line(d, m, cfg, fresh=True))   # the row and its details come from the same read
@@ -3882,8 +3881,9 @@ def cmd_status(argv):
                     print('      note: %s' % connection_note(d, m, cfg))
             if m.get('error') and m.get('status') != 'done':
                 print('      error: %s' % m['error'])
-            if context_note(m, cfg):
-                print('      note: %s' % context_note(m, cfg))
+            attached, warning = context_note(m, cfg)
+            if attached:
+                print('      note: %s' % warning if warning else '      context: %s' % attached)
             if m.get('warning'):
                 print('      note: %s' % m['warning'])
             if m.get('reap_error'):
@@ -3900,16 +3900,14 @@ def cmd_status(argv):
     if limit < 0:
         raise Refuse('--limit needs a whole number of tasks (0 for all)')
     ctx = Ctx()   # no cleanup here (ask / review run it): status only reads, and refreshes only the rows it shows
-    print('scope: %s (%s)' % (ctx.scope, scope_origin(ctx)))
-    print('workdir for a new task: %s' % ctx.workdir)
-    print('round limit: %d    config: %s' % (cfg['max_rounds'], cfg['source']))
-    print('profiles (a new conversation names one with --profile):')
+    print('profiles:')
     for text in profile_lines(cfg):
         print(text)
     every = opts.get('--all')
     rows = list_tasks(None if every else ctx.scope)
     shown = rows if limit == 0 else rows[:limit]   # only the shown rows are refreshed (process checks)
-    title = 'tasks in all scopes' if every else 'tasks in this scope'
+    title = 'all tasks' if every else 'tasks of this %s' % scope_name(ctx)
+    print()
     if not rows:
         print('%s: (none)' % title)
         return EXIT_OK
@@ -3917,7 +3915,7 @@ def cmd_status(argv):
                                '' if len(shown) == len(rows) else '; --limit <n> for more, 0 for all'))
     for d, meta in shown:
         if every:
-            where = '  scope: %s  workdir: %s' % (meta.get('scope'), meta.get('workdir'))
+            where = '  workdir: %s' % meta.get('workdir')
         else:   # one host session can span several working directories
             where = '' if meta.get('workdir') == str(ctx.workdir) else '  workdir: %s' % meta.get('workdir')
         print(task_line(d, meta, cfg, where))
@@ -4065,8 +4063,7 @@ def live_check(cfg, names, wait, line):
     resume that must recall the profile's own code word from its first round; all profiles at once. Each round runs
     in the profile's least permissive mode and is an ordinary ask: a round with no reply within wait keeps running
     like any task, and is reported with its id."""
-    print('live check: one real round for each of %s, plus a resume where it can resume (up to %gs per round; the '
-          'rounds are ordinary tasks, listed by alt-agent status):' % (', '.join(names), wait))
+    print('live check: a real round and a resume with each profile (up to %gs per round):' % wait)
     words = {name: 'ALT-%s' % secrets.token_hex(3).upper() for name in names}
     modes = {name: next(m for m in MODES if m in (cfg['profiles'][name]['modes'] or MODES)) for name in names}
 
@@ -4162,8 +4159,7 @@ def cmd_doctor(argv):
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
     writable = os.access(probe, os.W_OK | os.X_OK)
-    line(writable, 'data directory %s%s (checked by permissions%s)' % (
-        DATA, '' if DATA.exists() else ' not created yet', '' if probe == DATA else ' of the nearest existing parent %s' % probe))
+    line(writable, 'data directory %s%s%s' % (DATA, '' if DATA.exists() else ' (not created yet)', '' if writable else ': no write access'))
     try:
         check_process_inspection()
         line(True, 'process inspection via %s' % PROC_METHOD)

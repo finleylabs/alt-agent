@@ -1029,7 +1029,7 @@ class AltAgentTest(unittest.TestCase):
                           env={'FAKE_RECALL': '1'})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         live = r.stdout.split('live check')[1]
-        self.assertIn('one real round for each of fake,', live)
+        self.assertEqual(live.count('✓ fake '), 1)
         self.assertRegex(live, r'✓ fake \(mode plan\): first round \S+; resume \S+, recalls the first round')
         self.assertNotIn('fake-review', live)
         self.assertEqual(len(self.task_dirs()), 2)            # its first round and its resume only
@@ -1371,7 +1371,7 @@ class AltAgentTest(unittest.TestCase):
         other = {'CLAUDE_CODE_SESSION_ID': 'bbbbbbbb-0000'}
         r = self.run_tool('ask', 'x', '--resume', 'mine', env=other)
         self.assertEqual(r.returncode, 2)               # labels resolve only within this session
-        self.assertIn('in this scope', r.stderr)
+        self.assertIn('in this session', r.stderr)
         r = self.run_tool('ask', 'x', '--resume', tid, env=other)
         self.assertEqual(r.returncode, 0, r.stderr)     # task ids resolve globally
         self.assertIn('turn=2', r.stdout)
@@ -1461,7 +1461,7 @@ class AltAgentTest(unittest.TestCase):
         self.assertEqual(conv.read_text(), before)
         # listed in the order of the modes, whatever the config's order
         self.write_config(self.claude_config('command = "%s"\nmodes = ["edit", "plan", "edit"]\n' % fake))
-        self.assertIn('  cl  modes: plan, edit; resume', self.run_tool('status').stdout)
+        self.assertIn('  cl    modes: plan, edit; resume', self.run_tool('status').stdout)
         # the cap is not part of where the session goes: widening it keeps the conversation resumable
         r = self.run_tool('ask', 'y', '--resume', 'c', '--mode', 'edit')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -1743,7 +1743,7 @@ class AltAgentTest(unittest.TestCase):
         env = self.remote_profile()
         repo = self.tmp / 'remote' / 'repo'
         r = self.run_tool('status', env=env)
-        self.assertIn('  rx  modes: plan, edit, auto, danger; resume; runs on devbox (needs --workdir there, under %s; ask only)'
+        self.assertIn('  rx    modes: plan, edit, auto, danger; resume; runs on devbox (needs --workdir there, under %s; ask only)'
                       % (self.tmp / 'remote'), r.stdout)
         r = self.run_tool('ask', 'x', '--profile', 'rx', env=env)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
@@ -2164,7 +2164,7 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('ask', 'x', '--async')
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         tid = self.task_id(r.stdout)
-        self.assertIn('The task runs in the background. Collect its result: alt-agent wait %s' % tid, r.stdout)
+        self.assertIn('It goes on in the background. Get the result: alt-agent wait %s' % tid, r.stdout)
         self.assertNotIn('note:', r.stdout)                       # nothing to say about a connection
         self.assertEqual(self.run_tool('wait', tid).returncode, 0)
         r = self.run_tool('ask', 'y', '--async', '--wait', '20')   # --wait still decides how long this call waits
@@ -2182,8 +2182,7 @@ class AltAgentTest(unittest.TestCase):
         m = self.meta(tid)
         self.assertEqual((m['async'], m['remote']['host'], m['remote']['time_limit']), (True, 'devbox', 0))
         r = self.run_tool('status', tid, env=env)
-        self.assertIn('note: the helper runs on devbox by itself; alt-agent wait or status %s connects and fetches what there is. '
-                      'A finished result is kept there for 7 days' % tid, r.stdout)
+        self.assertIn('note: the round runs on devbox by itself; its result is kept there for 7 days\n', r.stdout)
         self.go()
         self.check_result(tid, env)
         # per round, like --mode: a resume without it depends on the connection again
@@ -2209,7 +2208,7 @@ class AltAgentTest(unittest.TestCase):
         for args, rc in ((('status', tid), 0), (('wait', tid, '--wait', '0'), 3)):   # one look each
             r = self.run_tool(*args, env=env)
             self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
-            self.assertIn('the helper runs on devbox by itself', r.stdout)
+            self.assertIn('the round runs on devbox by itself', r.stdout)
             n += 1
             self.assertEqual(calls(), n)
             self.assertIn(b'progress', (d / tid / 'stdout.txt').read_bytes())
@@ -2217,7 +2216,7 @@ class AltAgentTest(unittest.TestCase):
         self.cut()
         r = self.run_tool('wait', tid, '--wait', '0', env=env)
         self.assertEqual((r.returncode, calls()), (3, n + 1), r.stdout)
-        self.assertRegex(r.stdout, r'note: no contact with devbox since \d{4}-\d\d-\d\d \d\d:\d\d \(\d+s\): .+\. Try again later: the helper runs')
+        self.assertRegex(r.stdout, r'note: no contact with devbox since \d{4}-\d\d-\d\d \d\d:\d\d \(\d+s\): .+\. Try again later; the round runs')
         self.over(tid)                                             # it ends while it cannot be reached
         self.uncut()
         self.assertEqual(self.meta(tid)['status'], 'running')
@@ -2440,7 +2439,7 @@ class AltAgentTest(unittest.TestCase):
         tid, pid, env = self.async_round(ALT_AGENT_TIME_LIMIT='8')
         self.let_go(tid)
         r = self.run_tool('status', tid, env=env)
-        self.assertIn('the helper runs on devbox by itself, for at most 8s; ', r.stdout)
+        self.assertIn('the round runs on devbox by itself, for at most 8s; ', r.stdout)
         self.assertTrue(proc_running(pid))
         end = time.time() + 40
         while proc_running(pid) and time.time() < end:
@@ -2510,7 +2509,7 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool(*ask, env={**env, 'FAKE_SSH_LOSE': 'cannot receive the prompt'})
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn('error: on devbox: Connection to devbox closed by remote host.; the helper was not started', r.stdout)
-        self.assertIn('note: the helper was not started for this round', r.stdout)
+        self.assertIn('note: the helper did not receive this round\n', r.stdout)
         tid = self.task_id(r.stdout)
         self.assertNotIn('reap_pending', self.meta(tid))
         self.assertTrue((self.remote_state(tid) / 'claim' / 'stopped').exists())
@@ -2551,7 +2550,7 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('ask', 'x', '--resume', 'k', '--async', env=env)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         r = self.run_tool('ask', 'FAKE_SLEEP=3', '--resume', 'k', '--wait', '0', env=env)
-        self.assertIn('note: the round depends on the connection to devbox: the helper there is stopped if it is lost\n', r.stdout)
+        self.assertIn('note: the round stops if the connection to devbox is lost\n', r.stdout)
         self.assertEqual(self.run_tool('wait', self.task_id(r.stdout), '--wait', '30', env=env).returncode, 0)
         for line, why in (('time_limit = "30s"', 'time_limit must be at least 1m'), ('time_limit = "x"', 'not a valid duration'),
                           ('async = "no"', 'async must be true or false'), ('offline_limit = "2h"', 'is no longer supported')):
@@ -2753,7 +2752,7 @@ class AltAgentTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         tid = self.task_id(r.stdout)
         self.assertNotIn('not_started', self.meta(tid))
-        self.assertIn('alt-agent had tried to launch the helper', r.stdout)
+        self.assertIn('note: the helper may have acted on part of this round\n', r.stdout)
         # status retries an unconfirmed stop at most once a minute; cancel always does
         r = self.run_tool('ask', 'FAKE_SLEEP=60', '--profile', 'rx', '--workdir', 'repo', '--wait', '0', env=env)
         tid, pid = self.task_id(r.stdout), self.wait_for_codex()
@@ -2821,7 +2820,7 @@ class AltAgentTest(unittest.TestCase):
         self.assertIn('the helper was not started', m['error'])
         self.assertTrue(m.get('not_started'))
         self.assertNotIn('reap_pending', m)
-        self.assertIn('note: the helper was not started for this round, so it did not receive it', self.run_tool('wait', tid, env=env).stdout)
+        self.assertIn('note: the helper did not receive this round\n', self.run_tool('wait', tid, env=env).stdout)
         (self.tmp / 'codexhome' / 'work.config.toml').write_text('')
         r = self.run_tool('ask', 'three', '--resume', 'rr', env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -2907,7 +2906,7 @@ class AltAgentTest(unittest.TestCase):
 
     def test_remote_agy_round_trip(self):
         env, repo = self.remote_agy(), self.tmp / 'remote' / 'repo'
-        self.assertIn('  rx  modes: plan, danger; resume; runs on devbox', self.run_tool('status', env=env).stdout)
+        self.assertIn('  rx    modes: plan, danger; resume; runs on devbox', self.run_tool('status', env=env).stdout)
         r = self.run_tool('ask', '第一个问题', '--profile', 'rx', '--workdir', 'repo', '--label', 'ra', env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         tid = self.task_id(r.stdout)
@@ -3176,8 +3175,8 @@ class AltAgentTest(unittest.TestCase):
         self.write_config(self.files_none_config())
         r = self.run_tool('status')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('far  modes: plan; resume; cannot see local files  remote, no tools', r.stdout)
-        self.assertNotIn('fake  modes: plan, edit, auto, danger; resume; cannot see', r.stdout)
+        self.assertIn('far          modes: plan; resume; cannot see local files  remote, no tools', r.stdout)
+        self.assertNotIn('danger; resume; cannot see', r.stdout)
         r = self.run_tool('ask', 'q1', '--profile', 'far', '--label', 'f')
         self.assertEqual(r.returncode, 0, r.stderr)
         prompt = r.stdout.split('---', 1)[1]
@@ -3226,37 +3225,37 @@ class AltAgentTest(unittest.TestCase):
         self.write_config(self.files_none_config(context_warn='"2KB"'))
         r = self.run_tool('ask', 'q', '--context', str(small), '--context', str(big))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('\nnote: --context attached 2 files (2.9KB) to this round\nrounds: 1/3', r.stdout)
-        self.assertNotIn('context_warn', r.stdout)                # a helper that can see local files: size only
+        self.assertNotIn('note:', r.stdout)                       # a helper that can see local files
+        self.assertIn('\n      context: 2 files, 2.9KB\n', self.run_tool('status', self.task_id(r.stdout)).stdout)
         r = self.run_tool('ask', 'q', '--context', str(small), '--profile', 'far')
-        self.assertIn('\nnote: --context attached 1 file (10B) to this round\n', r.stdout)
-        self.assertNotIn('context_warn', r.stdout)                # below the threshold
+        self.assertNotIn('note:', r.stdout)                       # below the threshold
         r = self.run_tool('ask', 'q', '--context', str(big), '--profile', 'far', '--label', 'big')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('note: --context attached 1 file (2.9KB) to this round, more than context_warn (2.0KB) for a '
-                      'helper that cannot see local files', r.stdout)
+        warning = 'note: --context attached 1 file, 2.9KB, more than context_warn (2.0KB): send only what is needed'
+        self.assertIn('\n' + warning, r.stdout)
         tid = self.task_id(r.stdout)
         self.assertEqual(self.meta(tid)['context'], {'files': 1, 'bytes': 3000})
         r = self.run_tool('status', tid)
-        self.assertIn('note: --context attached 1 file (2.9KB) to this round, more than context_warn', r.stdout)
+        self.assertIn('\n      ' + warning, r.stdout)
+        self.assertNotIn('context: ', r.stdout)
         r = self.run_tool('ask', 'q2', '--resume', 'big')          # nothing attached this round: no note
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn('note: --context attached', r.stdout)
         self.assertNotIn('context', self.meta(self.task_id(r.stdout)))
-        r = self.run_tool('ask', 'q', 'FAKE_SLEEP=3', '--context', str(small), '--wait', '0')   # also while running
+        r = self.run_tool('ask', 'q', 'FAKE_SLEEP=3', '--context', str(big), '--profile', 'far', '--wait', '0')   # also while running
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn('note: --context attached 1 file (10B) to this round', r.stdout)
+        self.assertIn('\n' + warning, r.stdout)
         self.run_tool('wait', self.task_id(r.stdout))
-        r = self.run_tool('ask', 'FAKE_FAIL', '--context', str(small))                       # and after a failure
+        r = self.run_tool('ask', 'FAKE_FAIL', '--context', str(big), '--profile', 'far')                       # and after a failure
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn('\nnote: --context attached 1 file (10B) to this round\n', r.stdout)
+        self.assertIn('\n' + warning, r.stdout)
         tdir = self.home / 'tasks' / self.task_id(r.stdout)
         meta = json.loads((tdir / 'meta.json').read_text())
         meta['context'] = {'files': 'two', 'bytes': 'x'}       # a damaged record is skipped, not a crash
         (tdir / 'meta.json').write_text(json.dumps(meta))
         r = self.run_tool('status', meta['id'])
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn('--context attached', r.stdout)
+        self.assertNotIn('context', r.stdout)
 
     def test_files_and_context_warn_config_checks(self):
         self.write_config(config().replace('note     = "fake executor"', 'files    = "remote"\nnote     = "fake executor"'))
@@ -3379,13 +3378,13 @@ class AltAgentTest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: self.meta(t2).get('child_pid')))
         r = self.run_tool('cancel', t2)
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn('alt-agent had tried to launch the helper for this round', r.stdout)
+        self.assertIn('note: the helper may have acted on part of this round\n', r.stdout)
         self.assertNotIn('changed files', r.stdout)            # plan mode: nothing could be changed
         r = self.run_tool('cancel', t2)                        # already cancelled: still says so
-        self.assertIn('alt-agent had tried to launch the helper for this round', r.stdout)
+        self.assertIn('note: the helper may have acted on part of this round\n', r.stdout)
         r = self.run_tool('wait', t2)
         self.assertEqual(r.returncode, 1)
-        self.assertIn('alt-agent had tried to launch the helper for this round', r.stdout)
+        self.assertIn('note: the helper may have acted on part of this round\n', r.stdout)
         r = self.run_tool('ask', 'third', '--resume', 'n')
         self.assertEqual(r.returncode, 0, r.stderr)
         prompt = r.stdout.split('\n---\n', 1)[1]
@@ -3397,7 +3396,7 @@ class AltAgentTest(unittest.TestCase):
         self.run_tool('ask', 'base', '--label', 'f')
         r = self.run_tool('ask', 'FAKE_FAIL', '--resume', 'f', '--mode', 'edit')
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn('alt-agent had tried to launch the helper for this round', r.stdout)
+        self.assertIn('note: the helper may have acted on part of this round\n', r.stdout)
         self.assertIn('in edit mode it may have changed files', r.stdout)
         self.assertNotIn('resume', r.stdout.split('rounds:')[0].split('error:')[1].split('note:', 1)[1])   # promises nothing
         r = self.run_tool('ask', 'FAKE_FAIL again', '--resume', 'f')
@@ -3476,7 +3475,7 @@ class AltAgentTest(unittest.TestCase):
         (d2 / 'meta.json').write_text(json.dumps(m))
         r = self.run_tool('wait', t2)
         self.assertEqual(r.returncode, 1)
-        self.assertIn('alt-agent had not tried to launch the helper for this round', r.stdout)
+        self.assertIn('note: the helper did not receive this round\n', r.stdout)
         r = self.run_tool('ask', 'third', '--resume', 's')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('round 2 failed before alt-agent tried to launch you', r.stdout.split('\n---\n', 1)[1])
@@ -3598,7 +3597,7 @@ class AltAgentTest(unittest.TestCase):
                 r = self.run_tool(*args, profile=None)
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                 self.assertIn('a new conversation needs --profile', r.stderr)
-                self.assertIn('  fake  modes: plan, edit, auto, danger; resume  fake executor', r.stderr)
+                self.assertIn('  fake         modes: plan, edit, auto, danger; resume  fake executor', r.stderr)
                 self.assertIn('  fake-review  modes:', r.stderr)
                 self.assertNotIn('hidden', r.stderr)
         self.assertEqual(self.task_dirs(), [])
@@ -3627,23 +3626,23 @@ class AltAgentTest(unittest.TestCase):
         tid = self.task_id(r.stdout)
         r = self.run_tool('status')
         self.assertEqual(r.returncode, 0, r.stderr)
-        for s in (tid, 'status-question', 'round limit: 3',
-                  '  fake  modes: plan, edit, auto, danger; resume  fake executor',
+        for s in (tid, 'status-question', 'r1/3',
+                  '  fake         modes: plan, edit, auto, danger; resume  fake executor',
                   '  fake-review  modes: plan, edit, auto, danger; no resume'):
             self.assertIn(s, r.stdout)
         self.assertNotIn('hidden', r.stdout)
         self.assertNotIn('default', r.stdout)
         r = self.run_tool('status', '--all', env={'CLAUDE_CODE_SESSION_ID': 'cccccccc'})
-        self.assertIn('scope: %s  workdir: %s' % (SCOPE, self.proj), r.stdout)
+        self.assertIn('  workdir: %s\n' % self.proj, r.stdout)
         self.assertIn(tid, r.stdout)
         r = self.run_tool('status', env={'CLAUDE_CODE_SESSION_ID': 'cccccccc'})
-        self.assertIn('tasks in this scope: (none)', r.stdout)
+        self.assertIn('\n\ntasks of this session: (none)', r.stdout)
         self.run_tool('ask', 'second')
         r = self.run_tool('status', '--limit', '1')
-        self.assertIn('tasks in this scope (1 of 2; --limit <n> for more, 0 for all):', r.stdout)
+        self.assertIn('tasks of this session (1 of 2; --limit <n> for more, 0 for all):', r.stdout)
         self.assertNotIn(tid, r.stdout)                                # newest first
         r = self.run_tool('status', '--all', '--limit', '0')
-        self.assertIn('tasks in all scopes (2 of 2):', r.stdout)
+        self.assertIn('all tasks (2 of 2):', r.stdout)
         r = self.run_tool('status', tid, cwd=self.tmp)
         self.assertIn('directory:', r.stdout)
 

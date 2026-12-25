@@ -84,7 +84,7 @@ alt-agent wait <id>        # 继续等待（单次等待有时限，可重复）
 alt-agent wait <id> <id>   # 同时等多个任务，完成一个输出一个
 alt-agent status           # 当前范围内的近期任务与可用 profile
 alt-agent status --all     # 所有范围的近期任务（--limit <n> 显示更多，0 为全部）
-alt-agent cancel <id>      # 取消任务，并反馈是否已尝试启动协作 Agent（若已尝试，该轮请求可能已送达）
+alt-agent cancel <id>      # 停止任务，并说明协作 Agent 是否可能已执行了一部分
 alt-agent stats            # 按 profile 和模型统计 token 用量（默认最近 30 天；--days <n>、--profile <profile>、--json）
 alt-agent tasks           # 只读的终端任务浏览器：对话、回复、日志与按 profile 和模型的统计
 alt-agent config           # 输出当前生效的配置（--default：内置默认配置）
@@ -225,11 +225,11 @@ opus     claude-opus-5-6         6   4.2M     61k    3.7M     88.5%
 total                           33  23.8M    304k   21.5M     90.5%
 ```
 
-`cached` 是 `input` 中命中提示缓存的 token 数，`hit rate` 是命中率（`cached` 占 `input` 的比例）。`--days <n>` 设置时间范围（`0` 为全部记录），`--profile <profile>`（可重复）只看指定的 profile，`--json` 输出精确数字。每一轮的用量也会显示在 `ask`、`review`、`wait`、`status <id>` 的结果中（`tokens: ...`），以及 `alt-agent tasks` 里。
+`cached` 是 `input` 中命中提示缓存的 token 数，`hit rate` 是命中率（`cached` 占 `input` 的比例）。`--days <n>` 设置时间范围（`0` 为全部记录），`--profile <profile>`（可重复）只看指定的 profile，`--json` 输出精确数字。`ask`、`review`、`wait`、`status <id>` 的结果中也有每一轮的用量（`tokens: ...`）。
 
-- 数字直接由任务记录（每轮的 `meta.json`，`record = "lean"` 下也会保留）计算得出，记录在发起任务的机器上，因此能查到多久以前取决于 `retention` 的保留时间（默认 30 天）。
-- 统计的是实际运行的模型，而不是配置里的名字：Claude 会报告每个模型各自的用量（含子 Agent），agy 会报告所用模型；一轮用了两个模型时，两行各计一轮。Codex 不报告模型名，因此取 profile 的 `model`，未设置时取 Codex 在本机的会话记录。Codex 在另一台机器上运行且 profile 未设置 `model` 时，显示为 `(unknown)`；0.7.0 之前的轮次也是如此，除非是 profile 设置了 `model` 的 Codex 或 agy。
-- 有些轮次没有 token 数：command profile 的任务，以及在协作 Agent 报告用量之前就被停止的任务。Claude 的续聊轮只有在上一轮正常结束、且记录里有可供比较的累计值时，才会计入子 Agent。
+- 数字来自任务记录，能查到多久以前取决于 `retention` 的保留时间（默认 30 天）。
+- 统计的是实际运行的模型，而不是配置里的名字；一轮用了两个模型时，两行各计一轮。Codex 不报告模型名：在另一台机器上运行的 Codex 需要在 profile 中设置 `model`，否则显示为 `(unknown)`。0.7.0 之前的轮次也可能显示为 `(unknown)`。
+- `(no token count)`：command profile 的轮次，以及在协作 Agent 报告用量之前就被停止的轮次。Claude 的续聊轮只有在上一轮正常结束时，才会计入子 Agent。
 
 ### `alt-agent tasks`
 
