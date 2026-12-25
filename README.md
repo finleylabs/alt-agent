@@ -89,7 +89,7 @@ Common options of `ask` and `review`:
 | `--mode <mode>` | what the peer may do, see [below](#allowing-changes) |
 | `--context <file>` | attach a file (repeatable) |
 | `--wait <sec>` | how long to wait for the reply (default: 60); the task goes on after that |
-| `--async` | return at once; get the result with `alt-agent wait <id>` |
+| `--async` | do not wait for the reply; get it with `alt-agent wait <id>` |
 
 `alt-agent <command> --help` lists all of them.
 
@@ -138,7 +138,7 @@ alt-agent ask --resume last --mode auto --async "Now run the whole test suite an
 ```
 
 - `--workdir` is the directory on that machine. A new conversation needs it; `--resume` keeps it.
-- Without `--async`, the round stops if the connection is lost. With it, the round goes on, and `alt-agent wait <id>` fetches the result, which is kept there for 7 days.
+- Without `--async`, the round stops if the connection is lost. With it, the command returns once the round has started there, and you can disconnect (unless a `note:` says that it may not have started yet). `alt-agent wait <id>` fetches the result, which is kept there for 7 days.
 - `--async` rounds have no time limit unless you set one: `--time-limit 6h`, or `time_limit` as above.
 - If the machine cannot be reached, `cancel` cannot stop the peer: run it again later.
 - `review` does not work there: use `ask`, and tell the peer what to review. An agy peer there supports only `plan` and `danger`.

@@ -2199,6 +2199,37 @@ class AltAgentTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('resumed=yes', r.stdout)
 
+    def test_async_returns_once_started(self):
+        # the connection can go away as soon as ask returns, however long connecting takes
+        env = {**self.remote_profile(), 'FAKE_SSH_CUT': str(self.tmp / 'cut'), 'FAKE_SSH_SLOW': '1.5'}
+        ask = ('ask', 'FAKE_HOLD', '--profile', 'rx', '--workdir', 'repo', '--async')
+        for args in ((), ('--wait', '0')):
+            with self.subTest(args=args):
+                r = self.run_tool(*ask, *args, env=env)
+                self.cut()
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn('note: the round runs on devbox by itself; its result', r.stdout)
+                tid = self.task_id(r.stdout)
+                self.assertTrue(self.far(tid).get('started'))
+                self.over(tid)
+                self.uncut()
+                r = self.run_tool('wait', tid, '--wait', '40', env=env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                (self.state / 'go').unlink()
+        # it does not wait for ever, and then does not claim that the round goes on by itself
+        hold = self.tmp / 'hold'
+        r = self.run_tool(*ask, env={**env, 'FAKE_SSH_HOLD': str(hold), 'ALT_AGENT_START_LIMIT': '0.5'})
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        tid = self.task_id(r.stdout)
+        self.assertIn('note: the round is not known to have started on devbox yet; until it has, keep this machine on and connected '
+                      '(check with alt-agent status %s)\n' % tid, r.stdout)
+        self.assertNotIn('by itself', r.stdout)
+        hold.touch()
+        self.let_go(tid)
+        self.assertIn('the round runs on devbox by itself', self.run_tool('status', tid, env=env).stdout)
+        self.go()
+        self.assertEqual(self.run_tool('wait', tid, '--wait', '40', env=env).returncode, 0)
+
     def test_async_connects_only_when_asked(self):
         log, d = self.tmp / 'ssh-log', self.home / 'tasks'
         tid, pid, env = self.async_round(FAKE_SSH_LOG=str(log), FAKE_SSH_BANNER='welcome to devbox\n')
@@ -2536,11 +2567,10 @@ class AltAgentTest(unittest.TestCase):
         # it could not be reached afterwards either: nobody knows whether it runs, so it stays pending until that is settled
         log = self.tmp / 'ssh-log'
         env['FAKE_SSH_CUT'] = str(self.tmp / 'cut')
-        r = self.run_tool(*ask[:-1], '0', env={**env, 'FAKE_SSH_LOSE': 'cannot receive the prompt', 'FAKE_SSH_LOG': str(log)})
+        r = self.run_tool(*ask[:-1], '0', env={**env, 'FAKE_SSH_LOSE': 'cannot receive the prompt', 'FAKE_SSH_LOSE_CUT': '1',
+                                               'FAKE_SSH_LOG': str(log)})
         tid = self.task_id(r.stdout)
-        self.cut()
-        r = self.run_tool('wait', tid, '--wait', '40', env=env)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)     # known while ask waits for the start, even with --wait 0
         self.assertIn('error: cannot reach devbox over ssh', r.stdout)
         self.assertTrue(self.meta(tid).get('reap_pending'))
         self.uncut()

@@ -43,7 +43,7 @@ if sys.version_info < (3, 11):
     sys.exit('alt-agent requires Python 3.11 or later (it uses the standard library tomllib)')
 import tomllib  # noqa: E402
 
-VERSION = '0.7.1'
+VERSION = '0.7.2'
 SELF = os.path.abspath(__file__)
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_RUNNING = 0, 1, 2, 3
 FINAL = ('done', 'failed', 'cancelled')
@@ -924,7 +924,8 @@ def can_resume(prof):
 #
 # A round submitted with --async does not depend on the connection. The same script then writes the helper's output to
 # files in its directory there, does not watch its stdin, and leaves the result (rc) for the caller. The local side
-# (_follow) starts it and lets go of the connection: from then on nothing here connects by itself. When the caller asks
+# (_follow) starts it and lets go of the connection, and only then does ask return (see wait_started): from then on
+# nothing here connects by itself. When the caller asks
 # (status <id>, wait), look() starts a worker whose _follow fetches the output with FOLLOW_SCRIPT, from the byte it has
 # got to, once or for as long as the caller waits. The round ends by itself, or is stopped there by its time limit if it
 # has one. What _follow knows is in remote.json (contact, lost, why, started; rc once the round is
@@ -939,6 +940,7 @@ TIME_LIMIT = float(os.environ.get('ALT_AGENT_TIME_LIMIT') or 0)          # (for 
 SILENT_LIMIT = float(os.environ.get('ALT_AGENT_SILENT_LIMIT') or 45)     # a connection that says nothing for so long is lost
 LOOK_EVERY = 5             # while waiting, a worker that ended early is replaced at most this often
 LOOK_LIMIT = 30            # how long status and wait stay for a look that is not over when their own time is
+START_LIMIT = float(os.environ.get('ALT_AGENT_START_LIMIT') or 30)       # how long ask stays for an --async round to start there
 RESULT_DAYS = 7            # how long a finished --async round's result is kept there (see RUN_SCRIPT)
 REMOTE_COMMON = r"""
 home() { case $1 in "~") printf '%s' "$HOME";; "~/"*) printf '%s/%s' "$HOME" "${1#\~/}";; *) printf '%s' "$1";; esac; }
@@ -3197,6 +3199,19 @@ def dispatch(tdir, log):
                          cwd=str(DATA), env={**os.environ, 'ALT_AGENT_HOME': str(DATA)})
 
 
+def wait_started(tdir):
+    """For an --async round on another machine: stay until it is known to have started there, since until then it needs
+    this machine and the connection. No longer than START_LIMIT, nor once it is over or its worker is gone. Only reads:
+    refresh() may take long (e.g. to confirm that a round cancelled meanwhile has stopped there)."""
+    end = now() + START_LIMIT
+    while now() < end:
+        meta = read_json(tdir / 'meta.json', {}) or {}
+        if (not (meta.get('async') and meta.get('remote')) or meta.get('status') in FINAL
+                or (read_json(tdir / 'remote.json') or {}).get('started') or meta.get('pid') and worker_gone(meta)):
+            return
+        time.sleep(0.1)
+
+
 def wait_for(tdir, seconds, ask=True):
     """The task's record once it is over or the time is up. ask: for an --async round on another machine, also connect to
     it, at least once (which may take a little longer than the time given)."""
@@ -3252,7 +3267,9 @@ def connection_note(tdir, meta, cfg):
     far = read_json(tdir / 'remote.json', {}) or {}
     limit = num((meta.get('remote') or {}).get('time_limit'))
     keeps = 'the round runs on %s by itself%s; its result is kept there for %d days' % (
-        t['host'], ', for at most %s' % fmt_span(limit) if limit else '', RESULT_DAYS)
+        t['host'], ', for at most %s' % fmt_span(limit) if limit else '', RESULT_DAYS) if far.get('started') else (
+        'the round is not known to have started on %s yet; until it has, keep this machine on and connected (check with '
+        'alt-agent status %s)' % (t['host'], meta.get('id')))
     if far.get('lost'):
         return 'no contact with %s since %s (%s): %s. Try again later; %s' % (
             t['host'], time.strftime('%Y-%m-%d %H:%M', time.localtime(num(far.get('contact')))),
@@ -3657,7 +3674,9 @@ def cmd_ask(argv):
 
     head = next((ln.strip() for ln in question.splitlines() if ln.strip()), '')
     tdir = submit_task(ctx, cfg, 'ask', opts, opts.get('--label'), head, make_prompt, contexts=contexts)
-    return report(tdir, wait_for(tdir, wait_s, ask=wait_s > 0), cfg)
+    end = now() + wait_s
+    wait_started(tdir)
+    return report(tdir, wait_for(tdir, max(0, end - now()), ask=wait_s > 0), cfg)
 
 
 # --------------------------------------------------------------------------- review
@@ -4228,7 +4247,7 @@ ROUND_HELP = """\
       --workdir <dir>      Directory the peer works in, for a new conversation
                            [default: git root or current directory]
       --wait <sec>         Seconds to wait for the reply [default: from config]
-      --async              Return at once; get the reply with 'alt-agent wait'
+      --async              Do not wait; get the reply with 'alt-agent wait'
 """
 
 ROUND_NOTES = """\
