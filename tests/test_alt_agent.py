@@ -1461,7 +1461,7 @@ class AltAgentTest(unittest.TestCase):
         self.assertEqual(conv.read_text(), before)
         # listed in the order of the modes, whatever the config's order
         self.write_config(self.claude_config('command = "%s"\nmodes = ["edit", "plan", "edit"]\n' % fake))
-        self.assertIn('  cl    modes: plan, edit; resume', self.run_tool('status').stdout)
+        self.assertIn('  cl           modes: plan, edit; resume', self.run_tool('status').stdout)
         # the cap is not part of where the session goes: widening it keeps the conversation resumable
         r = self.run_tool('ask', 'y', '--resume', 'c', '--mode', 'edit')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -2950,7 +2950,7 @@ class AltAgentTest(unittest.TestCase):
         r = self.run_tool('doctor', '--profile', 'rx', env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         for want in ('✓ executable %s there' % FAKE_AGY, '✓ version 9.1.0', '✓ agy options complete', '✓ signed in',
-                     '✓ terminal sandbox available: plan rounds run commands in it\n'):
+                     '✓ terminal sandbox available\n'):
             self.assertIn(want, r.stdout)
         probe = json.loads((self.state / 'agy-probe').read_text())
         self.assertEqual((probe['args'][:2], probe['cwd']), (['--gemini_dir', '/srv/g'], str(self.tmp / 'rhome')))
@@ -3396,8 +3396,7 @@ class AltAgentTest(unittest.TestCase):
         self.run_tool('ask', 'base', '--label', 'f')
         r = self.run_tool('ask', 'FAKE_FAIL', '--resume', 'f', '--mode', 'edit')
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn('note: the helper may have acted on part of this round\n', r.stdout)
-        self.assertIn('in edit mode it may have changed files', r.stdout)
+        self.assertIn('note: the helper may have acted on part of this round and changed files\n', r.stdout)
         self.assertNotIn('resume', r.stdout.split('rounds:')[0].split('error:')[1].split('note:', 1)[1])   # promises nothing
         r = self.run_tool('ask', 'FAKE_FAIL again', '--resume', 'f')
         self.assertEqual(r.returncode, 1, r.stdout)
@@ -3605,7 +3604,7 @@ class AltAgentTest(unittest.TestCase):
             r = self.run_tool('ask', 'x', '--profile', name)
             self.assertEqual(r.returncode, 2)
             self.assertIn(why, r.stderr)
-            self.assertIn('  fake  modes:', r.stderr)
+            self.assertIn('  fake         modes:', r.stderr)
         # a resume keeps its conversation's profile and needs none
         r = self.run_tool('ask', 'first', '--label', 'np', '--profile', 'fake-review')
         self.assertEqual(r.returncode, 0, r.stderr)
