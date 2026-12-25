@@ -737,7 +737,7 @@ class AltAgentTest(unittest.TestCase):
         self.assertTrue(list((self.tmp / 'codexhome').glob('sessions/*/*/*/*.jsonl')))
         self.assertNotIn('models', self.meta(self.task_id(r.stdout)))
         self.assertIn('\ntokens: input 10 · ', r.stdout)
-        self.assertRegex(self.run_tool('stats').stdout, r'(?s)\nrx +\(unknown\) +1 +10 .*\nnote: \(unknown\): the model is not in the record')
+        self.assertRegex(self.run_tool('stats').stdout, r'\nrx +\(unknown\) +1 +10 ')
         self.remote_profile('model = "gpt-c"\n')
         r = self.run_tool('ask', 'q', '--profile', 'rx', '--workdir', 'repo', '--async', '--wait', '30', env=env)
         self.assertIn('\ntokens: gpt-c · input 10 · ', r.stdout)
@@ -769,13 +769,12 @@ class AltAgentTest(unittest.TestCase):
             r = self.run_tool('ask', q, *args, env={'FAKE_CODEX_MODEL': 'x'})
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         r = self.run_tool('stats')
-        self.assertEqual((r.returncode, r.stdout.splitlines()[:5]), (0, [
+        self.assertEqual((r.returncode, r.stdout.splitlines()), (0, [
             'last 30 days: 3 rounds in 2 conversations',
             'profile  model             rounds  input  output  cached  hit rate',
             'cx       gpt-c                  2     20       6       0      0.0%',
             'fake     (no token count)       1      –       –       –         –',
             'total                           3     20       6       0      0.0%']))
-        self.assertIn('note: token use known for 2 of 3 rounds', r.stdout)
         got = json.loads(self.run_tool('stats', '--json', '--days', '7', '--profile', 'cx').stdout)
         use = {'input': 20, 'cached': 0, 'output': 6}
         self.assertEqual(got, {'days': 7, 'rounds': 2, 'conversations': 1, 'rounds_with_usage': 2, 'profiles': [

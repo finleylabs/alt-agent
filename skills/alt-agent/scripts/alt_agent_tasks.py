@@ -384,18 +384,6 @@ def model_rows(s):
     return out
 
 
-def stats_notes(s):
-    """What the numbers leave out."""
-    out = []
-    if s['with_usage'] < s['rounds']:
-        out.append('token use known for %d of %d rounds: command profiles report none, nor do rounds that are still running, '
-                   'were stopped before they reported it, or ended before alt-agent recorded it' % (s['with_usage'], s['rounds']))
-    if any(None in p['models'] for _, p in s['profiles']):
-        out.append('%s: the model is not in the record: one from before 0.7.0, of codex on another machine (set model in that '
-                   'profile to have it shown), or of a claude round whose models could not be told apart' % UNKNOWN)
-    return out
-
-
 def table(rows, left=1):
     """Lines of aligned columns; the first left ones to the left, the others to the right."""
     widths = [max(dwidth(r[i]) for r in rows) for i in range(len(rows[0]))]
@@ -417,7 +405,7 @@ def stats_text(pairs, days, now):
         for _, p in s['profiles']:
             total = add_use(total, p['usage'] or {})
         rows.append(('total', '', str(s['rounds']), *use_cells(total)))
-    return '\n'.join([head] + table(rows, left=2) + ['note: ' + x for x in stats_notes(s)])
+    return '\n'.join([head] + table(rows, left=2))
 
 
 def stats_json(pairs, days, now):
@@ -964,8 +952,8 @@ class Browser:
             facts = [' · '.join('%s %d' % kv for kv in sorted(s['tiers'].items())),
                      ' · '.join('%s %d' % kv for kv in sorted(s['modes'].items())), '%d resumed rounds' % s['resumed']]
             body.append([('  ' + '   ·   '.join(facts), 'dim')])
-            for note in stats_notes(s):
-                body += [[('  ' + line, 'dim')] for line in wrap_lines(note, cols - 6)]
+            if s['with_usage'] < s['rounds']:   # the model table leaves the others out
+                body.append([('  token use known for %d of %d rounds' % (s['with_usage'], s['rounds']), 'dim')])
         height = rows - 4
         self.stats_scroll = max(0, min(self.stats_scroll, len(body) - height))
         shown = body[self.stats_scroll:self.stats_scroll + height]

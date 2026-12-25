@@ -4324,7 +4324,13 @@ Options:
       --days <n>           Days to count, 0 for all [default: 30]
       --profile <profile>  Only this profile (repeatable)
       --json               Print exact numbers as JSON
-  -h, --help               Show help""",
+  -h, --help               Show help
+
+In the table:
+  (no token count)  Rounds that reported none, e.g. of command profiles, or
+                    stopped early
+  (unknown)         The model was not recorded; for Codex on another machine,
+                    set model in the profile""",
     'config': """\
 Print or edit the configuration
 

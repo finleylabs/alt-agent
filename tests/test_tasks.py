@@ -151,7 +151,7 @@ class ModelTest(unittest.TestCase):
             ('opus', '(no token count)', 1, None)])
         text = T.stats_text(pairs, 30, NOW)
         self.assertRegex(text, r'\ncodex +big +2 +3\.5k +35 +2\.4k +68\.6%\n +small +1 +500 +5 +0 +0\.0%\nopus ')
-        self.assertRegex(text, r'\ntotal +3 +4\.0k +40 +2\.4k +60\.0%\n')
+        self.assertRegex(text, r'\ntotal +3 +4\.0k +40 +2\.4k +60\.0%$')
         self.assertNotIn('(unknown)', text)
         self.assertEqual(T.percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.9), 9)
 
