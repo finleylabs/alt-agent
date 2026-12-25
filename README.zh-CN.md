@@ -89,7 +89,7 @@ alt-agent doctor           # 检查配置（--live：真实调用每个 profile�
 | `--mode <mode>` | 协作 Agent 可以做什么，见[下文](#允许修改) |
 | `--context <file>` | 附上一个文件（可重复） |
 | `--wait <sec>` | 等待回复的秒数（默认 60），超过后任务继续在后台运行 |
-| `--async` | 立即返回，之后用 `alt-agent wait <id>` 取结果 |
+| `--async` | 不等回复就返回，之后用 `alt-agent wait <id>` 取结果 |
 
 全部选项见 `alt-agent <command> --help`。
 
@@ -138,7 +138,7 @@ alt-agent ask --resume last --mode auto --async "Now run the whole test suite an
 ```
 
 - `--workdir` 是那台机器上的目录。新对话必须指定，`--resume` 沿用原来的。
-- 不加 `--async` 时，连接断开任务就会停止。加上后任务会继续运行，用 `alt-agent wait <id>` 取结果，结果在那边保留 7 天。
+- 不加 `--async` 时，连接断开任务就会停止。加上后，命令会等任务在那边启动再返回，这时就可以断开了（除非 `note:` 提示可能还没启动）。之后用 `alt-agent wait <id>` 取结果，结果在那边保留 7 天。
 - `--async` 任务默认不限时。需要限时可以用 `--time-limit 6h`，或像上面那样设置 `time_limit`。
 - 机器连不上时，`cancel` 无法停止协作 Agent，请稍后再执行一次。
 - 不支持 `review`：请用 `ask`，并说明要评审什么。agy 在那里只支持 `plan` 和 `danger`。

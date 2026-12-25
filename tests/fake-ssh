@@ -12,7 +12,8 @@ FAKE_SSH_LOG=<file> appends each call's host and command; FAKE_SSH_LOGIN_SHELL=<
 shell instead of sh (e.g. one that is not a POSIX shell). FAKE_SSH_CUT=<file> is the network: while the file exists,
 new connections fail, and those already open are dropped or, if it says freeze, stay open but pass nothing on for good;
 what runs on the other side is not told, as with sshd. FAKE_SSH_LOSE=<text> drops a connection whose command has this
-text once it has read its input, before the command runs. FAKE_SSH_KILLS=1 ends the remote command's processes with the
+text once it has read its input, before the command runs; with FAKE_SSH_LOSE_CUT=1 the network is cut from then on.
+FAKE_SSH_SLOW=<sec> takes so long to connect, and FAKE_SSH_HOLD=<file> starts no round until the file exists. FAKE_SSH_KILLS=1 ends the remote command's processes with the
 connection, as a login manager may. FAKE_SSH_BANNER=<text> is printed first, as by a login shell's startup files.
 """
 import json
@@ -34,8 +35,13 @@ CUT = os.environ.get('FAKE_SSH_CUT')
 if CUT and os.path.exists(CUT):
     print('ssh: connect to host %s port 22: Network is unreachable' % host, file=sys.stderr)
     sys.exit(255)
+time.sleep(float(os.environ.get('FAKE_SSH_SLOW') or 0))
+while os.environ.get('FAKE_SSH_HOLD') and 'cannot receive the prompt' in command and not os.path.exists(os.environ['FAKE_SSH_HOLD']):
+    time.sleep(0.05)
 if os.environ.get('FAKE_SSH_LOSE') and os.environ['FAKE_SSH_LOSE'] in command:
     print('Connection to %s closed by remote host.' % host, file=sys.stderr)
+    if os.environ.get('FAKE_SSH_LOSE_CUT'):
+        open(CUT, 'w').close()
     sys.exit(255)
 if os.environ.get('FAKE_SSH_DOWN'):
     print('ssh: connect to host %s port 22: Connection refused' % host, file=sys.stderr)
