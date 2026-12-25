@@ -2,6 +2,7 @@ name: tests
 
 on:
   push:
+    branches: [main]   # other branches are tested by their pull request, tags by the commit on main
   pull_request:
   workflow_dispatch:
 
@@ -20,8 +21,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ['3.11', '3.13']
+        include:   # a single macOS job: GitHub often has no machine free for more
+          - {os: ubuntu-latest, python: '3.11'}
+          - {os: ubuntu-latest, python: '3.13'}
+          - {os: macos-latest, python: '3.13'}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
