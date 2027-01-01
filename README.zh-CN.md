@@ -211,8 +211,10 @@ total                           33  23.8M    304k   21.5M     90.5%
 
 `cached` 是 `input` 中命中提示缓存的部分，`hit rate` 是命中率。`--days <n>` 设置时间范围（`0` 为全部记录），`--profile <profile>` 只看某个 profile，`--json` 输出精确数字。
 
-- `(no token count)`：协作 Agent 没有报告用量，例如 command profile，或被停止的任务。
+- `(no token count)`：无法取得或可靠确定用量，例如 command profile、被停止的任务，或无法确定的 Codex 用量。
 - `(unknown)`：不知道是哪个模型。在另一台机器上运行的 Codex，需要在 profile 中设置 `model`。
+
+Codex CLI 0.178.0 将多轮 JSON 用量从累计值改为增量。Alt-agent 在实际执行的机器上（包括 SSH）检测版本，兼容两种格式。如果版本或续聊的历史累计值不明确，则不猜测用量；已有记录不会重新计算。
 
 在 `alt-agent tasks` 中按 `t` 也能看到。
 

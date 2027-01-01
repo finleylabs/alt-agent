@@ -1365,6 +1365,37 @@ def anchored_normpath(path):
     return posixpath.normpath(path)
 
 
+# Unlike doctor, this checks the actual binary in the round's working directory. Its result is only
+# used for statistics: an unsuccessful or unrecognized probe must not stop the helper.
+CODEX_VERSION_SCRIPT = REMOTE_COMMON + r"""
+cd -- "$(home "$1")" 2>/dev/null || exit 1
+b=$(home "$2")
+exec "$b" --version </dev/null
+"""
+
+
+def codex_usage_mode(meta, binary):
+    """Which JSON usage contract this round's CLI implements (OpenAI Codex PR #66928).
+    The profile's optional version is a doctor hint, not necessarily the installed version."""
+    transport = (meta.get('exec') or {}).get('transport')
+    with contextlib.suppress(Exception):
+        if transport:
+            rc, out, _ = remote_capture(transport, CODEX_VERSION_SCRIPT,
+                                        [meta['remote']['workdir'], binary], timeout=5)
+        else:
+            rc, out, _ = run_capture([binary, '--version'], timeout=5, cwd=meta['workdir'])
+        if rc == 0:
+            # A remote login shell can print a banner, or the binary can print warnings.
+            for line in out.splitlines():
+                m = re.fullmatch(r'codex-cli (\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(?:\+[^\s]+)?', line.strip())
+                if m:
+                    version = tuple(map(int, m.groups()[:3]))
+                    if version == (0, 178, 0) and m[4]:
+                        return None   # an alpha of the transition release may predate the change
+                    return 'per-turn' if version >= (0, 178, 0) else 'cumulative'
+    return None
+
+
 def remote_probe(prof, workdir):
     """Before a round is published: the working directory, the executor and (for codex) its profile file are there."""
     t = prof['transport']
@@ -2050,12 +2081,35 @@ def round_usage(meta, total, own, session_id=None):
     sid = meta['resume_session']
     # the round just before, in this conversation (it resumed or started this session) and on this very session
     # (what codex reported for it, not what it asked for)
-    before = [m for _, m in list_tasks() if num(m.get('round')) == num(meta.get('round')) - 1
+    before = [(d, m) for d, m in list_tasks() if num(m.get('round')) == num(meta.get('round')) - 1
               and (m.get('resume_session') or m.get('session_id')) == sid and m.get('session_id') == sid
               and (m.get('exec') or {}).get('executor') == executor]
-    base = before[0].get('usage_total') if len(before) == 1 else None
+    base = before[0][1].get('usage_total') if len(before) == 1 else None
     if not isinstance(base, dict):
         return own
+    # Before the fix, alt-agent kept only the last event even when Codex already emitted increments.
+    # On modern Codex do not treat an unversioned earlier round as a reliable baseline unless its
+    # retained stream confirms a single completion (both formats then agree). This may leave one
+    # resume unmeasured after upgrading alt-agent; its own normalized total is the next baseline.
+    if meta.get('codex_usage_mode') == 'per-turn' and 'codex_usage_mode' not in before[0][1]:
+        n = 0
+        try:
+            with open(before[0][0] / 'stdout.txt', encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    if line.startswith('... [log exceeded '):
+                        return own   # full records can be truncated in the middle
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict) and ev.get('type') == 'turn.completed':
+                        n += 1
+                        if n > 1:
+                            break
+        except OSError:
+            return own
+        if n != 1:
+            return own
     delta = {k: total[k] - (base.get(k) or 0) for k in total}
     return delta if all(v >= 0 for v in delta.values()) else own
 
@@ -2220,9 +2274,16 @@ class CodexAdapter:
     def parse(cls, tdir, rc):
         """Parse the JSONL line by line (without loading it all into memory). Success requires turn.completed;
         the final reply comes from the -o file, falling back to the last agent_message only if it is missing.
-        turn.completed carries the session's running token total (codex's input_tokens include the cached ones);
-        the last one is kept."""
+        Before Codex 0.178.0 the last turn.completed carries the running session total; since #66928
+        successive completions carry increments. Sum those increments to recover the running total:
+        on resume the processor starts at zero and the first live notification includes the restored
+        session counters (the replay for the historical turn is filtered out by exec).
+        round_usage then subtracts the earlier round's baseline, as for legacy versions.
+        Codex's input_tokens include the cached ones."""
+        meta = read_json(tdir / 'meta.json', {}) or {}
+        mode = meta.get('codex_usage_mode')
         session_id, last_text, errors, completed, total = None, None, [], False, None
+        turns, missing = 0, False
         with contextlib.suppress(OSError), open(tdir / 'stdout.txt', encoding='utf-8', errors='replace') as f:
             for line in f:
                 try:
@@ -2236,9 +2297,15 @@ class CodexAdapter:
                     session_id = ev['thread_id']
                 if etype == 'turn.completed':
                     completed = True
+                    turns += 1
                     u = ev.get('usage')
                     if isinstance(u, dict):
-                        total = token_usage(u.get('input_tokens'), u.get('cached_input_tokens'), u.get('output_tokens'))
+                        total = token_usage(u.get('input_tokens'), u.get('cached_input_tokens'), u.get('output_tokens'),
+                                            total if mode == 'per-turn' else None)
+                    else:
+                        missing = True
+                        if mode == 'cumulative':
+                            total = None   # an earlier snapshot is not the final total
                 item = ev.get('item') if isinstance(ev.get('item'), dict) else {}
                 if etype == 'item.completed' and item.get('type') == 'agent_message' and isinstance(item.get('text'), str):
                     last_text = item['text']
@@ -2260,8 +2327,13 @@ class CodexAdapter:
             error = 'the helper gave no reply'
         else:
             error = None
+        # A single fresh completion means the same thing in either format. Multiple completions
+        # with an unknown version, or a resumed session with an unknown contract, are ambiguous.
+        if (mode == 'per-turn' and missing) or (mode not in ('cumulative', 'per-turn')
+                                                and (turns != 1 or meta.get('resume_session'))):
+            total = None
         return {'reply': reply, 'session_id': session_id, 'error': error, 'usage_total': total,
-                'model': cls.model(read_json(tdir / 'meta.json', {}) or {}, session_id) if total else None}
+                'model': cls.model(meta, session_id) if total else None}
 
 
 class CommandAdapter:
@@ -2993,6 +3065,9 @@ def cmd_run(argv):
         if why:   # e.g. a file the round depends on went away after it was submitted
             result = {'error': '%s; the helper was not started' % why}
             return
+        # Probe only before the actual launch, not when a worker reconnects to an --async round.
+        # Save the contract with this round so upgrades/config changes cannot reinterpret its output.
+        usage_mode = codex_usage_mode(meta, cmd[0]) if prof['executor'] == 'codex' and not again else None
         rfd, wfd = os.pipe()
         child = child_start = None
         try:
@@ -3034,6 +3109,8 @@ def cmd_run(argv):
                               'could not determine the helper process identity; the helper was not started (%s)' % INSPECTION_HINT}
                     return
                 cur.update(child_pid=child.pid, child_start=child_start)
+                if prof['executor'] == 'codex' and not again:
+                    cur['codex_usage_mode'] = usage_mode
                 write_meta(tdir, cur)
                 try:
                     os.write(wfd, b'1')   # identity recorded: release the helper
@@ -3130,8 +3207,8 @@ def finish(tdir, me, rc, result):
         if result.get('remote_stop_at'):
             meta['remote_stop_at'] = result['remote_stop_at']
         # token use, kept in meta.json so it survives record = lean (which deletes stdout.txt); the session's running
-        # total only from codex, whose rounds report no use of their own (see round_usage: claude's total does not
-        # reliably continue the session, and agy reports each call's own use); claude's per model, for the next round to
+        # total only from codex (normalized to a running total by parse); see round_usage: claude's total does not
+        # reliably continue the session, and agy reports each call's own use; claude's per-model totals, for the next round to
         # compare with (see round_use)
         if result.get('usage_total') and (meta.get('exec') or {}).get('executor') == 'codex':
             meta['usage_total'] = result['usage_total']

@@ -677,7 +677,9 @@ class AltAgentTest(unittest.TestCase):
         # a stand-in for codex exec: JSON events on stdout, the final message in the -o file
         # like codex, it reports the session's running total, which a resume continues
         fake = self.tmp / 'bin' / 'codex-usage'
-        fake.write_text('#!%s\nimport json, os, sys, uuid\nargs = sys.argv[1:]\nsys.stdin.read()\n'
+        fake.write_text('#!%s\nimport json, os, sys, uuid\nargs = sys.argv[1:]\n'
+                        'if args == ["--version"]: print("codex-cli 0.177.0"); sys.exit(0)\n'
+                        'sys.stdin.read()\n'
                         'sid = args[-2] if "resume" in args else str(uuid.uuid4())\n'
                         'f = os.path.join(os.environ["FAKE_STATE"], "codex-total-" + sid)\n'
                         'prev = json.load(open(f)) if os.path.exists(f) else [0, 0, 0]\n'
@@ -708,6 +710,94 @@ class AltAgentTest(unittest.TestCase):
                           .replace('selectable = ["fake", "fake-review"]', 'selectable = ["fake", "cx"]'))
         self.env['CODEX_HOME'] = str(self.tmp / 'codexhome')
         (self.tmp / 'codexhome').mkdir(exist_ok=True)
+
+    def codex_usage_env(self, version, *counts):
+        return {'FAKE_CODEX_VERSION': version, 'FAKE_CODEX_USAGE': json.dumps([
+            dict(zip(('input_tokens', 'cached_input_tokens', 'output_tokens'), count)) for count in counts])}
+
+    def test_codex_usage_contracts_and_upgrade(self):
+        self.cx_profile('model = "gpt-c"\n', record='"lean"')
+        # Both streams describe the same fresh round. The last message is unchanged.
+        for version, events in (
+                ('0.177.0', ((10, 2, 3), (20, 4, 6))),
+                ('0.178.0', ((10, 2, 3), (10, 2, 3)))):
+            with self.subTest(version=version):
+                r = self.run_tool('ask', 'first', profile='cx', env=self.codex_usage_env(version, *events))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                tid = self.task_id(r.stdout)
+                m = self.meta(tid)
+                self.assertEqual(m['usage'], {'input': 20, 'cached': 4, 'output': 6})
+                self.assertEqual(m['usage_total'], m['usage'])
+                self.assertEqual(m['models'], {'gpt-c': m['usage']})
+                self.assertIn('codex ok profile=', r.stdout)
+                self.assertNotIn('intermediate reply', r.stdout)
+                # In 0.178.0 the first live notification already includes the restored history;
+                # subsequent completed turns contribute only their increments. Upgrade from old CLI too.
+                r = self.run_tool('ask', 'more', '--resume', tid,
+                                  env=self.codex_usage_env('0.178.0', (35, 7, 8), (12, 2, 1)))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                m = self.meta(self.task_id(r.stdout))
+                self.assertEqual(m['usage_total'], {'input': 47, 'cached': 9, 'output': 9})
+                self.assertEqual(m['usage'], {'input': 27, 'cached': 5, 'output': 3})
+                self.assertEqual(m['models'], {'gpt-c': m['usage']})
+                self.assertNotIn('intermediate reply', r.stdout)
+
+    def test_modern_resume_after_unversioned_history(self):
+        self.cx_profile(record='"lean"')
+        r = self.run_tool('ask', 'first', profile='cx',
+                          env=self.codex_usage_env('0.178.0', (10, 2, 3), (10, 2, 3)))
+        tid = self.task_id(r.stdout)
+        # Simulate the pre-fix record: only the last increment was persisted, no retained stdout.
+        path = self.home / 'tasks' / tid / 'meta.json'
+        m = self.meta(tid)
+        m.pop('codex_usage_mode')
+        m['usage_total'] = {'input': 10, 'cached': 2, 'output': 3}
+        path.write_text(json.dumps(m))
+        r = self.run_tool('ask', 'more', '--resume', tid,
+                          env=self.codex_usage_env('0.178.0', (30, 6, 9)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        m = self.meta(self.task_id(r.stdout))
+        self.assertNotIn('usage', m)   # do not report 20, which includes an earlier round's 10
+        self.assertEqual(m['usage_total'], {'input': 30, 'cached': 6, 'output': 9})
+        r = self.run_tool('ask', 'third', '--resume', m['id'],
+                          env=self.codex_usage_env('0.178.0', (40, 8, 12)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.meta(self.task_id(r.stdout))['usage'], {'input': 10, 'cached': 2, 'output': 3})
+
+    def test_remote_codex_usage_contract(self):
+        env = self.remote_profile(profile='model = "gpt-c"\n')
+        version = self.codex_usage_env('0.178.0', (10, 2, 3), (10, 2, 3))
+        for opts in ((), ('--async',)):
+            r = self.run_tool('ask', 'first', '--profile', 'rx', '--workdir', 'repo', *opts,
+                              env={**env, **version})
+            self.assertIn(r.returncode, (0, 3), r.stdout + r.stderr)
+            tid = self.task_id(r.stdout)
+            if r.returncode == 3:
+                r = self.run_tool('wait', tid, '--wait', '40', env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            m = self.meta(tid)
+            self.assertEqual(m['codex_usage_mode'], 'per-turn')
+            self.assertEqual(m['usage'], {'input': 20, 'cached': 4, 'output': 6})
+            self.assertEqual(m['models'], {'gpt-c': m['usage']})
+            self.assertIn('codex ok profile=', r.stdout)
+            self.assertNotIn('intermediate reply', r.stdout)
+
+    def test_codex_unknown_version_does_not_guess_usage(self):
+        self.cx_profile()
+        for events in (((10, 2, 3),), ((10, 2, 3), (20, 4, 6))):
+            r = self.run_tool('ask', 'first', profile='cx', env=self.codex_usage_env('unknown', *events))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            m = self.meta(self.task_id(r.stdout))
+            self.assertIsNone(m['codex_usage_mode'])
+            if len(events) == 1:
+                self.assertEqual(m['usage'], {'input': 10, 'cached': 2, 'output': 3})
+                r = self.run_tool('ask', 'more', '--resume', m['id'],
+                                  env=self.codex_usage_env('unknown', (20, 4, 6)))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn('usage', self.meta(self.task_id(r.stdout)))
+            else:
+                self.assertNotIn('usage', m)
+            self.assertIn('codex ok profile=', r.stdout)
 
     def test_codex_model(self):
         # codex's events do not name the model: the profile's, or else that of the session's latest turn in codex's records
@@ -4430,9 +4520,10 @@ class CodexParseTest(unittest.TestCase):
     def setUpClass(cls):
         cls.mod = load_module()
 
-    def parse(self, events, rc=0, last=None):
+    def parse(self, events, rc=0, last=None, mode='cumulative'):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
+            (t / 'meta.json').write_text(json.dumps({'codex_usage_mode': mode}))
             (t / 'stdout.txt').write_text('\n'.join(json.dumps(e) for e in events) + '\nnot json\n')
             if last is not None:
                 (t / 'last-message.txt').write_text(last)
@@ -4474,6 +4565,25 @@ class CodexParseTest(unittest.TestCase):
         odd = {'type': 'turn.completed', 'usage': {'input_tokens': 'many', 'cached_input_tokens': None, 'output_tokens': 3}}
         self.assertEqual(self.parse([self.START, odd], last='x')['usage_total'], {'input': 0, 'cached': 0, 'output': 3})
         self.assertIsNone(self.parse([self.START, {'type': 'turn.completed'}], last='x')['usage_total'])
+
+    def test_per_turn_usage(self):
+        last = {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'cached_input_tokens': 2, 'output_tokens': 3}}
+        result = self.parse([self.START, self.DONE, last], last='final', mode='per-turn')
+        self.assertEqual(result['usage_total'], {'input': 110, 'cached': 82, 'output': 10})
+        self.assertEqual(result['reply'], 'final')
+        result = self.parse([self.START, self.DONE, {'type': 'turn.completed'}, last], last='final', mode='per-turn')
+        self.assertIsNone(result['usage_total'])
+        self.assertIsNone(result['error'])
+
+    def test_usage_probe_versions(self):
+        for version, mode in [('0.177.0', 'cumulative'), ('0.172.0-alpha.2', 'cumulative'),
+                              ('0.178.0-alpha.1', None), ('0.178.0', 'per-turn'),
+                              ('0.180.0+build', 'per-turn'), ('unknown', None)]:
+            with self.subTest(version=version), mock.patch.object(
+                    self.mod, 'run_capture', return_value=(0, 'codex-cli ' + version, '')):
+                self.assertEqual(self.mod.codex_usage_mode({'workdir': '/tmp'}, 'codex'), mode)
+        with mock.patch.object(self.mod, 'run_capture', return_value=(1, 'codex-cli 0.178.0', '')):
+            self.assertIsNone(self.mod.codex_usage_mode({'workdir': '/tmp'}, 'codex'))
 
     def test_missing_session_id(self):
         r = self.parse([self.DONE], last='x')
