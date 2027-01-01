@@ -26,7 +26,7 @@ HELP = ('Usage: codex exec%s [OPTIONS]\n  --json\n  -o, --output-last-message <F
 PROFILE_HELP = '  -p, --profile <CONFIG_PROFILE_V2>\n'   # exec only: exec resume has no --profile
 
 if args == ['--version']:
-    print('codex-cli 9.9.9')
+    print('codex-cli ' + os.environ.get('FAKE_CODEX_VERSION', '9.9.9'))
     sys.exit(0)
 profile = None
 if args[:1] == ['--profile']:
@@ -91,7 +91,12 @@ if os.environ.get('FAKE_CODEX_MODEL'):
                    {'type': 'response_item', 'payload': {'text': 'the words "turn_context" and "model": "other"'}}):
             f.write(json.dumps(ev) + '\n')
     turns = record.read_text().count('"type": "turn_context"')
-events += [{'type': 'item.completed', 'item': {'type': 'agent_message', 'text': reply}},
-           {'type': 'turn.completed', 'usage': {'input_tokens': 10 * turns, 'cached_input_tokens': 0, 'output_tokens': 3 * turns}}]
+# Explicit event fixtures exercise each version's wire format, independently of the model rollout above.
+usages = json.loads(os.environ['FAKE_CODEX_USAGE']) if 'FAKE_CODEX_USAGE' in os.environ else [
+    {'input_tokens': 10 * turns, 'cached_input_tokens': 0, 'output_tokens': 3 * turns}]
+for i, usage in enumerate(usages):
+    events += [{'type': 'item.completed', 'item': {'type': 'agent_message',
+                                                   'text': reply if i == len(usages) - 1 else 'intermediate reply'}},
+               {'type': 'turn.completed', 'usage': usage}]
 for ev in events:
     print(json.dumps(ev), flush=True)

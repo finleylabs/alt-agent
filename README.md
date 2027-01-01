@@ -211,8 +211,10 @@ total                           33  23.8M    304k   21.5M     90.5%
 
 `cached` is the part of `input` read from the prompt cache, and `hit rate` its share. `--days <n>` sets the range (`0`: all records), `--profile <profile>` picks a profile, and `--json` prints exact numbers.
 
-- `(no token count)`: the peer did not report its use, e.g. a command profile or a task that was stopped.
+- `(no token count)`: use was unavailable or could not be determined reliably (e.g. a command profile, a stopped task, or ambiguous Codex usage).
 - `(unknown)`: the model is not known. For Codex on another machine, set `model` in the profile.
+
+Codex CLI 0.178.0 changed multi-turn JSON usage from cumulative snapshots to increments. Alt-agent probes the version on the execution host, including SSH, and handles both formats. If the version or a resumed session's baseline is ambiguous, token use may be omitted rather than guessed; existing records are not recalculated.
 
 `alt-agent tasks` shows the same when you press `t`.
 
